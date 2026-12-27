@@ -1,0 +1,9 @@
+name = "Svelte"
+extensions = ["svelte"]
+highlight = "svelte"
+indent = { style = "space", width = 2 }
+root = ["package.json"]
+
+[[lsp]]
+command = "svelteserver"
+args = ["--stdio"]

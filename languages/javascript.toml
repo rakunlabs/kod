@@ -1,0 +1,10 @@
+name = "JavaScript"
+extensions = ["js", "jsx", "mjs", "cjs"]
+highlight = "javascript"
+comment = "//"
+indent = { style = "space", width = 2 }
+root = ["package.json", "jsconfig.json"]
+
+[[lsp]]
+command = "typescript-language-server"
+args = ["--stdio"]

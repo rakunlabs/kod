@@ -1,0 +1,8 @@
+name = "JSON"
+extensions = ["json", "jsonc"]
+highlight = "json"
+indent = { style = "space", width = 2 }
+
+[[lsp]]
+command = "vscode-json-language-server"
+args = ["--stdio"]

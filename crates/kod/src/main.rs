@@ -1,0 +1,87 @@
+#![forbid(unsafe_code)]
+// Without this, Windows opens a console next to the editor.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+#[cfg(test)]
+mod tests;
+mod view;
+
+use std::env;
+use std::path::{Path, PathBuf};
+
+use rune::AppSpec;
+
+use app::App;
+
+const HELP: &str = "\
+A code editor
+
+Usage: kod [PATH]...
+
+PATH is a folder or a file to open. A file that doesn't exist is created when you save it.
+
+Options:
+  -h, --help     Show this help
+  -V, --version  Show the version";
+
+fn main() {
+    match env::args().nth(1).as_deref() {
+        Some("-h" | "--help") => println!("{HELP}"),
+        Some("-V" | "--version") => println!("kod {}", env!("CARGO_PKG_VERSION")),
+        _ => {
+            let paths = rune::extra_args()
+                .iter()
+                .map(|arg| absolute(Path::new(arg)))
+                .collect();
+            rune::set_app_id("io.github.rakunlabs.kod");
+            build(App::new(paths, language_dir().as_deref())).run();
+        }
+    }
+}
+
+fn build(state: App) -> rune::App<App> {
+    AppSpec {
+        min_size: Some((480.0, 320.0)),
+        setup: Some(|app: &mut App, waker| app.start(waker)),
+        poll: Some(|app: &mut App, _, tx| app.poll(tx)),
+        ..AppSpec::without_init("kod", (1200.0, 800.0), view::view)
+    }
+    .with_state(state)
+    .on_key_capture(|app, event, tx| app.on_key(event, tx))
+    .on_close_request(|app, _| app.on_close_request())
+    .on_quit_request(|app, _| app.on_quit_request())
+}
+
+/// The user's own language packs.
+fn language_dir() -> Option<PathBuf> {
+    let var = |name| {
+        env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let config = if cfg!(windows) {
+        var("APPDATA")?
+    } else {
+        var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))?
+    };
+    Some(config.join("kod").join("languages"))
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    // Windows resolves `..` above, and its canonical paths are hard to read.
+    if cfg!(windows) {
+        return full;
+    }
+    if let Ok(path) = full.canonicalize() {
+        return path;
+    }
+    match (
+        full.parent().and_then(|dir| dir.canonicalize().ok()),
+        full.file_name(),
+    ) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => full,
+    }
+}

@@ -1,0 +1,12 @@
+name = "Rust"
+extensions = ["rs"]
+highlight = "rust"
+comment = "//"
+root = ["Cargo.toml"]
+
+[[lsp]]
+command = "rust-analyzer"
+
+[formatter]
+command = "rustfmt"
+args = ["--edition", "2024"]

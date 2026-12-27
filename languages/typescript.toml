@@ -1,0 +1,10 @@
+name = "TypeScript"
+extensions = ["ts", "tsx", "mts", "cts"]
+highlight = "tsx"
+comment = "//"
+indent = { style = "space", width = 2 }
+root = ["package.json", "tsconfig.json"]
+
+[[lsp]]
+command = "typescript-language-server"
+args = ["--stdio"]

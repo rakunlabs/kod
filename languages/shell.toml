@@ -1,0 +1,10 @@
+name = "Shell"
+extensions = ["sh", "bash", "zsh"]
+filenames = [".bashrc", ".bash_profile", ".profile", ".zshrc"]
+highlight = "bash"
+comment = "#"
+indent = { style = "space", width = 2 }
+
+[[lsp]]
+command = "bash-language-server"
+args = ["start"]

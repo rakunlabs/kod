@@ -1,0 +1,13 @@
+name = "Python"
+extensions = ["py", "pyi"]
+highlight = "python"
+comment = "#"
+root = ["pyproject.toml", "setup.py", "requirements.txt"]
+
+[[lsp]]
+command = "pyright-langserver"
+args = ["--stdio"]
+
+[formatter]
+command = "ruff"
+args = ["format", "-"]

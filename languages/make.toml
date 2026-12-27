@@ -1,0 +1,6 @@
+name = "Makefile"
+extensions = ["mk"]
+filenames = ["Makefile", "makefile", "GNUmakefile"]
+highlight = "makefile"
+comment = "#"
+indent = { style = "tab", width = 4 }

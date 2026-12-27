@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --workspace --locked
+
+  # The window needs each system's own SDK, so every binary is built on its own system.
+  build:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          # The oldest Ubuntu runners, so the binaries run on older distributions too.
+          - { name: linux-x86_64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { name: linux-arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { name: macos-x86_64, os: macos-latest, target: x86_64-apple-darwin }
+          - { name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin }
+          - { name: windows-x86_64, os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The oldest macOS that the binaries run on.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      NAME: ${{ matrix.name }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: rustup target add "$TARGET"
+      - run: cargo build --release --locked --package kod --target "$TARGET"
+      - name: Package
+        run: |
+          mkdir dist
+          out="target/$TARGET/release"
+          case "$NAME" in
+            windows-*)
+              cp "$out/kod.exe" LICENSE README.md dist
+              (cd dist && 7z a "kod-$NAME.zip" kod.exe LICENSE README.md && rm kod.exe LICENSE README.md)
+              ;;
+            *) tar -czf "dist/kod-$NAME.tar.gz" -C "$out" kod -C "$PWD" LICENSE README.md ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum kod-* > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

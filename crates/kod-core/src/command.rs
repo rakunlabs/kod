@@ -1,0 +1,57 @@
+//! Everything the user can ask the editor to do, by name.
+
+macro_rules! commands {
+    ($($variant:ident, $id:literal, $title:literal, [$($key:literal),*];)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Command {
+            $($variant,)*
+        }
+
+        impl Command {
+            pub const ALL: &[Command] = &[$(Command::$variant,)*];
+
+            /// The stable name settings and plugins refer to.
+            pub fn id(self) -> &'static str {
+                match self { $(Command::$variant => $id,)* }
+            }
+
+            pub fn title(self) -> &'static str {
+                match self { $(Command::$variant => $title,)* }
+            }
+
+            /// The default shortcuts. `mod` is Cmd on macOS and Ctrl elsewhere.
+            pub fn keys(self) -> &'static [&'static str] {
+                match self { $(Command::$variant => &[$($key),*],)* }
+            }
+        }
+    };
+}
+
+commands! {
+    NewFile, "file.new", "New File", ["mod+n"];
+    OpenFile, "file.open", "Open File", ["mod+o"];
+    OpenFolder, "workspace.open", "Open Folder", ["mod+shift+o"];
+    Save, "file.save", "Save", ["mod+s"];
+    SaveAs, "file.save_as", "Save As", ["mod+shift+s"];
+    CloseTab, "tab.close", "Close Tab", ["mod+w"];
+    NextTab, "tab.next", "Next Tab", ["ctrl+tab", "ctrl+pagedown"];
+    PreviousTab, "tab.previous", "Previous Tab", ["ctrl+shift+tab", "ctrl+pageup"];
+    ToggleComment, "edit.toggle_comment", "Toggle Comment", ["mod+/"];
+    ToggleSidebar, "view.toggle_sidebar", "Toggle Sidebar", ["mod+b"];
+    RefreshFiles, "workspace.refresh", "Refresh File Tree", ["f5"];
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn ids_and_shortcuts_are_unique() {
+        let ids: HashSet<_> = Command::ALL.iter().map(|c| c.id()).collect();
+        assert_eq!(ids.len(), Command::ALL.len());
+        let keys: Vec<_> = Command::ALL.iter().flat_map(|c| c.keys()).collect();
+        assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len());
+    }
+}

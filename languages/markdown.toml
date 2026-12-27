@@ -1,0 +1,4 @@
+name = "Markdown"
+extensions = ["md", "markdown"]
+highlight = "markdown"
+indent = { style = "space", width = 2 }

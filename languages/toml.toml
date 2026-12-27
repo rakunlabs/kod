@@ -1,0 +1,10 @@
+name = "TOML"
+extensions = ["toml"]
+filenames = ["Cargo.lock"]
+highlight = "toml"
+comment = "#"
+indent = { style = "space", width = 2 }
+
+[[lsp]]
+command = "taplo"
+args = ["lsp", "stdio"]

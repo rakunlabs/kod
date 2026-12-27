@@ -1,0 +1,12 @@
+name = "Go"
+extensions = ["go"]
+highlight = "go"
+comment = "//"
+indent = { style = "tab", width = 4 }
+root = ["go.work", "go.mod"]
+
+[[lsp]]
+command = "gopls"
+
+[formatter]
+command = "gofmt"

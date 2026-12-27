@@ -1,0 +1,9 @@
+name = "CSS"
+extensions = ["css"]
+highlight = "css"
+indent = { style = "space", width = 2 }
+root = ["package.json"]
+
+[[lsp]]
+command = "vscode-css-language-server"
+args = ["--stdio"]

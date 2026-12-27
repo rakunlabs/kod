@@ -1,0 +1,9 @@
+name = "HTML"
+extensions = ["html", "htm"]
+highlight = "html"
+indent = { style = "space", width = 2 }
+root = ["package.json"]
+
+[[lsp]]
+command = "vscode-html-language-server"
+args = ["--stdio"]

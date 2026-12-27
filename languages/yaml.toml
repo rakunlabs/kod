@@ -1,0 +1,9 @@
+name = "YAML"
+extensions = ["yaml", "yml"]
+highlight = "yaml"
+comment = "#"
+indent = { style = "space", width = 2 }
+
+[[lsp]]
+command = "yaml-language-server"
+args = ["--stdio"]

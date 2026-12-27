@@ -1,0 +1,273 @@
+//! Language packs: TOML files that describe a language and the tools that support it.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use toml::Table;
+
+const BUILTIN: &[(&str, &str)] = &[
+    ("c", include_str!("../../../languages/c.toml")),
+    ("cpp", include_str!("../../../languages/cpp.toml")),
+    ("css", include_str!("../../../languages/css.toml")),
+    ("go", include_str!("../../../languages/go.toml")),
+    ("html", include_str!("../../../languages/html.toml")),
+    (
+        "javascript",
+        include_str!("../../../languages/javascript.toml"),
+    ),
+    ("json", include_str!("../../../languages/json.toml")),
+    ("make", include_str!("../../../languages/make.toml")),
+    ("markdown", include_str!("../../../languages/markdown.toml")),
+    ("python", include_str!("../../../languages/python.toml")),
+    ("rust", include_str!("../../../languages/rust.toml")),
+    ("shell", include_str!("../../../languages/shell.toml")),
+    ("svelte", include_str!("../../../languages/svelte.toml")),
+    ("toml", include_str!("../../../languages/toml.toml")),
+    (
+        "typescript",
+        include_str!("../../../languages/typescript.toml"),
+    ),
+    ("yaml", include_str!("../../../languages/yaml.toml")),
+];
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Language {
+    pub name: String,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// Whole file names, such as `Makefile`.
+    #[serde(default)]
+    pub filenames: Vec<String>,
+    /// The highlighter's name for the language.
+    pub highlight: Option<String>,
+    /// The line comment token.
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub indent: Indent,
+    /// Files that mark a project's root directory.
+    #[serde(default)]
+    pub root: Vec<String>,
+    #[serde(default)]
+    pub lsp: Vec<Tool>,
+    pub formatter: Option<Tool>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Indent {
+    pub style: IndentStyle,
+    pub width: u8,
+}
+
+impl Default for Indent {
+    fn default() -> Self {
+        Self {
+            style: IndentStyle::Space,
+            width: 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IndentStyle {
+    Space,
+    Tab,
+}
+
+/// An external program, such as a language server or a formatter.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Tool {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct PackError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl fmt::Display for PackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.message)
+    }
+}
+
+impl std::error::Error for PackError {}
+
+/// Every known language, keyed by pack name.
+pub struct Registry {
+    packs: BTreeMap<String, (Table, Language)>,
+}
+
+impl Registry {
+    pub fn builtin() -> Self {
+        let mut registry = Self {
+            packs: BTreeMap::new(),
+        };
+        for (name, source) in BUILTIN {
+            if let Err(message) = registry.merge(name, source) {
+                panic!("built-in language pack {name}: {message}");
+            }
+        }
+        registry
+    }
+
+    /// Adds every `*.toml` in `dir`. A pack with the file name of an existing one replaces only
+    /// the keys it sets. Broken packs are skipped and reported.
+    pub fn load_dir(&mut self, dir: &Path) -> Vec<PackError> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) => {
+                return vec![PackError {
+                    path: dir.to_owned(),
+                    message: e.to_string(),
+                }];
+            }
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+            .collect();
+        paths.sort();
+
+        let mut errors = Vec::new();
+        for path in paths {
+            let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let result = fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|source| self.merge(name, &source));
+            if let Err(message) = result {
+                errors.push(PackError { path, message });
+            }
+        }
+        errors
+    }
+
+    fn merge(&mut self, name: &str, source: &str) -> Result<(), String> {
+        let overrides: Table = source.parse().map_err(|e: toml::de::Error| e.to_string())?;
+        let mut table = self
+            .packs
+            .get(name)
+            .map(|(table, _)| table.clone())
+            .unwrap_or_default();
+        table.extend(overrides);
+        let language: Language = table
+            .clone()
+            .try_into()
+            .map_err(|e: toml::de::Error| e.to_string())?;
+        if !(1..=16).contains(&language.indent.width) {
+            return Err("indent.width must be between 1 and 16".into());
+        }
+        self.packs.insert(name.to_owned(), (table, language));
+        Ok(())
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Language> {
+        self.packs.get(name).map(|(_, language)| language)
+    }
+
+    /// The language for `path`: by whole file name first, then by extension.
+    pub fn for_path(&self, path: &Path) -> Option<&Language> {
+        let file_name = path.file_name()?.to_str()?;
+        let languages = || self.packs.values().map(|(_, language)| language);
+        if let Some(language) =
+            languages().find(|l| l.filenames.iter().any(|name| name == file_name))
+        {
+            return Some(language);
+        }
+        let extension = path.extension()?.to_str()?;
+        languages().find(|l| {
+            l.extensions
+                .iter()
+                .any(|ext| ext.eq_ignore_ascii_case(extension))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_languages_by_extension_and_file_name() {
+        let registry = Registry::builtin();
+        let name = |path: &str| registry.for_path(Path::new(path)).map(|l| l.name.as_str());
+        assert_eq!(name("src/main.rs"), Some("Rust"));
+        assert_eq!(name("a/B.TSX"), Some("TypeScript"));
+        assert_eq!(name("Makefile"), Some("Makefile"));
+        assert_eq!(name("notes.unknown"), None);
+        assert_eq!(name("LICENSE"), None);
+    }
+
+    #[test]
+    fn builtin_packs_do_not_claim_the_same_file() {
+        let registry = Registry::builtin();
+        let mut seen = BTreeMap::new();
+        for (id, (_, language)) in &registry.packs {
+            for key in language.extensions.iter().chain(&language.filenames) {
+                if let Some(other) = seen.insert(key.clone(), id.clone()) {
+                    panic!("{key} is in both {other} and {id}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_user_pack_overrides_only_the_keys_it_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("rust.toml"),
+            "indent = { style = \"tab\", width = 8 }",
+        )
+        .unwrap();
+        let mut registry = Registry::builtin();
+        assert!(registry.load_dir(dir.path()).is_empty());
+        let rust = registry.get("rust").unwrap();
+        assert_eq!(
+            rust.indent,
+            Indent {
+                style: IndentStyle::Tab,
+                width: 8
+            }
+        );
+        assert_eq!(rust.lsp[0].command, "rust-analyzer");
+    }
+
+    #[test]
+    fn a_broken_pack_is_reported_and_leaves_the_builtin_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("rust.toml"), "indnt = 3").unwrap();
+        fs::write(
+            dir.path().join("zig.toml"),
+            "name = \"Zig\"\nextensions = [\"zig\"]",
+        )
+        .unwrap();
+        let mut registry = Registry::builtin();
+        let errors = registry.load_dir(dir.path());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].path.ends_with("rust.toml"));
+        assert_eq!(registry.get("rust").unwrap().name, "Rust");
+        assert_eq!(registry.for_path(Path::new("a.zig")).unwrap().name, "Zig");
+    }
+
+    #[test]
+    fn a_missing_directory_is_not_an_error() {
+        assert!(
+            Registry::builtin()
+                .load_dir(Path::new("/nonexistent/kod"))
+                .is_empty()
+        );
+    }
+}

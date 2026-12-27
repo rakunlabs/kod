@@ -1,17 +1,33 @@
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use kod_core::command::Command;
 use kod_core::file::{self, Format, LoadError, Loaded, SaveError, Stamp};
+use kod_core::search::Matches;
 use kod_core::text::toggle_comment;
 use kod_core::workspace::{self, Listing};
 use kod_lang::{Language, Registry};
-use rune::{Chord, CloseResponse, FileDialogOptions, KeyEvent, QuitResponse, TextEdit, Tx, Waker};
+use rune::{
+    Chord, CloseResponse, FileDialogOptions, Key, KeyEvent, Mods, QuitResponse, TextEdit, Tx, Waker,
+};
 use rune_kit::code_editor::CodeLayoutHandle;
 use rune_kit::shell::{PaneState, TabDragState, TabReorder};
 use rune_kit::{FileNode, FileTree, TreeModel};
 
+use crate::find::Find;
+use crate::picker::{Picker, PickerKind};
+
 pub type DocId = u64;
+
+/// A place in a file, counted from 0. The columns are bytes.
+pub struct Place {
+    pub line: usize,
+    pub columns: Range<usize>,
+}
 
 pub struct Doc {
     pub id: DocId,
@@ -53,13 +69,14 @@ pub enum Prompt {
     Overwrite(DocId),
 }
 
-enum Message {
+pub enum Message {
     Listed {
         root: PathBuf,
         listing: Listing,
     },
     Loaded {
         path: PathBuf,
+        place: Option<Place>,
         result: Result<Loaded, LoadError>,
     },
     Reloaded {
@@ -72,17 +89,27 @@ enum Message {
         text: String,
         result: Result<Stamp, SaveError>,
     },
+    Searched {
+        generation: u64,
+        result: Matches,
+    },
 }
 
 pub struct App {
     pub root: Option<PathBuf>,
     pub files: TreeModel<FileNode<()>>,
+    /// Every file in the folder, relative to the root.
+    pub paths: Vec<String>,
     pub docs: Vec<Doc>,
     pub active: Option<DocId>,
     pub tab_drag: TabDragState,
     pub sidebar: PaneState,
     pub notice: Option<String>,
     pub prompt: Option<Prompt>,
+    pub find: Find,
+    pub picker: Option<Picker>,
+    /// Counts folder searches, so that an outdated one can tell and stop.
+    pub search_generation: Arc<AtomicU64>,
     languages: Registry,
     keys: Vec<(Chord, Command)>,
     next_id: DocId,
@@ -114,6 +141,7 @@ impl App {
         Self {
             root: None,
             files: TreeModel::new(),
+            paths: Vec::new(),
             docs: Vec::new(),
             active: None,
             tab_drag: TabDragState::new(),
@@ -122,6 +150,9 @@ impl App {
                 .first()
                 .map(|e| format!("Could not load a language pack: {e}")),
             prompt: None,
+            find: Find::default(),
+            picker: None,
+            search_generation: Arc::default(),
             languages,
             keys: keys.collect(),
             next_id: 1,
@@ -139,7 +170,7 @@ impl App {
             if path.is_dir() {
                 self.open_folder(path);
             } else {
-                self.open_file(path);
+                self.open_file(path, None);
             }
         }
     }
@@ -156,17 +187,30 @@ impl App {
         self.doc(self.active?)
     }
 
-    /// Does file work off the UI thread and delivers what it returns to [`Self::poll`].
+    /// Does work off the UI thread and delivers what it returns to [`Self::poll`].
     fn spawn(&mut self, work: impl FnOnce() -> Message + Send + 'static) {
+        self.spawn_after(Duration::ZERO, work);
+    }
+
+    pub fn spawn_after(
+        &mut self,
+        delay: Duration,
+        work: impl FnOnce() -> Message + Send + 'static,
+    ) {
         let sender = self.sender.clone();
         let waker = self.waker.clone();
-        let spawned = rune::task::spawn("kod-file", move || {
+        let work = move || {
             if sender.send(work()).is_ok()
                 && let Some(wake) = waker
             {
                 wake();
             }
-        });
+        };
+        let spawned = if delay.is_zero() {
+            rune::task::spawn("kod-work", work)
+        } else {
+            rune::task::spawn_after("kod-work", delay, work)
+        };
         if let Err(e) = spawned {
             self.notice = Some(format!("Could not start a background task: {e}"));
         }
@@ -178,7 +222,11 @@ impl App {
             changed = true;
             match message {
                 Message::Listed { root, listing } => self.listed(root, listing),
-                Message::Loaded { path, result } => self.loaded(path, result, tx),
+                Message::Loaded {
+                    path,
+                    place,
+                    result,
+                } => self.loaded(path, place, result, tx),
                 Message::Reloaded { id, result } => self.reloaded(id, result),
                 Message::Saved {
                     id,
@@ -186,24 +234,48 @@ impl App {
                     text,
                     result,
                 } => self.saved(id, path, text, result, tx),
+                Message::Searched { generation, result } => self.searched(generation, result),
             }
         }
-        changed
+        self.sync_find() || changed
     }
 
     pub fn on_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.prompt.is_some() {
             return false;
         }
-        let Some(&(_, command)) = self
+        let found = self
             .keys
             .iter()
-            .find(|(chord, _)| chord.matches_tx(event, tx))
-        else {
-            return false;
-        };
-        self.run(command, tx);
-        true
+            .find(|(chord, _)| chord.matches_tx(event, tx));
+        let command = found.map(|&(_, command)| command);
+        if self.picker.is_some() {
+            use Command::{GoToFile, GoToLine, SearchFolder, ShowCommands};
+            return match command {
+                Some(command @ (GoToFile | GoToLine | SearchFolder | ShowCommands)) => {
+                    self.run(command, tx);
+                    true
+                }
+                // The others act on what is behind the picker.
+                Some(_) => true,
+                None => self.picker_key(event, tx),
+            };
+        }
+        if let Some(command) = command {
+            self.run(command, tx);
+            return true;
+        }
+        let escape = event.key == Key::Escape && event.mods == Mods::NONE;
+        if escape
+            && self.find.open
+            && self
+                .active_doc()
+                .is_some_and(|doc| !doc.edit.has_extra_carets())
+        {
+            self.close_find(tx);
+            return true;
+        }
+        false
     }
 
     pub fn run(&mut self, command: Command, tx: &mut Tx) {
@@ -214,12 +286,13 @@ impl App {
                     format: Format::default(),
                     stamp: None,
                 };
-                self.add_doc(None, empty, tx);
+                let id = self.add_doc(None, empty);
+                self.select(id, tx);
             }
             Command::OpenFile => {
                 let options = self.dialog("Open File");
                 tx.open_file(options, |app: &mut App, answer, _| match answer {
-                    Ok(Some(path)) => app.open_file(path),
+                    Ok(Some(path)) => app.open_file(path, None),
                     Ok(None) => {}
                     Err(e) => app.notice = Some(format!("Could not show the file dialog: {e:?}")),
                 });
@@ -249,6 +322,17 @@ impl App {
             }
             Command::NextTab => self.step_tab(1, tx),
             Command::PreviousTab => self.step_tab(-1, tx),
+            Command::Find => self.open_find(tx),
+            Command::FindNext => self.step_find(true, tx),
+            Command::FindPrevious => self.step_find(false, tx),
+            Command::GoToLine => {
+                if self.active.is_some() {
+                    self.open_picker(PickerKind::Line, tx);
+                }
+            }
+            Command::GoToFile => self.open_picker(PickerKind::Files, tx),
+            Command::SearchFolder => self.open_picker(PickerKind::Search, tx),
+            Command::ShowCommands => self.open_picker(PickerKind::Commands, tx),
             Command::ToggleComment => self.toggle_comment(),
             Command::ToggleSidebar => self.sidebar.toggle(),
             Command::RefreshFiles => self.refresh_files(),
@@ -265,6 +349,7 @@ impl App {
 
     pub fn open_folder(&mut self, root: PathBuf) {
         self.files = TreeModel::new();
+        self.paths.clear();
         self.root = Some(root);
         self.refresh_files();
     }
@@ -304,45 +389,65 @@ impl App {
             files.select(cursor);
         }
         self.files = files;
+        let files = listing.entries.into_iter().filter(|entry| !entry.dir);
+        self.paths = files.map(|entry| entry.path).collect();
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.kind == PickerKind::Files)
+        {
+            self.update_picker();
+        }
     }
 
-    /// Opens a file from the tree, by its path relative to the root.
-    pub fn open_entry(&mut self, id: &str, tx: &mut Tx) {
+    /// Opens a file of the folder, by its path relative to the root.
+    pub fn open_entry(&mut self, id: &str, place: Option<Place>, tx: &mut Tx) {
         let Some(root) = &self.root else { return };
-        let path = root.join(id);
+        // One component at a time gives the system's own separators.
+        let path: PathBuf = root.iter().chain(Path::new(id).iter()).collect();
         match self
             .docs
             .iter()
             .find(|doc| doc.path.as_ref() == Some(&path))
         {
-            Some(doc) => self.select(doc.id, tx),
-            None => self.open_file(path),
+            Some(doc) => self.show(doc.id, place, tx),
+            None => self.open_file(path, place),
         }
     }
 
-    pub fn open_file(&mut self, path: PathBuf) {
+    pub fn open_file(&mut self, path: PathBuf, place: Option<Place>) {
         self.spawn(move || Message::Loaded {
             result: file::load(&path),
             path,
+            place,
         });
     }
 
-    fn loaded(&mut self, path: PathBuf, result: Result<Loaded, LoadError>, tx: &mut Tx) {
+    fn loaded(
+        &mut self,
+        path: PathBuf,
+        place: Option<Place>,
+        result: Result<Loaded, LoadError>,
+        tx: &mut Tx,
+    ) {
         if let Some(doc) = self
             .docs
             .iter()
             .find(|doc| doc.path.as_ref() == Some(&path))
         {
-            self.select(doc.id, tx);
+            self.show(doc.id, place, tx);
             return;
         }
         match result {
-            Ok(loaded) => self.add_doc(Some(path), loaded, tx),
+            Ok(loaded) => {
+                let id = self.add_doc(Some(path), loaded);
+                self.show(id, place, tx);
+            }
             Err(e) => self.notice = Some(format!("Could not open {}: {e}", path.display())),
         }
     }
 
-    fn add_doc(&mut self, path: Option<PathBuf>, loaded: Loaded, tx: &mut Tx) {
+    fn add_doc(&mut self, path: Option<PathBuf>, loaded: Loaded) -> DocId {
         let id = self.next_id;
         self.next_id += 1;
         let mut edit = TextEdit::new(loaded.text.clone());
@@ -361,7 +466,7 @@ impl App {
             save_again: false,
             close_after_save: false,
         });
-        self.select(id, tx);
+        id
     }
 
     fn language_for(&self, path: Option<&Path>) -> Option<Language> {
@@ -404,8 +509,58 @@ impl App {
             x,
             y,
         );
-        tx.focus_when_shown(editor_key(id), false);
         self.active = Some(id);
+        self.focus_editor(tx);
+    }
+
+    /// Selects a document, and `place` in it when given.
+    fn show(&mut self, id: DocId, place: Option<Place>, tx: &mut Tx) {
+        let Some(Place { line, columns }) = place else {
+            return self.select(id, tx);
+        };
+        let Some(doc) = self.doc_mut(id) else { return };
+        let bounds = line_bounds(&doc.edit, line);
+        let byte = |column: usize| {
+            doc.edit
+                .text
+                .floor_char_boundary((bounds.start + column).min(bounds.end))
+        };
+        let (start, end) = (byte(columns.start), byte(columns.end));
+        doc.edit.clear_extra_carets();
+        doc.edit.set_selection(start, end);
+        self.active = Some(id);
+        self.focus_editor(tx);
+        self.reveal_caret(tx);
+    }
+
+    pub fn go_to_line(&mut self, line: usize, column: usize, tx: &mut Tx) {
+        let Some(doc) = self.active_doc() else { return };
+        let text = &doc.edit.text[line_bounds(&doc.edit, line)];
+        let column = text
+            .char_indices()
+            .nth(column)
+            .map_or(text.len(), |(byte, _)| byte);
+        self.show(
+            doc.id,
+            Some(Place {
+                line,
+                columns: column..column,
+            }),
+            tx,
+        );
+    }
+
+    pub fn focus_editor(&self, tx: &mut Tx) {
+        if let Some(id) = self.active {
+            tx.focus_when_shown(editor_key(id), false);
+        }
+    }
+
+    /// Scrolls the active document to its caret, unless it is in view.
+    pub fn reveal_caret(&self, tx: &mut Tx) {
+        if let Some(id) = self.active {
+            tx.scroll_center_unless_visible_in_instant(editor_key(id), CARET_KEY);
+        }
     }
 
     fn step_tab(&mut self, step: isize, tx: &mut Tx) {
@@ -661,6 +816,16 @@ impl App {
             None => {}
         }
     }
+}
+
+/// The key of an invisible mark at the caret, to scroll to.
+pub const CARET_KEY: &str = "caret-mark";
+
+/// The bytes of a line without its line break. A line past the end gives the last one.
+fn line_bounds(edit: &TextEdit, line: usize) -> Range<usize> {
+    let range = edit.line_range(line.min(edit.line_of_byte(edit.text.len())));
+    let text = &edit.text[range.clone()];
+    range.start..range.start + text.trim_end_matches(['\n', '\r']).len()
 }
 
 pub fn editor_key(id: DocId) -> String {

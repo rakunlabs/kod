@@ -1,0 +1,232 @@
+//! The window that finds files, commands, lines and text in the folder.
+
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use kod_core::command::Command;
+use kod_core::search::{self, Match, Matches, Query};
+use rune::{Key, KeyEvent, TextEdit, Tx};
+
+use crate::app::{App, Message, Place};
+
+const MAX_FILES: usize = 200;
+/// How long typing has to pause before a folder search starts.
+const SEARCH_DELAY: Duration = Duration::from_millis(120);
+const PAGE: isize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickerKind {
+    Files,
+    Commands,
+    Line,
+    Search,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    File(String),
+    Command(Command),
+    /// A line, and a column in characters. Both count from 0.
+    Line(usize, usize),
+    Match(Match),
+}
+
+pub struct Picker {
+    pub kind: PickerKind,
+    pub query: TextEdit,
+    pub choices: Rc<[Choice]>,
+    pub active: usize,
+    pub searching: bool,
+    pub truncated: bool,
+}
+
+impl App {
+    pub fn open_picker(&mut self, kind: PickerKind, tx: &mut Tx) {
+        let mut query = String::new();
+        if kind == PickerKind::Search
+            && let Some(doc) = self.active_doc()
+            && !doc.edit.selected().contains('\n')
+        {
+            query = doc.edit.selected().to_owned();
+        }
+        let mut query = TextEdit::new(query);
+        query.set_selection(0, query.text.len());
+        self.picker = Some(Picker {
+            kind,
+            query,
+            choices: Rc::new([]),
+            active: 0,
+            searching: false,
+            truncated: false,
+        });
+        self.update_picker();
+        tx.focus_when_shown("picker-query", false);
+    }
+
+    pub fn close_picker(&mut self, tx: &mut Tx) {
+        self.picker = None;
+        self.search_generation.fetch_add(1, Ordering::Relaxed);
+        self.focus_editor(tx);
+    }
+
+    /// Lists what matches the query.
+    pub fn update_picker(&mut self) {
+        let Some(picker) = &self.picker else { return };
+        let query = picker.query.text.clone();
+        let choices = match picker.kind {
+            PickerKind::Files => search::fuzzy(&self.paths, &query, MAX_FILES)
+                .into_iter()
+                .map(|index| Choice::File(self.paths[index].clone()))
+                .collect(),
+            PickerKind::Commands => {
+                let commands: Vec<_> = Command::ALL
+                    .iter()
+                    .filter(|&&c| c != Command::ShowCommands)
+                    .collect();
+                let titles: Vec<_> = commands.iter().map(|command| command.title()).collect();
+                let found = search::fuzzy(&titles, &query, titles.len());
+                found
+                    .into_iter()
+                    .map(|index| Choice::Command(*commands[index]))
+                    .collect()
+            }
+            PickerKind::Line => parse_line(&query).into_iter().collect(),
+            PickerKind::Search => return self.search_folder(&query),
+        };
+        if let Some(picker) = &mut self.picker {
+            picker.choices = choices;
+            picker.active = 0;
+        }
+    }
+
+    fn search_folder(&mut self, query: &str) {
+        let current = Arc::clone(&self.search_generation);
+        let generation = current.fetch_add(1, Ordering::Relaxed) + 1;
+        let job = Query::new(query).zip(self.root.clone());
+        if let Some(picker) = &mut self.picker {
+            picker.searching = job.is_some();
+            if job.is_none() {
+                picker.choices = Rc::new([]);
+                picker.truncated = false;
+            }
+        }
+        let Some((query, root)) = job else { return };
+        let unsaved = self.docs.iter().filter(|doc| doc.dirty);
+        let unsaved = unsaved
+            .filter_map(|doc| Some((doc.path.clone()?, doc.edit.text.clone())))
+            .collect();
+        self.spawn_after(SEARCH_DELAY, move || {
+            let cancelled = || current.load(Ordering::Relaxed) != generation;
+            let result = search::search_folder(&root, &query, &unsaved, cancelled);
+            Message::Searched { generation, result }
+        });
+    }
+
+    pub fn searched(&mut self, generation: u64, result: Matches) {
+        if self.search_generation.load(Ordering::Relaxed) != generation {
+            return;
+        }
+        if let Some(picker) = &mut self.picker {
+            picker.choices = result.matches.into_iter().map(Choice::Match).collect();
+            picker.truncated = result.truncated;
+            picker.searching = false;
+            picker.active = 0;
+        }
+    }
+
+    /// Handles the keys that work while the query has the focus.
+    pub fn picker_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(picker) = &mut self.picker else {
+            return false;
+        };
+        // The keys belong to the input method while it is composing.
+        if picker.query.preedit().is_some() {
+            return false;
+        }
+        let step = match event.key {
+            Key::Escape => {
+                self.close_picker(tx);
+                return true;
+            }
+            Key::Enter => {
+                let active = picker.active;
+                self.choose(active, tx);
+                return true;
+            }
+            Key::Down => 1,
+            Key::Up => -1,
+            Key::PageDown => PAGE,
+            Key::PageUp => -PAGE,
+            _ => return false,
+        };
+        let count = picker.choices.len() as isize;
+        if count > 0 {
+            let next = picker.active as isize + step;
+            let next = if step.abs() == 1 {
+                next.rem_euclid(count)
+            } else {
+                next.clamp(0, count - 1)
+            };
+            picker.active = next as usize;
+        }
+        true
+    }
+
+    pub fn choose(&mut self, index: usize, tx: &mut Tx) {
+        let Some(choice) = self
+            .picker
+            .as_ref()
+            .and_then(|picker| picker.choices.get(index).cloned())
+        else {
+            return;
+        };
+        self.close_picker(tx);
+        match choice {
+            Choice::File(path) => self.open_entry(&path, None, tx),
+            Choice::Command(command) => self.run(command, tx),
+            Choice::Line(line, column) => self.go_to_line(line, column, tx),
+            Choice::Match(found) => {
+                self.open_entry(
+                    &found.path,
+                    Some(Place {
+                        line: found.line,
+                        columns: found.columns,
+                    }),
+                    tx,
+                );
+            }
+        }
+    }
+}
+
+/// Reads `12` or `12:5`.
+fn parse_line(query: &str) -> Option<Choice> {
+    let (line, column) = query.trim().split_once(':').unwrap_or((query.trim(), "1"));
+    let line: usize = line.parse().ok()?;
+    let column: usize = if column.is_empty() {
+        1
+    } else {
+        column.parse().ok()?
+    };
+    Some(Choice::Line(
+        line.saturating_sub(1),
+        column.saturating_sub(1),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_line_numbers() {
+        assert_eq!(parse_line("12"), Some(Choice::Line(11, 0)));
+        assert_eq!(parse_line(" 12:5 "), Some(Choice::Line(11, 4)));
+        assert_eq!(parse_line("12:"), Some(Choice::Line(11, 0)));
+        assert_eq!(parse_line("0"), Some(Choice::Line(0, 0)));
+        assert_eq!(parse_line(""), None);
+        assert_eq!(parse_line("a"), None);
+    }
+}

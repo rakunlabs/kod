@@ -228,3 +228,123 @@ fn the_highlighter_knows_every_language() {
         );
     }
 }
+
+fn type_text(rt: &mut Runtime<App>, text: &str) {
+    for c in text.chars() {
+        press(rt, Key::Text(c.into()), Mods::NONE);
+    }
+}
+
+fn selected(rt: &Runtime<App>) -> (usize, usize) {
+    rt.state.active_doc().unwrap().edit.range()
+}
+
+#[test]
+fn finds_text_and_steps_through_the_matches() {
+    let (_dir, _path, mut rt) = open_file("one two\nOne\none\n");
+    command(&mut rt, 'f');
+    rt.settle_all();
+    type_text(&mut rt, "one");
+    assert_eq!(rt.state.docs[0].edit.text, "one two\nOne\none\n");
+    assert_eq!(rt.state.find.matches, [0..3, 8..11, 12..15]);
+    assert_eq!(selected(&rt), (0, 3));
+    press(&mut rt, Key::Enter, Mods::NONE);
+    assert_eq!(selected(&rt), (8, 11));
+    press(&mut rt, Key::Enter, Mods::SHIFT);
+    press(&mut rt, Key::Enter, Mods::SHIFT);
+    assert_eq!(selected(&rt), (12, 15), "goes around");
+    press(&mut rt, Key::Escape, Mods::NONE);
+    assert!(!rt.state.find.open);
+    rt.settle_all();
+    type_text(&mut rt, "x");
+    assert_eq!(
+        rt.state.docs[0].edit.text, "one two\nOne\nx\n",
+        "the editor has the focus again"
+    );
+    assert_eq!(rt.state.find.matches, [0..3, 8..11], "matches follow edits");
+}
+
+#[test]
+fn scrolls_to_a_match_out_of_view() {
+    let (_dir, _path, mut rt) = open_file(&format!("{}needle\n", "line\n".repeat(400)));
+    command(&mut rt, 'f');
+    rt.settle_all();
+    type_text(&mut rt, "needle");
+    rt.settle_all();
+    assert!(rt.state.docs[0].layout.scroll_offset()[1] > 5000.0);
+}
+
+#[test]
+fn goes_to_a_line_and_column() {
+    let (_dir, _path, mut rt) = open_file(&"çok\n".repeat(400));
+    command(&mut rt, 'g');
+    rt.settle_all();
+    type_text(&mut rt, "300:3");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    rt.settle_all();
+    assert!(rt.state.picker.is_none());
+    let start = 299 * "çok\n".len() + "ço".len();
+    assert_eq!(selected(&rt), (start, start));
+    assert!(rt.state.docs[0].layout.scroll_offset()[1] > 4000.0);
+}
+
+#[test]
+fn goes_to_a_file_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+    fs::write(dir.path().join("src/main.rs"), "").unwrap();
+    let mut rt = open(&[dir.path()]);
+    wait(&mut rt, "the listing", |app| app.paths.len() == 2);
+    command(&mut rt, 'p');
+    rt.settle_all();
+    type_text(&mut rt, "main");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    assert_eq!(
+        rt.state.active_doc().unwrap().path,
+        Some(dir.path().join("src/main.rs"))
+    );
+}
+
+#[test]
+fn searches_the_folder_and_opens_a_match() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "nothing\n").unwrap();
+    fs::write(
+        dir.path().join("b.txt"),
+        format!("{}  the needle\n", "line\n".repeat(300)),
+    )
+    .unwrap();
+    let mut rt = open(&[dir.path()]);
+    wait(&mut rt, "the listing", |app| app.paths.len() == 2);
+    press(&mut rt, Key::Command('f'), Mods::CMD | Mods::SHIFT);
+    rt.settle_all();
+    type_text(&mut rt, "needle");
+    wait(&mut rt, "the match", |app| {
+        app.picker
+            .as_ref()
+            .is_some_and(|picker| picker.choices.len() == 1)
+    });
+    press(&mut rt, Key::Enter, Mods::NONE);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    rt.settle_all();
+    assert_eq!(rt.state.active_doc().unwrap().edit.selected(), "needle");
+    assert!(rt.state.docs[0].layout.scroll_offset()[1] > 3000.0);
+}
+
+#[test]
+fn runs_a_command_from_the_list() {
+    let (_dir, _path, mut rt) = open_file("a");
+    press(&mut rt, Key::Function(1), Mods::NONE);
+    rt.settle_all();
+    command(&mut rt, 'w');
+    assert_eq!(
+        rt.state.docs.len(),
+        1,
+        "shortcuts do not reach the document behind"
+    );
+    type_text(&mut rt, "comment");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    assert_eq!(rt.state.docs[0].edit.text, "// a");
+}

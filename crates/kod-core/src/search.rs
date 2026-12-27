@@ -1,0 +1,230 @@
+//! Finding text in documents, folders and lists.
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ignore::WalkState;
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+use regex::{Regex, RegexBuilder};
+
+use crate::{file, workspace};
+
+/// A folder search stops after this many matches.
+pub const MAX_MATCHES: usize = 1000;
+
+/// How much of a long line a [`Match`] keeps.
+const MAX_LINE_CHARS: usize = 200;
+
+/// Text to search for. Case only matters when the text has an upper case letter.
+#[derive(Clone, Debug)]
+pub struct Query(Regex);
+
+impl Query {
+    /// `None` when there is nothing to search for.
+    pub fn new(text: &str) -> Option<Self> {
+        if text.is_empty() {
+            return None;
+        }
+        RegexBuilder::new(&regex::escape(text))
+            .case_insensitive(!text.chars().any(char::is_uppercase))
+            .build()
+            .ok()
+            .map(Self)
+    }
+
+    pub fn find_all(&self, text: &str) -> Vec<Range<usize>> {
+        self.0.find_iter(text).map(|found| found.range()).collect()
+    }
+}
+
+/// A match in a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Match {
+    /// Relative to the root, separated by `/`.
+    pub path: String,
+    /// Counted from 0.
+    pub line: usize,
+    /// The bytes of the match within its line.
+    pub columns: Range<usize>,
+    /// The line, without its indentation.
+    pub preview: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Matches {
+    pub matches: Vec<Match>,
+    pub truncated: bool,
+}
+
+/// Searches the files under `root` that [`workspace::list`] would list. `unsaved` has the text of
+/// files that differ from what is on disk. Gives up early once `cancelled` returns true.
+pub fn search_folder(
+    root: &Path,
+    query: &Query,
+    unsaved: &HashMap<PathBuf, String>,
+    cancelled: impl Fn() -> bool + Sync,
+) -> Matches {
+    let found = Mutex::new(Vec::new());
+    let count = AtomicUsize::new(0);
+    workspace::walk(root).build_parallel().run(|| {
+        Box::new(|entry| {
+            if cancelled() || count.load(Ordering::Relaxed) > MAX_MATCHES {
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else {
+                return WalkState::Continue;
+            };
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                return WalkState::Continue;
+            }
+            let Some(path) = workspace::relative(root, entry.path()) else {
+                return WalkState::Continue;
+            };
+            let matches = match unsaved.get(entry.path()) {
+                Some(text) => search_text(&path, text, query),
+                None => match file::load(entry.path()) {
+                    Ok(loaded) => search_text(&path, &loaded.text, query),
+                    Err(_) => return WalkState::Continue,
+                },
+            };
+            if !matches.is_empty() {
+                count.fetch_add(matches.len(), Ordering::Relaxed);
+                found
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(matches);
+            }
+            WalkState::Continue
+        })
+    });
+    let mut matches = found.into_inner().unwrap_or_else(|e| e.into_inner());
+    matches.sort_by(|a, b| {
+        (&a.path, a.line, a.columns.start).cmp(&(&b.path, b.line, b.columns.start))
+    });
+    let truncated = matches.len() > MAX_MATCHES;
+    matches.truncate(MAX_MATCHES);
+    Matches { matches, truncated }
+}
+
+fn search_text(path: &str, text: &str, query: &Query) -> Vec<Match> {
+    let mut matches = Vec::new();
+    let (mut line, mut line_start) = (0, 0);
+    for found in query.0.find_iter(text).take(MAX_MATCHES + 1) {
+        let before = &text[line_start..found.start()];
+        line += before.matches('\n').count();
+        if let Some(newline) = before.rfind('\n') {
+            line_start += newline + 1;
+        }
+        let content = text[line_start..].lines().next().unwrap_or_default();
+        matches.push(Match {
+            path: path.to_owned(),
+            line,
+            columns: found.start() - line_start..found.end() - line_start,
+            preview: content.trim().chars().take(MAX_LINE_CHARS).collect(),
+        });
+    }
+    matches
+}
+
+/// The indices of the `items` that fuzzily match `query`, best first, at most `limit` of them.
+pub fn fuzzy<T: AsRef<str>>(items: &[T], query: &str, limit: usize) -> Vec<usize> {
+    if query.trim().is_empty() {
+        return (0..items.len().min(limit)).collect();
+    }
+    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+    let mut buffer = Vec::new();
+    let mut scored: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let item = item.as_ref();
+            let score = pattern.score(Utf32Str::new(item, &mut buffer), &mut matcher)?;
+            Some((Reverse(score), item.len(), index))
+        })
+        .collect();
+    scored.sort_unstable();
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, index)| index)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn case_matters_only_with_an_upper_case_letter() {
+        let find = |query, text| Query::new(query).unwrap().find_all(text);
+        assert_eq!(find("app", "App app"), [0..3, 4..7]);
+        assert_eq!(find("App", "App app"), std::slice::from_ref(&(0..3)));
+        assert_eq!(find("a.b", "axb a.b"), std::slice::from_ref(&(4..7)));
+        assert_eq!(find("ğı", "xĞIğı").last(), Some(&(4..8)));
+        assert!(Query::new("").is_none());
+    }
+
+    #[test]
+    fn searches_a_folder_with_unsaved_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join(".gitignore"), "out\n").unwrap();
+        fs::write(root.join("out"), "needle").unwrap();
+        fs::write(root.join("a.txt"), "one\n  a needle, a Needle\n").unwrap();
+        fs::write(root.join("b.txt"), "nothing").unwrap();
+        fs::write(root.join("c.bin"), b"needle\0").unwrap();
+        let unsaved = HashMap::from([(root.join("b.txt"), "\n\nneedle".to_owned())]);
+        let result = search_folder(root, &Query::new("needle").unwrap(), &unsaved, || false);
+        let places: Vec<_> = result
+            .matches
+            .iter()
+            .map(|m| (m.path.as_str(), m.line, m.columns.clone()))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                ("a.txt", 1, 4..10),
+                ("a.txt", 1, 14..20),
+                ("b.txt", 2, 0..6)
+            ]
+        );
+        assert_eq!(result.matches[0].preview, "a needle, a Needle");
+        assert!(!result.truncated);
+        let cancelled = search_folder(root, &Query::new("needle").unwrap(), &unsaved, || true);
+        assert!(cancelled.matches.is_empty());
+    }
+
+    #[test]
+    fn stops_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a"), "x\n".repeat(MAX_MATCHES * 2)).unwrap();
+        let result = search_folder(
+            dir.path(),
+            &Query::new("x").unwrap(),
+            &HashMap::new(),
+            || false,
+        );
+        assert_eq!(result.matches.len(), MAX_MATCHES);
+        assert!(result.truncated);
+    }
+
+    #[test]
+    fn fuzzy_puts_the_best_match_first() {
+        let paths = [
+            "crates/kod/src/view.rs",
+            "crates/kod/src/main.rs",
+            "README.md",
+        ];
+        assert_eq!(fuzzy(&paths, "main", 10), [1]);
+        assert_eq!(fuzzy(&paths, "kodview", 10), [0]);
+        assert_eq!(fuzzy(&paths, "", 2), [0, 1]);
+    }
+}

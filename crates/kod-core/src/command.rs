@@ -36,6 +36,13 @@ commands! {
     CloseTab, "tab.close", "Close Tab", ["mod+w"];
     NextTab, "tab.next", "Next Tab", ["ctrl+tab", "ctrl+pagedown"];
     PreviousTab, "tab.previous", "Previous Tab", ["ctrl+shift+tab", "ctrl+pageup"];
+    Find, "edit.find", "Find", ["mod+f"];
+    FindNext, "edit.find_next", "Find Next", ["f3"];
+    FindPrevious, "edit.find_previous", "Find Previous", ["shift+f3"];
+    GoToLine, "edit.go_to_line", "Go to Line", ["ctrl+g"];
+    GoToFile, "workspace.go_to_file", "Go to File", ["mod+p"];
+    SearchFolder, "workspace.search", "Search in Folder", ["mod+shift+f"];
+    ShowCommands, "view.commands", "Show Commands", ["mod+shift+p", "f1"];
     ToggleComment, "edit.toggle_comment", "Toggle Comment", ["mod+/"];
     ToggleSidebar, "view.toggle_sidebar", "Toggle Sidebar", ["mod+b"];
     RefreshFiles, "workspace.refresh", "Refresh File Tree", ["f5"];

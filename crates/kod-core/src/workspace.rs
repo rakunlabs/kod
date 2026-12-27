@@ -24,16 +24,12 @@ pub struct Listing {
 /// Names that are not UTF-8 are left out too.
 pub fn list(root: &Path) -> Listing {
     let mut listing = Listing::default();
-    let walk = WalkBuilder::new(root)
-        .hidden(false)
-        .require_git(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
-        .build();
-    for entry in walk.flatten().filter(|entry| entry.depth() > 0) {
-        let Ok(relative) = entry.path().strip_prefix(root) else {
-            continue;
-        };
-        let Some(path) = relative.to_str() else {
+    for entry in walk(root)
+        .build()
+        .flatten()
+        .filter(|entry| entry.depth() > 0)
+    {
+        let Some(path) = relative(root, entry.path()) else {
             continue;
         };
         if listing.entries.len() == MAX_ENTRIES {
@@ -41,12 +37,26 @@ pub fn list(root: &Path) -> Listing {
             break;
         }
         listing.entries.push(Entry {
-            path: path.replace(std::path::MAIN_SEPARATOR, "/"),
+            path,
             dir: entry.file_type().is_some_and(|kind| kind.is_dir()),
         });
     }
     listing.entries.sort();
     listing
+}
+
+pub(crate) fn walk(root: &Path) -> WalkBuilder {
+    let mut walk = WalkBuilder::new(root);
+    walk.hidden(false)
+        .require_git(false)
+        .filter_entry(|entry| entry.file_name() != ".git");
+    walk
+}
+
+/// The path of an [`Entry`], or `None` when it is not UTF-8.
+pub(crate) fn relative(root: &Path, path: &Path) -> Option<String> {
+    let path = path.strip_prefix(root).ok()?.to_str()?;
+    Some(path.replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 #[cfg(test)]

@@ -3,18 +3,22 @@ use std::path::Path;
 use kod_core::command::Command;
 use kod_core::wsl;
 use kod_lang::{Indent, IndentStyle, Language};
-use rune::{Cx, El, Keybind, Tx, col, row, text};
+use rune::{Color, Cx, El, Keybind, TextHighlight, Tx, col, row, text};
 use rune_kit::code_editor::IndentStyle as EditorIndent;
 use rune_kit::shell::{SplitView, TabItem, TabOrientation, TabStrip};
 use rune_kit::{
-    Button, ButtonVariant, CodeEditor, Dialog, FileNode, IconButton, IconButtonVariant, Kit, Tree,
-    TreeItem, file_icon, root,
+    Button, ButtonVariant, CodeEditor, Dialog, FileNode, FindBar, IconButton, IconButtonVariant,
+    Kit, PopupItem, PopupList, TextInput, Tree, TreeItem, file_icon, root,
 };
 
-use crate::app::{App, Doc, Prompt, editor_key};
+use crate::app::{App, CARET_KEY, Doc, Prompt, editor_key};
+use crate::picker::{Choice, Picker, PickerKind};
 
 const TAB_BAR_HEIGHT: f32 = 40.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
+const PICKER_HEIGHT: f32 = 420.0;
+/// Only this many matches around the current one are marked in the text.
+const MAX_MARKED: usize = 2000;
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let k = Kit::neutral(true);
@@ -24,7 +28,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     main = match app.active_doc() {
         Some(doc) => main
             .child(tabs(app, cx, &k, &mut layer))
-            .child(editor(doc, cx, &k)),
+            .child(editor(app, doc, cx, &k)),
         None => main.child(welcome(&k)),
     };
 
@@ -50,6 +54,9 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     }
     window = window.child(status_bar(app, &k));
 
+    if let Some(picker) = &app.picker {
+        picker_dialog(app, picker, &k, &mut layer);
+    }
     if let Some(prompt) = app.prompt {
         prompt_dialog(app, prompt, &k, &mut layer);
     }
@@ -65,7 +72,7 @@ fn sidebar(app: &App, k: &Kit) -> El {
     )
     .name("Files")
     .row(TreeItem::file)
-    .on_open(|app: &mut App, id, tx| app.open_entry(id, tx))
+    .on_open(|app: &mut App, id, tx| app.open_entry(id, None, tx))
     .open_on_click(true)
     .scroll_bar(true)
     .build(app, k)
@@ -136,7 +143,7 @@ fn tabs(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(strip)
 }
 
-fn editor(doc: &Doc, cx: &mut Cx<App>, k: &Kit) -> El {
+fn editor(app: &App, doc: &Doc, cx: &mut Cx<App>, k: &Kit) -> El {
     let id = doc.id;
     let height = cx.layout_size("editor-area").map_or(600.0, |size| size[1]);
     let indent = doc
@@ -163,6 +170,8 @@ fn editor(doc: &Doc, cx: &mut Cx<App>, k: &Kit) -> El {
         .auto_close_pairs(true)
         .reveal_caret_on_focus(false)
         .layout_handle(&doc.layout)
+        .text_highlights(find_highlights(app, k))
+        .text_highlight(TextHighlight::caret(doc.edit.focus, Color::TRANSPARENT).key(CARET_KEY))
         .on_edit_opt(move |app: &mut App| app.doc_mut(id).map(|doc| &mut doc.edit))
         .on_change(move |app: &mut App, _| {
             if let Some(doc) = app.doc_mut(id) {
@@ -170,21 +179,160 @@ fn editor(doc: &Doc, cx: &mut Cx<App>, k: &Kit) -> El {
             }
         })
         .build(k);
-    col()
+    let area = col()
         .key("editor-area")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(editor)
+        .child(editor);
+    if app.find.open {
+        area.child(find_bar(app, k))
+    } else {
+        area
+    }
+}
+
+fn find_highlights(app: &App, k: &Kit) -> Vec<TextHighlight> {
+    if !app.find.open {
+        return Vec::new();
+    }
+    let current = app.current_match();
+    let caret = app.active_doc().map_or(0, |doc| doc.edit.focus);
+    let near = app
+        .find
+        .matches
+        .partition_point(|found| found.start < caret);
+    let first = near.saturating_sub(MAX_MARKED / 2);
+    let matches = app
+        .find
+        .matches
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(MAX_MARKED);
+    matches
+        .map(|(index, found)| k.find_highlight(found.clone(), current == Some(index)))
+        .collect()
+}
+
+fn find_bar(app: &App, k: &Kit) -> El {
+    let bar = FindBar::new(&app.find.query)
+        .placeholder("Find")
+        .matches(app.current_match(), app.find.matches.len())
+        .on_edit(|app: &mut App| &mut app.find.query)
+        .on_change(|app: &mut App, tx| app.find_typed(tx))
+        .on_step(|app: &mut App, forward, tx| app.step_find(forward, tx))
+        .on_close(|app: &mut App, tx| app.close_find(tx))
+        .build(k)
+        .key("find");
+    row()
+        .key("find-place")
+        .pin(None, Some(8.0), Some(20.0), None)
+        .child(bar)
+}
+
+fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
+    let (title, placeholder) = match picker.kind {
+        PickerKind::Files => ("Go to File", "File name"),
+        PickerKind::Commands => ("Commands", "Command"),
+        PickerKind::Line => ("Go to Line", "Line, or line:column"),
+        PickerKind::Search => ("Search in Folder", "Text"),
+    };
+    let needs_folder =
+        matches!(picker.kind, PickerKind::Files | PickerKind::Search) && app.root.is_none();
+    let empty = match picker.kind {
+        _ if needs_folder => "Open a folder first",
+        PickerKind::Line => "Type a line number, such as 12 or 12:5",
+        PickerKind::Search if picker.query.text.is_empty() => "Type the text to find",
+        PickerKind::Search if picker.searching => "Searching…",
+        _ => "No matches",
+    };
+    let input = TextInput::new(&picker.query)
+        .label(title)
+        .placeholder(placeholder)
+        .leading_icon(k.glyph.search)
+        .width(None)
+        .autofocus()
+        .on_edit_opt(|app: &mut App| app.picker.as_mut().map(|picker| &mut picker.query))
+        .on_change(|app: &mut App, _| app.update_picker())
+        .build(k)
+        .key("picker-query");
+
+    let choices = picker.choices.clone();
+    let kit = k.clone();
+    let list = PopupList::<App>::new("picker-list", "")
+        .label(title)
+        .max_height(PICKER_HEIGHT - 80.0)
+        .from_count(choices.len(), move |index| {
+            picker_row(index, &choices[index], &kit)
+        })
+        .active((!picker.choices.is_empty()).then_some(picker.active))
+        .empty_message(empty)
+        .on_active(|app: &mut App, index| {
+            if let Some(picker) = &mut app.picker {
+                picker.active = index;
+            }
+        })
+        .on_choose(|app: &mut App, id, tx| {
+            if let Ok(index) = id.parse() {
+                app.choose(index, tx);
+            }
+        })
+        .build_list(k);
+
+    let mut body = col()
+        .w_full()
+        .h_full()
+        .padding(8.0)
+        .gap(6.0)
+        .child(input)
+        .child(list);
+    if picker.truncated {
+        let note = format!("Showing the first {} matches", picker.choices.len());
+        body = body.child(text(note).font(k.ty.small).color(k.c.text_faint).px(8.0));
+    }
+    Dialog::new("picker", title)
+        .header(false)
+        .body_padded(false)
+        .body_scrollable(false)
+        .width(640.0)
+        .height(PICKER_HEIGHT)
+        .open(true)
+        .on_close_tx(|app: &mut App, tx| app.close_picker(tx))
+        .child(body)
+        .build(k, layer);
+}
+
+fn picker_row(index: usize, choice: &Choice, k: &Kit) -> PopupItem {
+    let id = index.to_string();
+    let detail = |label: String| text(label).font(k.ty.small).color(k.c.text_faint);
+    match choice {
+        Choice::File(path) => {
+            let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+            PopupItem::new(id, name).trailing(detail(dir.to_owned()))
+        }
+        Choice::Command(command) => {
+            PopupItem::new(id, command.title()).trailing(detail(shortcut(*command)))
+        }
+        Choice::Line(line, _) => PopupItem::new(id, format!("Go to line {}", line + 1)),
+        Choice::Match(found) => {
+            let name = found.path.rsplit('/').next().unwrap_or_default();
+            PopupItem::new(id, found.preview.clone())
+                .trailing(detail(format!("{name}:{}", found.line + 1)))
+        }
+    }
+}
+
+fn shortcut(command: Command) -> String {
+    command
+        .keys()
+        .first()
+        .map(|key| Keybind::new(key).label())
+        .unwrap_or_default()
 }
 
 fn welcome(k: &Kit) -> El {
     let button = |command: Command| {
-        let keys = command
-            .keys()
-            .first()
-            .map(|key| Keybind::new(key).label())
-            .unwrap_or_default();
         row()
             .w_full()
             .center_y()
@@ -196,7 +344,11 @@ fn welcome(k: &Kit) -> El {
                     .build(k)
                     .key(command.id()),
             )
-            .child(text(keys).font(k.ty.small).color(k.c.text_faint))
+            .child(
+                text(shortcut(command))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            )
     };
     col().w_full().grow(1.0).center().child(
         col()
@@ -211,7 +363,8 @@ fn welcome(k: &Kit) -> El {
             )
             .child(button(Command::OpenFolder))
             .child(button(Command::OpenFile))
-            .child(button(Command::NewFile)),
+            .child(button(Command::NewFile))
+            .child(button(Command::ShowCommands)),
     )
 }
 

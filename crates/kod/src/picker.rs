@@ -188,14 +188,7 @@ impl App {
             Choice::Command(command) => self.run(command, tx),
             Choice::Line(line, column) => self.go_to_line(line, column, tx),
             Choice::Match(found) => {
-                self.open_entry(
-                    &found.path,
-                    Some(Place {
-                        line: found.line,
-                        columns: found.columns,
-                    }),
-                    tx,
-                );
+                self.open_entry(&found.path, Some(Place::new(found.line, found.columns)), tx);
             }
         }
     }

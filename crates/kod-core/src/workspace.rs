@@ -1,6 +1,6 @@
 //! The folder open in the editor.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 
@@ -43,6 +43,21 @@ pub fn list(root: &Path) -> Listing {
     }
     listing.entries.sort();
     listing
+}
+
+/// The directory of the project that the file `path` belongs to: the outermost one in `folder` that
+/// has one of the `markers`. A file outside of `folder` belongs to the innermost one.
+pub fn project_root(path: &Path, markers: &[String], folder: Option<&Path>) -> PathBuf {
+    let has_marker = |dir: &&Path| markers.iter().any(|marker| dir.join(marker).exists());
+    let dirs = || path.ancestors().skip(1);
+    match folder.filter(|folder| path.starts_with(folder)) {
+        Some(folder) => {
+            let inside = dirs().take_while(|dir| dir.starts_with(folder));
+            inside.filter(has_marker).last().unwrap_or(folder)
+        }
+        None => dirs().find(has_marker).or(path.parent()).unwrap_or(path),
+    }
+    .to_owned()
 }
 
 pub(crate) fn walk(root: &Path) -> WalkBuilder {
@@ -92,5 +107,20 @@ mod tests {
             ]
         );
         assert!(!listing.truncated);
+    }
+
+    #[test]
+    fn finds_the_project_of_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("a/crates/b/src")).unwrap();
+        fs::write(root.join("a/Cargo.toml"), "").unwrap();
+        fs::write(root.join("a/crates/b/Cargo.toml"), "").unwrap();
+        let file = root.join("a/crates/b/src/lib.rs");
+        let markers = ["Cargo.toml".to_owned()];
+        assert_eq!(project_root(&file, &markers, Some(root)), root.join("a"));
+        assert_eq!(project_root(&file, &markers, None), root.join("a/crates/b"));
+        assert_eq!(project_root(&file, &[], Some(root)), root);
+        assert_eq!(project_root(&file, &[], None), root.join("a/crates/b/src"));
     }
 }

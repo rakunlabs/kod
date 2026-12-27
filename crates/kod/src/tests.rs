@@ -348,3 +348,142 @@ fn runs_a_command_from_the_list() {
     press(&mut rt, Key::Enter, Mods::NONE);
     assert_eq!(rt.state.docs[0].edit.text, "// a");
 }
+
+/// Opens a file that has `fake_server.py` as its language server.
+#[cfg(unix)]
+fn open_with_server(content: &str) -> (tempfile::TempDir, std::path::PathBuf, Runtime<App>) {
+    let dir = tempfile::tempdir().unwrap();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/fake_server.py");
+    let pack = format!(
+        "name = \"Fake\"\nextensions = [\"fake\"]\n[[lsp]]\ncommand = \"python3\"\nargs = [{script:?}]\n"
+    );
+    let packs = dir.path().join("packs");
+    fs::create_dir(&packs).unwrap();
+    fs::write(packs.join("fake.toml"), pack).unwrap();
+    let path = dir.path().join("a.fake");
+    fs::write(&path, content).unwrap();
+    let app = App::new(vec![path.clone()], Some(&packs));
+    let mut rt = build(app).headless_runtime(
+        (1000.0, 700.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    // The first diagnostics say that the server has read the file.
+    wait(&mut rt, "the server", |app| {
+        app.docs.first().is_some_and(|doc| !doc.marks.is_empty())
+    });
+    (dir, path, rt)
+}
+
+#[cfg(unix)]
+#[test]
+fn shows_problems_and_moves_them_with_the_text() {
+    let (_dir, _path, mut rt) = open_with_server("ğ bad\nbad");
+    let ranges = |rt: &Runtime<App>| {
+        rt.state.docs[0]
+            .marks
+            .iter()
+            .map(|m| m.range.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ranges(&rt), [3..6, 7..10]);
+    press(&mut rt, Key::Function(8), Mods::NONE);
+    press(&mut rt, Key::Function(8), Mods::NONE);
+    assert_eq!(selected(&rt), (7, 7));
+    type_text(&mut rt, "x");
+    assert_eq!(ranges(&rt), [3..6, 8..11]);
+}
+
+#[cfg(unix)]
+#[test]
+fn completes_words() {
+    let (_dir, _path, mut rt) = open_with_server("bad\n");
+    type_text(&mut rt, "a");
+    wait(&mut rt, "the menu", |app| app.lsp.menu.is_some());
+    type_text(&mut rt, "p");
+    assert_eq!(rt.state.lsp.menu.as_ref().unwrap().shown.len(), 2);
+    press(&mut rt, Key::Down, Mods::NONE);
+    press(&mut rt, Key::Up, Mods::NONE);
+    press(&mut rt, Key::Enter, Mods::NONE);
+    assert_eq!(rt.state.docs[0].edit.text, "import apple\napplebad\n");
+    assert_eq!(selected(&rt), (18, 18));
+    assert!(rt.state.lsp.menu.is_none());
+    command(&mut rt, 'z');
+    assert_eq!(rt.state.docs[0].edit.text, "apbad\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_menu_closes_when_the_caret_moves() {
+    let (_dir, _path, mut rt) = open_with_server("bad\n");
+    type_text(&mut rt, "a");
+    wait(&mut rt, "the menu", |app| app.lsp.menu.is_some());
+    press(&mut rt, Key::Left, Mods::NONE);
+    assert!(rt.state.lsp.menu.is_none());
+    press(&mut rt, Key::Enter, Mods::NONE);
+    assert_eq!(rt.state.docs[0].edit.text, "\nabad\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn goes_to_a_definition_and_back() {
+    let (_dir, _path, mut rt) = open_with_server("bad\n target");
+    press(&mut rt, Key::Function(12), Mods::NONE);
+    wait(&mut rt, "the jump", |app| app.docs[0].edit.focus == 5);
+    command(&mut rt, '-');
+    assert_eq!(selected(&rt), (0, 0));
+}
+
+#[cfg(unix)]
+#[test]
+fn formats_a_file() {
+    let (_dir, _path, mut rt) = open_with_server("bad  bad");
+    press(&mut rt, Key::Text("f".into()), Mods::ALT | Mods::SHIFT);
+    wait(&mut rt, "the format", |app| {
+        app.docs[0].edit.text == "bad bad"
+    });
+    assert!(rt.state.docs[0].dirty);
+}
+
+#[cfg(unix)]
+#[test]
+fn shows_a_card_under_the_pointer() {
+    let (_dir, _path, mut rt) = open_with_server("bad word");
+    rt.settle_all();
+    let [x, y, ..] = rt.state.docs[0].layout.text_rect().unwrap();
+    rt.pointer_move(x + 4.0, y + 8.0);
+    wait(&mut rt, "the card", |app| {
+        app.lsp
+            .card
+            .as_ref()
+            .is_some_and(|card| card.text.is_some())
+    });
+    rt.settle_all();
+    rt.pointer_move(x + 400.0, y + 300.0);
+    wait(&mut rt, "the card to close", |app| app.lsp.card.is_none());
+}
+
+#[test]
+fn a_missing_server_is_not_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack = "name = \"X\"\nextensions = [\"x\"]\n[[lsp]]\ncommand = \"kod-no-such-server\"\n";
+    fs::write(dir.path().join("x.toml"), pack).unwrap();
+    let path = dir.path().join("a.x");
+    let app = App::new(vec![path], Some(dir.path()));
+    let mut rt = build(app).headless_runtime(
+        (1000.0, 700.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    wait(&mut rt, "the server", |app| {
+        app.lsp
+            .servers
+            .iter()
+            .any(|server| server.stopped().is_some())
+    });
+    assert_eq!(rt.state.notice, None);
+}

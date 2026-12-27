@@ -11,6 +11,7 @@ use kod_core::search::Matches;
 use kod_core::text::toggle_comment;
 use kod_core::workspace::{self, Listing};
 use kod_lang::{Language, Registry};
+use kod_lsp::{Encoding, Position};
 use rune::{
     Chord, CloseResponse, FileDialogOptions, Key, KeyEvent, Mods, QuitResponse, TextEdit, Tx, Waker,
 };
@@ -19,14 +20,33 @@ use rune_kit::shell::{PaneState, TabDragState, TabReorder};
 use rune_kit::{FileNode, FileTree, TreeModel};
 
 use crate::find::Find;
+use crate::lsp::{Lsp, Mark, ServerId};
 use crate::picker::{Picker, PickerKind};
 
 pub type DocId = u64;
 
-/// A place in a file, counted from 0. The columns are bytes.
+/// A place in a file that may not be open yet.
 pub struct Place {
-    pub line: usize,
-    pub columns: Range<usize>,
+    pub range: kod_lsp::Range,
+    pub encoding: Encoding,
+}
+
+impl Place {
+    /// A line and the bytes in it, counted from 0.
+    pub fn new(line: usize, columns: Range<usize>) -> Self {
+        let at = |column| Position {
+            line: line as u32,
+            character: column as u32,
+        };
+        let range = kod_lsp::Range {
+            start: at(columns.start),
+            end: at(columns.end),
+        };
+        Self {
+            range,
+            encoding: Encoding::Utf8,
+        }
+    }
 }
 
 pub struct Doc {
@@ -38,6 +58,12 @@ pub struct Doc {
     pub format: Format,
     pub dirty: bool,
     pub layout: CodeLayoutHandle,
+    /// The directory a language server for the file works in.
+    pub project: Option<PathBuf>,
+    /// Problems in the text, by position.
+    pub marks: Vec<Mark>,
+    /// The length of the text when [`Self::changed`] last ran.
+    len: usize,
     /// The text on disk, as last read or written.
     saved: String,
     stamp: Option<Stamp>,
@@ -55,8 +81,13 @@ impl Doc {
         }
     }
 
-    pub fn update_dirty(&mut self) {
+    /// Has to run after every edit. Returns how much longer the text is.
+    pub fn changed(&mut self) -> isize {
         self.dirty = self.edit.text != self.saved;
+        let grown = self.edit.text.len() as isize - self.len as isize;
+        self.len = self.edit.text.len();
+        self.move_marks(grown);
+        grown
     }
 }
 
@@ -76,6 +107,7 @@ pub enum Message {
     },
     Loaded {
         path: PathBuf,
+        project: PathBuf,
         place: Option<Place>,
         result: Result<Loaded, LoadError>,
     },
@@ -86,12 +118,20 @@ pub enum Message {
     Saved {
         id: DocId,
         path: PathBuf,
+        project: PathBuf,
         text: String,
         result: Result<Stamp, SaveError>,
     },
     Searched {
         generation: u64,
         result: Matches,
+    },
+    Server {
+        server: ServerId,
+        event: kod_lsp::Event,
+    },
+    HoverRested {
+        generation: u64,
     },
 }
 
@@ -108,6 +148,7 @@ pub struct App {
     pub prompt: Option<Prompt>,
     pub find: Find,
     pub picker: Option<Picker>,
+    pub lsp: Lsp,
     /// Counts folder searches, so that an outdated one can tell and stop.
     pub search_generation: Arc<AtomicU64>,
     languages: Registry,
@@ -152,6 +193,7 @@ impl App {
             prompt: None,
             find: Find::default(),
             picker: None,
+            lsp: Lsp::default(),
             search_generation: Arc::default(),
             languages,
             keys: keys.collect(),
@@ -197,15 +239,8 @@ impl App {
         delay: Duration,
         work: impl FnOnce() -> Message + Send + 'static,
     ) {
-        let sender = self.sender.clone();
-        let waker = self.waker.clone();
-        let work = move || {
-            if sender.send(work()).is_ok()
-                && let Some(wake) = waker
-            {
-                wake();
-            }
-        };
+        let deliver = self.deliver();
+        let work = move || deliver(work());
         let spawned = if delay.is_zero() {
             rune::task::spawn("kod-work", work)
         } else {
@@ -213,6 +248,19 @@ impl App {
         };
         if let Err(e) = spawned {
             self.notice = Some(format!("Could not start a background task: {e}"));
+        }
+    }
+
+    /// Sends messages to [`Self::poll`] from any thread.
+    pub fn deliver(&self) -> impl Fn(Message) + Send + 'static {
+        let sender = self.sender.clone();
+        let waker = self.waker.clone();
+        move |message| {
+            if sender.send(message).is_ok()
+                && let Some(wake) = &waker
+            {
+                wake();
+            }
         }
     }
 
@@ -224,20 +272,27 @@ impl App {
                 Message::Listed { root, listing } => self.listed(root, listing),
                 Message::Loaded {
                     path,
+                    project,
                     place,
                     result,
-                } => self.loaded(path, place, result, tx),
+                } => self.loaded(path, project, place, result, tx),
                 Message::Reloaded { id, result } => self.reloaded(id, result),
                 Message::Saved {
                     id,
                     path,
+                    project,
                     text,
                     result,
-                } => self.saved(id, path, text, result, tx),
+                } => self.saved(id, path, project, text, result, tx),
                 Message::Searched { generation, result } => self.searched(generation, result),
+                Message::Server { server, event } => self.on_server(server, event, tx),
+                Message::HoverRested { generation } => self.hover_rested(generation),
             }
         }
-        self.sync_find() || changed
+        self.sync_servers();
+        changed |= self.check_menu();
+        changed |= self.sync_find();
+        changed
     }
 
     pub fn on_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -265,6 +320,9 @@ impl App {
             self.run(command, tx);
             return true;
         }
+        if self.menu_key(event) {
+            return true;
+        }
         let escape = event.key == Key::Escape && event.mods == Mods::NONE;
         if escape
             && self.find.open
@@ -286,7 +344,7 @@ impl App {
                     format: Format::default(),
                     stamp: None,
                 };
-                let id = self.add_doc(None, empty);
+                let id = self.add_doc(None, None, empty);
                 self.select(id, tx);
             }
             Command::OpenFile => {
@@ -333,6 +391,18 @@ impl App {
             Command::GoToFile => self.open_picker(PickerKind::Files, tx),
             Command::SearchFolder => self.open_picker(PickerKind::Search, tx),
             Command::ShowCommands => self.open_picker(PickerKind::Commands, tx),
+            Command::Complete => self.complete(),
+            Command::Format => self.format(),
+            Command::GoToDefinition => {
+                if let Some(doc) = self.active_doc()
+                    && !self.go_to_definition(doc.edit.focus)
+                {
+                    self.notice = Some("No language server can find definitions here".into());
+                }
+            }
+            Command::GoBack => self.go_back(tx),
+            Command::NextProblem => self.next_problem(tx),
+            Command::RestartServers => self.restart_servers(),
             Command::ToggleComment => self.toggle_comment(),
             Command::ToggleSidebar => self.sidebar.toggle(),
             Command::RefreshFiles => self.refresh_files(),
@@ -351,6 +421,7 @@ impl App {
         self.files = TreeModel::new();
         self.paths.clear();
         self.root = Some(root);
+        self.stop_idle_servers();
         self.refresh_files();
     }
 
@@ -416,16 +487,29 @@ impl App {
     }
 
     pub fn open_file(&mut self, path: PathBuf, place: Option<Place>) {
+        let project = self.find_project(&path);
         self.spawn(move || Message::Loaded {
             result: file::load(&path),
+            project: project(),
             path,
             place,
         });
     }
 
+    /// Looks for a file's project. It reads the disk, so it is for background work.
+    fn find_project(&self, path: &Path) -> impl FnOnce() -> PathBuf + Send + 'static {
+        let markers = self
+            .language_for(Some(path))
+            .map(|language| language.root)
+            .unwrap_or_default();
+        let (path, folder) = (path.to_owned(), self.root.clone());
+        move || workspace::project_root(&path, &markers, folder.as_deref())
+    }
+
     fn loaded(
         &mut self,
         path: PathBuf,
+        project: PathBuf,
         place: Option<Place>,
         result: Result<Loaded, LoadError>,
         tx: &mut Tx,
@@ -440,14 +524,19 @@ impl App {
         }
         match result {
             Ok(loaded) => {
-                let id = self.add_doc(Some(path), loaded);
+                let id = self.add_doc(Some(path), Some(project), loaded);
                 self.show(id, place, tx);
             }
             Err(e) => self.notice = Some(format!("Could not open {}: {e}", path.display())),
         }
     }
 
-    fn add_doc(&mut self, path: Option<PathBuf>, loaded: Loaded) -> DocId {
+    fn add_doc(
+        &mut self,
+        path: Option<PathBuf>,
+        project: Option<PathBuf>,
+        loaded: Loaded,
+    ) -> DocId {
         let id = self.next_id;
         self.next_id += 1;
         let mut edit = TextEdit::new(loaded.text.clone());
@@ -460,6 +549,9 @@ impl App {
             format: loaded.format,
             dirty: false,
             layout: CodeLayoutHandle::new(),
+            project,
+            marks: Vec::new(),
+            len: loaded.text.len(),
             saved: loaded.text,
             stamp: loaded.stamp,
             saving: false,
@@ -494,7 +586,7 @@ impl App {
                 doc.saved = loaded.text;
                 doc.format = loaded.format;
                 doc.stamp = loaded.stamp;
-                doc.update_dirty();
+                doc.changed();
             }
             Err(e) => self.notice = Some(format!("Could not reload the file: {e}")),
         }
@@ -514,18 +606,20 @@ impl App {
     }
 
     /// Selects a document, and `place` in it when given.
-    fn show(&mut self, id: DocId, place: Option<Place>, tx: &mut Tx) {
-        let Some(Place { line, columns }) = place else {
-            return self.select(id, tx);
-        };
+    pub fn show(&mut self, id: DocId, place: Option<Place>, tx: &mut Tx) {
+        match (place, self.doc(id)) {
+            (Some(place), Some(doc)) => {
+                let range = place.range.to_bytes(&doc.edit.text, place.encoding);
+                self.show_bytes(id, range, tx);
+            }
+            _ => self.select(id, tx),
+        }
+    }
+
+    pub fn show_bytes(&mut self, id: DocId, range: Range<usize>, tx: &mut Tx) {
         let Some(doc) = self.doc_mut(id) else { return };
-        let bounds = line_bounds(&doc.edit, line);
-        let byte = |column: usize| {
-            doc.edit
-                .text
-                .floor_char_boundary((bounds.start + column).min(bounds.end))
-        };
-        let (start, end) = (byte(columns.start), byte(columns.end));
+        let byte = |at| doc.edit.text.floor_char_boundary(at);
+        let (start, end) = (byte(range.start), byte(range.end));
         doc.edit.clear_extra_carets();
         doc.edit.set_selection(start, end);
         self.active = Some(id);
@@ -533,21 +627,17 @@ impl App {
         self.reveal_caret(tx);
     }
 
+    /// Goes to a line and a column in characters, counted from 0.
     pub fn go_to_line(&mut self, line: usize, column: usize, tx: &mut Tx) {
         let Some(doc) = self.active_doc() else { return };
-        let text = &doc.edit.text[line_bounds(&doc.edit, line)];
+        let bounds = line_bounds(&doc.edit, line);
+        let text = &doc.edit.text[bounds.clone()];
         let column = text
             .char_indices()
             .nth(column)
             .map_or(text.len(), |(byte, _)| byte);
-        self.show(
-            doc.id,
-            Some(Place {
-                line,
-                columns: column..column,
-            }),
-            tx,
-        );
+        let caret = bounds.start + column;
+        self.show_bytes(doc.id, caret..caret, tx);
     }
 
     pub fn focus_editor(&self, tx: &mut Tx) {
@@ -612,7 +702,7 @@ impl App {
         } else {
             edit.set_selection(from, from + block.len());
         }
-        doc.update_dirty();
+        doc.changed();
     }
 
     pub fn save(&mut self, id: DocId, tx: &mut Tx) {
@@ -649,11 +739,13 @@ impl App {
         }
         doc.saving = true;
         let (text, format, stamp) = (doc.edit.text.clone(), doc.format, doc.stamp);
+        let project = self.find_project(&path);
         self.spawn(move || {
             let result = file::save(&path, &text, format, stamp, force);
             Message::Saved {
                 id,
                 path,
+                project: project(),
                 text,
                 result,
             }
@@ -673,6 +765,7 @@ impl App {
         &mut self,
         id: DocId,
         path: PathBuf,
+        project: PathBuf,
         text: String,
         result: Result<Stamp, SaveError>,
         tx: &mut Tx,
@@ -694,13 +787,15 @@ impl App {
         let Some(doc) = self.doc_mut(id) else { return };
         let is_new = doc.stamp.is_none() || doc.path.as_ref() != Some(&path);
         doc.path = Some(path);
+        doc.project = Some(project);
         doc.language = language;
         doc.stamp = Some(stamp);
         doc.saved = text;
         doc.saving = false;
-        doc.update_dirty();
+        doc.changed();
         let save_again = std::mem::take(&mut doc.save_again) && doc.dirty;
         let close = doc.close_after_save && !doc.dirty;
+        self.tell_saved(id);
         if save_again {
             self.save(id, tx);
         } else if close {

@@ -43,6 +43,12 @@ commands! {
     GoToFile, "workspace.go_to_file", "Go to File", ["mod+p"];
     SearchFolder, "workspace.search", "Search in Folder", ["mod+shift+f"];
     ShowCommands, "view.commands", "Show Commands", ["mod+shift+p", "f1"];
+    Complete, "edit.complete", "Show Completions", ["ctrl+space"];
+    Format, "edit.format", "Format File", ["shift+alt+f"];
+    GoToDefinition, "go.definition", "Go to Definition", ["f12"];
+    GoBack, "go.back", "Go Back", ["ctrl+-"];
+    NextProblem, "go.next_problem", "Next Problem", ["f8"];
+    RestartServers, "lsp.restart", "Restart Language Servers", [];
     ToggleComment, "edit.toggle_comment", "Toggle Comment", ["mod+/"];
     ToggleSidebar, "view.toggle_sidebar", "Toggle Sidebar", ["mod+b"];
     RefreshFiles, "workspace.refresh", "Refresh File Tree", ["f5"];

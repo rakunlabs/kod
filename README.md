@@ -8,7 +8,7 @@ A code editor written in Rust, drawn on the GPU with [Rune](https://github.com/a
 
 ![The file tree next to a Rust file](docs/editor.png)
 
-kod is at an early stage. It edits files with syntax highlighting and multiple cursors, and searches files and folders. Language servers and a terminal are still to come.
+kod is at an early stage. It edits files with syntax highlighting and multiple cursors, searches files and folders, and uses language servers for completions, problems and definitions. Git and a terminal are still to come.
 
 ## Install
 
@@ -31,7 +31,7 @@ kod .               # a folder
 kod . src/main.rs   # a folder and a file in it
 ```
 
-`Ctrl` is `Cmd` on macOS, except in `Ctrl+Tab` and `Ctrl+G`.
+`Ctrl` is `Cmd` on macOS, except in `Ctrl+Tab`, `Ctrl+G`, `Ctrl+-` and `Ctrl+Space`.
 
 | Key | Does |
 |---|---|
@@ -45,6 +45,12 @@ kod . src/main.rs   # a folder and a file in it
 | `Ctrl+F` `F3` `Shift+F3` | Find in the file, next match, previous match |
 | `Ctrl+Shift+F` | Search in the folder |
 | `Ctrl+G` | Go to a line |
+| `F12` `Ctrl+click` | Go to the definition |
+| `Ctrl+-` | Go back |
+| `F8` | Go to the next problem |
+| `Ctrl+Space` | Show completions |
+| `Shift+Alt+F` | Format the file |
+| `Alt+click` | Add a cursor |
 | `Ctrl+/` | Comment or uncomment lines |
 | `Ctrl+B` | Show or hide the sidebar |
 | `F5` | Refresh the file tree |
@@ -71,7 +77,17 @@ A file with the name of a built-in one only replaces the settings it contains. F
 indent = { style = "tab", width = 8 }
 ```
 
-The `lsp` and `formatter` settings are not used yet.
+The `formatter` setting is not used yet.
+
+### Language servers
+
+kod starts the servers in a language's `lsp` setting when you open a file, if they are in your `PATH`. It doesn't install them. For Rust, for example, run `rustup component add rust-analyzer`.
+
+The status bar shows the server's name. If it is yellow, the server isn't running, and pointing at it shows why. After installing a server, run `Restart Language Servers` from the command list.
+
+For files in WSL, the servers run inside WSL, so install them there.
+
+Some servers run code from the project, such as build scripts. Only open folders you trust.
 
 ## Develop
 
@@ -86,6 +102,7 @@ cargo clippy --workspace --all-targets
 | `kod` | The window and its state |
 | `kod-core` | Files, folders, search and commands |
 | `kod-lang` | Language files |
+| `kod-lsp` | The language server client |
 
 To release, set the version in `Cargo.toml`, commit it with `Cargo.lock`, and push a matching tag such as `v0.1.0`. GitHub Actions builds the binaries and publishes the release.
 

@@ -4,6 +4,7 @@
 
 mod app;
 mod find;
+mod lsp;
 mod picker;
 #[cfg(test)]
 mod tests;

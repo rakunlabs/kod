@@ -3,12 +3,17 @@ use std::path::Path;
 use kod_core::command::Command;
 use kod_core::wsl;
 use kod_lang::{Indent, IndentStyle, Language};
-use rune::{Color, Cx, El, Keybind, TextHighlight, Tx, col, row, text};
+use kod_lsp::Severity;
+use rune::{
+    Align, Color, Cx, El, Keybind, MultiCaretClick, ScrollSpec, Side, TextDecoration,
+    TextHighlight, Tx, col, row, text,
+};
 use rune_kit::code_editor::IndentStyle as EditorIndent;
 use rune_kit::shell::{SplitView, TabItem, TabOrientation, TabStrip};
 use rune_kit::{
-    Button, ButtonVariant, CodeEditor, Dialog, FileNode, FindBar, IconButton, IconButtonVariant,
-    Kit, PopupItem, PopupList, TextInput, Tree, TreeItem, file_icon, root,
+    Button, ButtonVariant, CodeEditor, Dialog, FileNode, FindBar, HoverCard, IconButton,
+    IconButtonVariant, Kit, Markdown, Placement, PopupItem, PopupList, TextInput, Tree, TreeItem,
+    file_icon, root,
 };
 
 use crate::app::{App, CARET_KEY, Doc, Prompt, editor_key};
@@ -16,6 +21,7 @@ use crate::picker::{Choice, Picker, PickerKind};
 
 const TAB_BAR_HEIGHT: f32 = 40.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
+const CARD_HEIGHT: f32 = 320.0;
 const PICKER_HEIGHT: f32 = 420.0;
 /// Only this many matches around the current one are marked in the text.
 const MAX_MARKED: usize = 2000;
@@ -28,7 +34,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     main = match app.active_doc() {
         Some(doc) => main
             .child(tabs(app, cx, &k, &mut layer))
-            .child(editor(app, doc, cx, &k)),
+            .child(editor(app, doc, cx, &k, &mut layer)),
         None => main.child(welcome(&k)),
     };
 
@@ -143,7 +149,7 @@ fn tabs(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(strip)
 }
 
-fn editor(app: &App, doc: &Doc, cx: &mut Cx<App>, k: &Kit) -> El {
+fn editor(app: &App, doc: &Doc, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
     let id = doc.id;
     let height = cx.layout_size("editor-area").map_or(600.0, |size| size[1]);
     let indent = doc
@@ -173,12 +179,20 @@ fn editor(app: &App, doc: &Doc, cx: &mut Cx<App>, k: &Kit) -> El {
         .text_highlights(find_highlights(app, k))
         .text_highlight(TextHighlight::caret(doc.edit.focus, Color::TRANSPARENT).key(CARET_KEY))
         .on_edit_opt(move |app: &mut App| app.doc_mut(id).map(|doc| &mut doc.edit))
-        .on_change(move |app: &mut App, _| {
-            if let Some(doc) = app.doc_mut(id) {
-                doc.update_dirty();
-            }
+        .text_decorations(problem_lines(doc, k))
+        .multi_caret_click(MultiCaretClick::Alt)
+        .on_input_press(move |app: &mut App, press, _| {
+            let follow = press.mods().primary() && press.clicks() == 1;
+            follow
+                && press
+                    .glyph_offset()
+                    .is_some_and(|byte| app.go_to_definition(byte))
         })
+        .on_hover_offset(move |app: &mut App, byte, _| app.hovered(id, byte))
+        .on_change(move |app: &mut App, _| app.edited(id))
         .build(k);
+    completion_menu(app, doc, k, layer);
+    hover_card(app, doc, k, layer);
     let area = col()
         .key("editor-area")
         .w_full()
@@ -190,6 +204,111 @@ fn editor(app: &App, doc: &Doc, cx: &mut Cx<App>, k: &Kit) -> El {
     } else {
         area
     }
+}
+
+fn severity_color(severity: Severity, k: &Kit) -> Color {
+    match severity {
+        Severity::Error => k.c.danger.icon,
+        Severity::Warning => k.c.warning.icon,
+        Severity::Information | Severity::Hint => k.c.text_faint,
+    }
+}
+
+fn problem_lines(doc: &Doc, k: &Kit) -> Vec<TextDecoration> {
+    let text = &doc.edit.text;
+    let lines = doc.marks.iter().map(|mark| {
+        let start = text.floor_char_boundary(mark.range.start);
+        // An empty range would show nothing.
+        let end = text.ceil_char_boundary(mark.range.end.max(start + 1));
+        TextDecoration::underline(start..end)
+            .wavy()
+            .color(severity_color(mark.severity, k))
+    });
+    lines.collect()
+}
+
+/// Where a byte of the text is in the window.
+fn byte_rect(doc: &Doc, byte: usize) -> Option<[f32; 4]> {
+    let [left, top, ..] = doc.layout.text_rect()?;
+    let [x, y] = doc.layout.position_for_byte(byte)?;
+    let height = doc.layout.visual_row_for_byte(byte)?.height;
+    Some([left + x, top + y, 1.0, height])
+}
+
+fn completion_menu(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
+    let Some(menu) = app.lsp.menu.as_ref().filter(|menu| menu.doc == doc.id) else {
+        return;
+    };
+    let Some(rect) = byte_rect(doc, menu.start) else {
+        return;
+    };
+    let (items, shown) = (menu.items.clone(), menu.shown.clone());
+    let (font, color) = (k.ty.small, k.c.text_faint);
+    PopupList::<App>::new("completions", "")
+        .label("Completions")
+        .anchored_rect(rect, Side::Bottom, Align::Start, 4.0)
+        .width(460.0)
+        .max_height(260.0)
+        .open(true)
+        .from_count(shown.len(), move |index| {
+            let item = &items[shown[index]];
+            let detail = text(item.detail.clone())
+                .font(font)
+                .color(color)
+                .truncate()
+                .max_w(220.0);
+            PopupItem::new(index.to_string(), item.label.clone()).trailing(detail)
+        })
+        .active(Some(menu.active))
+        .on_active(|app: &mut App, index| {
+            if let Some(menu) = &mut app.lsp.menu {
+                menu.active = index;
+            }
+        })
+        .on_choose(|app: &mut App, id, _| {
+            if let Ok(index) = id.parse() {
+                app.accept_completion(index);
+            }
+        })
+        .build(k, layer);
+}
+
+fn hover_card(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
+    let Some(card) = app.lsp.card.as_ref().filter(|card| card.doc == doc.id) else {
+        return;
+    };
+    let Some(rect) = byte_rect(doc, card.range.start) else {
+        return;
+    };
+    let mut body = col().w_full().gap(8.0).padding(10.0);
+    for mark in doc.marks_at(card.range.start) {
+        let color = severity_color(mark.severity, k);
+        body = body.child(
+            text(mark.message.clone())
+                .font(k.ty.small)
+                .color(color)
+                .wrap(),
+        );
+    }
+    if let Some(text) = &card.text {
+        body = body.child(Markdown::new(text.clone()).build(k).key("hover-text"));
+    }
+    let content = col()
+        .key("hover-content")
+        .w_full()
+        .max_h(CARD_HEIGHT)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(body);
+    HoverCard::new("hover")
+        .placement(Placement::BottomStart)
+        .anchor_rect(rect)
+        .width(520.0)
+        .open(true)
+        .on_hover(|app: &mut App, on_card| app.hovered_card(on_card))
+        .child(content)
+        .build_overlay(k, layer);
 }
 
 fn find_highlights(app: &App, k: &Kit) -> Vec<TextHighlight> {
@@ -408,6 +527,36 @@ fn status_bar(app: &App, k: &Kit) -> El {
         left = left.child(label(format!("WSL: {distro}")).color(k.c.text_accent));
     }
     if let Some(doc) = doc {
+        for server in app
+            .lsp
+            .servers
+            .iter()
+            .filter(|server| server.serves(doc.id))
+        {
+            let name = label(server.name().to_owned());
+            right = right.child(match server.stopped() {
+                Some(reason) => name.color(k.c.warning.icon).help(reason),
+                None => name,
+            });
+        }
+        let count = |severity| {
+            doc.marks
+                .iter()
+                .filter(|mark| mark.severity == severity)
+                .count()
+        };
+        for (severity, name) in [(Severity::Error, "error"), (Severity::Warning, "warning")] {
+            let count = count(severity);
+            if count > 0 {
+                let plural = if count == 1 { "" } else { "s" };
+                let color = severity_color(severity, k);
+                right = right.child(
+                    label(format!("{count} {name}{plural}"))
+                        .color(color)
+                        .key(name),
+                );
+            }
+        }
         if let Some(path) = &doc.path {
             let shown = app
                 .root

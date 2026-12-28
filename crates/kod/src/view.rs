@@ -21,13 +21,17 @@ use rune_kit::{
 
 use crate::app::{App, CARET_KEY, Doc, Prompt, START_KEY, editor_key};
 use crate::columns;
+use crate::crumbs;
 use crate::debug;
 use crate::files;
 use crate::find;
 use crate::git;
+use crate::guides;
+use crate::lsp::{Show, What};
 use crate::menu;
 use crate::minimap;
 use crate::modes;
+use crate::peek;
 use crate::picker::{Choice, Picker, PickerKind, Source};
 use crate::settings::{self, Appearance};
 use crate::status;
@@ -75,6 +79,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     main = match app.active_doc() {
         Some(doc) => main
             .child(tab_bar(app, cx, &k, &mut layer))
+            .children(crumbs::bar(app, doc, &k))
             .child(editor(app, doc, syntax, cx, &k, &mut layer)),
         None => main.child(welcome(&k)),
     };
@@ -323,8 +328,7 @@ fn tab_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
             })
             .description(if doc.dirty { "Not saved" } else { "" })
             .on_secondary_press(move |app: &mut App, at, _| {
-                let on = Target::Tab(id);
-                app.context = Some(ContextMenu { at, on });
+                app.context = Some(ContextMenu::new(at, Target::Tab(id)));
             })
             .marked(app.context.is_some_and(|menu| menu.on == Target::Tab(id)))
             .decorate(move |mut tab, _| {
@@ -441,6 +445,7 @@ fn editor(
         )
         .syntax_theme(syntax)
         .plain()
+        .style(doc.style(app.config.style))
         .height(height)
         .scroll_bar(true)
         .indent(match indent.style {
@@ -457,6 +462,11 @@ fn editor(
         .text_highlights(app.modes.blocks(doc, char_width, k))
         .on_edit_opt(move |app: &mut App| app.doc_mut(id).map(|doc| &mut doc.edit))
         .text_decorations(problem_lines(doc, k))
+        .text_decorations(
+            app.lsp
+                .link_in(doc)
+                .map(|range| TextDecoration::underline(range).color(k.c.text_accent)),
+        )
         .gutter_line_fills(change_marks(doc, k))
         .multi_caret_click(MultiCaretClick::Alt)
         .on_input_press(move |app: &mut App, press, _| {
@@ -464,13 +474,20 @@ fn editor(
             let Some(byte) = press.glyph_offset().filter(|_| follow) else {
                 return false;
             };
+            // What is underlined is what the user has clicked.
+            let byte = app.lsp.links.start().unwrap_or(byte);
             // Going back leads to what was clicked.
             if let Some(doc) = app.doc_mut(id) {
                 doc.edit.set_caret(byte);
             }
-            app.go_to_definition(byte)
+            app.find_places(What::Definition, Show::Go, byte)
         })
-        .on_hover_offset(move |app: &mut App, byte, _| app.hovered(id, byte))
+        .without_field_menu()
+        .on_secondary_press(move |app: &mut App, at, _| {
+            app.close_card();
+            app.point_at(id, [at.x, at.y]);
+            app.context = Some(ContextMenu::new(at, Target::Text(id)));
+        })
         .on_change(move |app: &mut App, _| app.edited(id))
         .line_fills(here)
         .line_fills_include_gutter(true);
@@ -501,11 +518,36 @@ fn editor(
                 true
             });
     }
-    let editor = editor.build(&look);
+    let mut editor = editor.build(&look);
+    let scroll = minimap::scrolled(doc, cx);
+    guides::draw(&mut editor, app, doc, scroll, height, k);
+    let stuck = guides::stuck(app, doc, scroll, height, &syntax, cx, k);
+    if let Some((_, height)) = &stuck
+        && let Some(viewport) = guides::find(&mut editor, "scroll")
+    {
+        // So that the caret doesn't go under these lines.
+        viewport.set_scroll_padding_sides([*height, 0.0, 0.0, 0.0]);
+    }
     completion_menu(app, doc, k, layer);
     call_card(app, doc, k, layer);
     hover_card(app, doc, k, layer);
-    let mut code = col().h_full().grow(1.0).min_w(0.0).child(editor);
+    let mut code = col()
+        .h_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .on_pointer_move_local(move |app: &mut App, at, tx: &mut Tx| {
+            if at.pressing || !app.pointer_at(id, [at.window_x, at.window_y]) {
+                tx.live_only();
+            }
+        })
+        .on_hover_change(move |app: &mut App, over, _| {
+            if !over {
+                app.hovered(id, None);
+            }
+        })
+        .child(editor);
+    code = code.children(stuck.map(|(bar, _)| bar));
+    code = code.children(peek::panel(app, doc, scroll, height, syntax, k));
     if app.find.open {
         code = code.child(find::bar(app, k));
     }
@@ -521,7 +563,7 @@ fn editor(
         area.child(line)
             .child(preview.child(viewer::preview(app, doc, height, &syntax, k)))
     } else if app.config.settings.minimap && width >= MINIMAP_FROM {
-        area.child(minimap::view(app, doc, height, syntax, cx, k))
+        area.child(minimap::view(app, doc, scroll, height, syntax, k))
     } else {
         area
     }
@@ -529,7 +571,7 @@ fn editor(
 
 /// Colors the line numbers of what differs from git.
 fn change_marks(doc: &Doc, k: &Kit) -> Vec<GutterLineFill> {
-    let last = doc.edit.line_of_byte(doc.edit.text.len());
+    let last = doc.line_count() - 1;
     let marks = doc.changes.iter().map(|change| {
         let first = change.lines.start.min(last);
         let end = change.lines.end.saturating_sub(1).clamp(first, last);
@@ -631,7 +673,7 @@ fn completion_menu(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
 }
 
 /// A letter for what a completion is. The numbers are the protocol's.
-fn completion_kind(kind: u64, k: &Kit) -> El {
+pub fn completion_kind(kind: u64, k: &Kit) -> El {
     let c = &k.c;
     let (letter, color) = match kind {
         2..=4 => ("f", c.text_accent),
@@ -770,7 +812,11 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::Themes => ("Choose Theme", "Theme"),
         PickerKind::Fonts => ("Choose Font", "Font"),
         PickerKind::TerminalFonts => ("Choose Terminal Font", "Font"),
-        PickerKind::References => ("References", "File or text"),
+        PickerKind::References => match &picker.source {
+            Source::References(what, _) => (what.title(), "File or text"),
+            _ => ("References", "File or text"),
+        },
+        PickerKind::History => ("File History", "Commit, author or date"),
         PickerKind::Rename => ("Rename", "New name"),
         PickerKind::Actions => ("Fix or Change", "Change"),
         PickerKind::Ex => ("Command", "Such as w, q, 12 or %s/old/new/g"),
@@ -879,7 +925,7 @@ fn picker_row(index: usize, choice: &Choice, source: &Source, k: &Kit) -> PopupI
             PopupItem::new(id, command.title()).trailing(detail(shortcut(*command)))
         }
         Choice::Reference(at) => {
-            let Source::References(list) = source else {
+            let Source::References(_, list) = source else {
                 return PopupItem::new(id, "");
             };
             let found = &list[*at];
@@ -887,6 +933,14 @@ fn picker_row(index: usize, choice: &Choice, source: &Source, k: &Kit) -> PopupI
             let line = found.range.start.line + 1;
             let place = format!("{}:{line}", name.to_string_lossy());
             PopupItem::new(id, found.line.clone()).trailing(detail(place))
+        }
+        Choice::Commit(at) => {
+            let Source::Commits(_, list) = source else {
+                return PopupItem::new(id, "");
+            };
+            let commit = &list[*at];
+            let who = format!("{}, {}", commit.author, commit.date);
+            PopupItem::new(id, commit.title.clone()).trailing(detail(who))
         }
         Choice::Condition(condition) if condition.is_empty() => {
             PopupItem::new(id, "Always stop here")

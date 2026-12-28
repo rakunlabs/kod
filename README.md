@@ -52,8 +52,12 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Ctrl+Shift+H` | Replace in the folder |
 | `Ctrl+G` | Go to a line |
 | `Alt` | Go to the menus |
-| `F12` `Ctrl+click` | Go to the definition |
-| `Shift+F12` | List where a name is used |
+| `F12` `Ctrl+click` | Go to the definition, or from there to where the name is used |
+| `Ctrl+F12` | Go to the implementations |
+| `Shift+F12` | Go to where a name is used |
+| `Alt+F12` | Look at the definition without going there |
+| `Shift+Alt+F12` | List where a name is used, to search in |
+| `Shift+Alt+H` | Show who calls a function |
 | `Alt+Left` `Alt+Right` (`Ctrl+-` `Ctrl+Shift+-` on macOS), or the side buttons of the mouse | Go back to where the cursor was, also in other files, and forward again |
 | `F8` | Go to the next problem |
 | `Ctrl+Space` | Show completions |
@@ -94,7 +98,7 @@ The command list also has commands to join, sort and trim lines, to remove dupli
 
 Click the zoom, the indentation or the line endings in the status bar to change them. The zoom is kept for the next time. The other two are for the open file only: new lines follow the indentation you choose, and converting the lines already there is a separate choice in the same menu.
 
-The tree and the searches leave out what `.gitignore` excludes. Searches ignore case unless you type a capital letter.
+The tree and the searches leave out what `.gitignore` excludes. Searches ignore case unless `Aa` is on.
 
 ### Images, PDF and Markdown
 
@@ -124,6 +128,12 @@ terminal_font = "FiraCode Nerd Font Mono"
 terminal_font_size = 12
 terminal_colors = "theme"  # or "standard"
 minimap = false
+breadcrumbs = false
+sticky_lines = false
+indent_colors = false
+line_ends = false
+line_author = true
+run_buttons = false
 temporary_tabs = false
 auto_save = "delay"    # or "focus", "off"
 format_on_save = true
@@ -162,9 +172,21 @@ Macros, marks and `:set` are missing.
 
 A file you open with one click in the tree gets a temporary tab, with a slanted name. The next file replaces it. To keep it, change the file, double click it or its tab, or drag the tab. Right click a tab to close the others, those to its left or right, the saved ones or all of them, and to copy its path.
 
+### Around the text
+
+The path above the text shows the folders, the file, and the function or type the cursor is in. The lines that start what you are in stay at the top as you scroll; click one to go there. Each step of the indentation has a color, and a sign shows where lines end: `↓` for LF and `↵` for CRLF. Each of these can be turned off in the settings.
+
+While you hold `Ctrl`, the name under the pointer is underlined if a click leads somewhere. When there are several places, a panel opens next to the line. `Up` and `Down` choose a place, `Enter` or a double click goes there, and `Esc` closes it. Right click the text for all of this, and for refactoring, call and type hierarchies and git.
+
+Files over 48 KB are drawn without ligatures, which would make them slow.
+
+### Run and debug tests
+
+`Run` and `Debug` next to a test or a `main` function run just that. `Run` uses a terminal, and `Debug` the debugger. kod saves the project's files first. This works for Go, Rust, Python (`pytest`), and with `Run` only for JavaScript and TypeScript (`vitest` or `jest` in `node_modules`). The `run` sections of a language's file say what to look for and how to run it.
+
 ### Git
 
-In a git repository, bars next to the line numbers and in the minimap show which lines were added (green), changed (blue) or removed (red) since the last commit, or since you last staged the file. The tree colors changed files and shows a letter: `M` modified, `A` added, `U` new to git, `R` renamed, `!` conflict. The status bar shows the branch. This needs the `git` command, and for files in WSL, git inside WSL.
+In a git repository, bars next to the line numbers and in the minimap show which lines were added (green), changed (blue) or removed (red) since the last commit, or since you last staged the file. The tree colors changed files and shows a letter: `M` modified, `A` added, `U` new to git, `R` renamed, `!` conflict. The status bar shows the branch. `Git` in the menu of a right click compares the file with the last commit, lists the commits that changed it, shows who last changed the line, and opens the line on the site of the remote, such as GitHub. This needs the `git` command, and for files in WSL, git inside WSL.
 
 ### WSL
 

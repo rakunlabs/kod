@@ -19,3 +19,38 @@ breakpoints_first = true
 console = "watch"
 build = { command = "cargo", args = ["build", "--message-format=json"], cargo = true }
 launch = { program = "${program}", cwd = "${root}" }
+
+[[run]]
+pattern = '#\[(?:\w+::)*test\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*|//[^\n]*\n\s*)*(?:pub\s+)?(?:async\s+)?fn\s+(?P<name>\w+)'
+command = "cargo"
+args = ["test", "${name}", "--", "--include-ignored"]
+folder = "${fileDir}"
+
+[run.debug]
+build = { command = "cargo", args = ["test", "--no-run", "--message-format=json"], cargo = true }
+launch = { program = "${program}", args = ["${name}", "--include-ignored", "--nocapture"], cwd = "${root}" }
+
+[[run]]
+pattern = '^(?:async )?fn (?P<name>main)\('
+files = '(^|/)src/main\.rs$'
+command = "cargo"
+args = ["run"]
+folder = "${fileDir}"
+
+[[run]]
+pattern = '^(?:async )?fn (?P<name>main)\('
+files = '(^|/)src/bin/[^/]+\.rs$'
+command = "cargo"
+args = ["run", "--bin", "${fileStem}"]
+folder = "${fileDir}"
+
+[[run]]
+pattern = '^(?:async )?fn (?P<name>main)\('
+files = '(^|/)examples/[^/]+\.rs$'
+command = "cargo"
+args = ["run", "--example", "${fileStem}"]
+folder = "${fileDir}"
+
+[run.debug]
+build = { command = "cargo", args = ["build", "--examples", "--message-format=json"], cargo = true }
+launch = { program = "${program}", cwd = "${root}" }

@@ -9,6 +9,7 @@ A plugin will be a folder with a TOML file that says what it adds. The first one
 | Languages and their servers | TOML files, also from the user's folder | Reading them from a plugin's folder |
 | Linters | A section in the language's TOML file | The same |
 | Debuggers | A section in the language's TOML file | The same |
+| Buttons that run tests and programs | `run` sections in the language's TOML file | The same |
 | Themes | Data in `assets/themes.json` | Reading more of them at startup |
 | Commands | Each has a stable id, a title and shortcuts | `Command` is a fixed list, so commands with an id from outside |
 | Viewers for other files | `viewer::kind` chooses by extension | A list that can grow |

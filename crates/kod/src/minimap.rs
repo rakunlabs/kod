@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use kod_core::git::{Change, ChangeKind};
-use rune::{Color, Cx, Drag, El, ImageFilter, Phase, Pixels, TextEdit, Tx, col, el};
+use rune::{Color, Cx, Drag, El, ImageFilter, Phase, Pixels, Tx, col, el};
 use rune_kit::Kit;
 use rune_kit::syntax::{Highlight, Highlighter, SyntaxTheme};
 
@@ -93,24 +93,20 @@ impl Geometry {
     }
 }
 
-pub fn view(
-    app: &App,
-    doc: &Doc,
-    height: f32,
-    theme: SyntaxTheme,
-    cx: &mut Cx<App>,
-    k: &Kit,
-) -> El {
-    let id = doc.id;
-    let editor = editor_key(id);
-    // Reading where the text is makes the view follow the scrolling.
+/// How far the text is scrolled. Reading where it is makes the view follow the scrolling.
+pub fn scrolled(doc: &Doc, cx: &mut Cx<App>) -> f32 {
+    let editor = editor_key(doc.id);
     let text = cx.window_layout_in_with(&editor, "body", |rect| rect[1].round());
     let top = cx.window_layout_with("editor-area", |rect| rect[1].round());
-    let scroll = match (text, top) {
+    match (text, top) {
         (Some(text), Some(top)) => (top - text).max(0.0),
         _ => doc.layout.scroll_offset()[1],
-    };
-    let lines = doc.edit.line_of_byte(doc.edit.text.len()) + 1;
+    }
+}
+
+pub fn view(app: &App, doc: &Doc, scroll: f32, height: f32, theme: SyntaxTheme, k: &Kit) -> El {
+    let id = doc.id;
+    let lines = doc.line_count();
     let at = Geometry::new(lines, scroll, app.config.style.line_height, height);
     let shown = (height / PITCH as f32).ceil() as usize;
     let drawn = Drawn {
@@ -178,7 +174,7 @@ impl Minimap {
             return pixels.clone();
         }
         let (from, highlights) = self.highlights(doc, &wanted);
-        let pixels = draw(&doc.edit, &wanted, from, &highlights, k);
+        let pixels = draw(doc, &wanted, from, &highlights, k);
         *picture = Some((wanted, pixels.clone()));
         pixels
     }
@@ -194,9 +190,9 @@ impl Minimap {
         }
         let edit = &doc.edit;
         // It starts a block earlier, for comments that begin above.
-        let from = edit.line_range(block.saturating_sub(1) * BLOCK).start;
-        let last = edit.line_of_byte(edit.text.len());
-        let to = edit.line_range((block + 3) * BLOCK).end;
+        let from = doc.line(block.saturating_sub(1) * BLOCK).start;
+        let last = doc.line_count() - 1;
+        let to = doc.line((block + 3) * BLOCK).end;
         let to = if (block + 3) * BLOCK >= last {
             edit.text.len()
         } else {
@@ -236,7 +232,7 @@ pub fn change_color(kind: ChangeKind, k: &Kit) -> Color {
     }
 }
 
-fn draw(edit: &TextEdit, wanted: &Drawn, from: usize, highlights: &[Highlight], k: &Kit) -> Pixels {
+fn draw(doc: &Doc, wanted: &Drawn, from: usize, highlights: &[Highlight], k: &Kit) -> Pixels {
     let width = WIDTH as usize;
     let mut rgba = vec![0; width * wanted.lines.len() * PITCH * 4];
     let mut set = |x: usize, row: usize, color: [u8; 4]| {
@@ -244,12 +240,12 @@ fn draw(edit: &TextEdit, wanted: &Drawn, from: usize, highlights: &[Highlight], 
         rgba[at..at + 4].copy_from_slice(&color);
     };
     let plain = bytes(wanted.text, OPACITY);
-    let start = edit.line_range(wanted.lines.start).start;
+    let start = doc.line(wanted.lines.start).start;
     let mut next = highlights.partition_point(|(range, _)| from + range.end <= start);
     for (index, line) in wanted.lines.clone().enumerate() {
-        let range = edit.line_range(line);
+        let range = doc.line(line);
         let mut x = MARK + 2;
-        for (offset, char) in edit.text[range.clone()].char_indices() {
+        for (offset, char) in doc.edit.text[range.clone()].char_indices() {
             if x >= width {
                 break;
             }

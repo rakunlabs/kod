@@ -17,6 +17,8 @@ struct Program {
     /// The file with its `main`.
     source: String,
     manifest: String,
+    /// It runs the tests of the source.
+    test: bool,
 }
 
 impl CargoBuild {
@@ -35,6 +37,7 @@ impl CargoBuild {
                     path: path.to_owned(),
                     source: text(&message["target"]["src_path"]),
                     manifest: text(&message["manifest_path"]),
+                    test: message["profile"]["test"] == true,
                 });
             }
         }
@@ -43,13 +46,21 @@ impl CargoBuild {
 
     /// The program that `file` belongs to, or else the first one.
     pub fn program_for(&self, file: &str) -> Option<&str> {
-        let own = self.programs.iter().find(|program| program.source == file);
+        let own = self
+            .programs
+            .iter()
+            .filter(|program| program.source == file);
+        let own = own.max_by_key(|program| program.test);
         let nearest = || {
             let near = self.programs.iter().filter(|program| {
                 let folder = Path::new(&program.manifest).parent();
                 folder.is_some_and(|folder| Path::new(file).starts_with(folder))
             });
-            near.max_by_key(|program| program.manifest.len())
+            near.max_by_key(|program| {
+                let folder = Path::new(&program.source).parent();
+                let has_file = folder.is_some_and(|folder| Path::new(file).starts_with(folder));
+                (program.manifest.len(), has_file, program.test)
+            })
         };
         let program = own.or_else(nearest).or(self.programs.first())?;
         Some(&program.path)
@@ -82,6 +93,12 @@ mod tests {
         assert_eq!(build.program_for("/w/b/src/bin/c.rs"), Some("/t/c"));
         assert_eq!(build.program_for("/w/a/src/lib.rs"), Some("/t/a"));
         assert_eq!(build.program_for("/other.rs"), Some("/t/a"));
+        let mut test = program("/t/lib", "/w/b/src/lib.rs", "/w/b/Cargo.toml");
+        test["profile"] = serde_json::json!({ "test": true });
+        let other = program("/t/d", "/w/b/tests/d.rs", "/w/b/Cargo.toml");
+        let output = format!("{}\n{test}\n{other}", output.join("\n"));
+        let build = CargoBuild::parse(&output);
+        assert_eq!(build.program_for("/w/b/src/x.rs"), Some("/t/lib"));
         assert_eq!(CargoBuild::default().program_for("/other.rs"), None);
     }
 }

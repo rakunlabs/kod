@@ -1068,7 +1068,7 @@ fn renames_in_open_and_closed_files() {
 fn lists_references() {
     let (dir, _path, mut rt) = open_with_server("x\n bad\n");
     fs::write(dir.path().join("other.fake"), "bad there").unwrap();
-    press(&mut rt, Key::Function(12), Mods::SHIFT);
+    press(&mut rt, Key::Function(12), Mods::SHIFT | Mods::ALT);
     wait(&mut rt, "the list", |app| {
         app.picker.as_ref().is_some_and(|p| p.choices.len() == 2)
     });
@@ -1717,4 +1717,274 @@ fn edits_with_the_keys_of_vim() {
         fs::read_to_string(&path).unwrap(),
         "1 x y\nthree 1\n1 x y\n"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn peeks_at_places() {
+    let (_dir, _path, mut rt) = open_with_server("bad\nx\nbad\nbad target\n");
+    press(&mut rt, Key::Function(12), Mods::SHIFT);
+    wait(&mut rt, "the panel", |app| app.peek.is_some());
+    rt.settle_all();
+    assert!(rt.find("peek").is_some());
+    // It starts at the next place after the caret's own.
+    assert_eq!(rt.state.peek.as_ref().unwrap().active, 1);
+    press(&mut rt, Key::Down, Mods::NONE);
+    press(&mut rt, Key::Enter, Mods::NONE);
+    assert!(rt.state.peek.is_none());
+    assert_eq!(selected(&rt), (10, 10));
+
+    let callers = kod_core::command::Command::ShowCallers;
+    rt.update(|app, tx| app.run(callers, tx));
+    wait(&mut rt, "the callers", |app| app.peek.is_some());
+    press(&mut rt, Key::Escape, Mods::NONE);
+    assert!(rt.state.peek.is_none());
+    rt.update(|app, tx| app.run(callers, tx));
+    wait(&mut rt, "the callers", |app| app.peek.is_some());
+    type_text(&mut rt, "y");
+    assert!(rt.state.peek.is_none());
+
+    // Everything else is in the menu of the text.
+    let (x, y) = rt.find("editor-area").unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "go.definition");
+    let target = rt.state.docs[0].edit.text.find("target").unwrap();
+    wait(&mut rt, "the jump", |app| app.docs[0].edit.focus == target);
+}
+
+#[cfg(unix)]
+#[test]
+fn underlines_what_can_be_clicked() {
+    let (_dir, _path, mut rt) = open_with_server("bad word\ntarget");
+    rt.settle_all();
+    let [x, y, ..] = rt.state.docs[0].layout.text_rect().unwrap();
+    rt.pointer_move(x + 4.0, y + 8.0);
+    rt.frame(1.0 / 60.0);
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods::CTRL | Mods::CMD));
+    rt.frame(1.0 / 60.0);
+    let link = |app: &App| app.lsp.link_in(&app.docs[0]);
+    wait(&mut rt, "the link", |app| link(app) == Some(0..3));
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods::NONE));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(link(&rt.state), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn shows_what_the_caret_is_in() {
+    let (_dir, _path, mut rt) = open_with_server("bad word");
+    wait(&mut rt, "the symbols", |app| {
+        let doc = &app.docs[0];
+        !doc.symbols.around(&doc.edit.text, 0).is_empty()
+    });
+    rt.settle_all();
+    assert!(rt.find("crumb-file").is_some());
+    assert!(rt.find("symbol-0-0").is_some());
+}
+
+#[test]
+fn keeps_the_start_of_a_block_in_view() {
+    let body = "    if b {\n        c();\n    }\n".repeat(100);
+    let (_dir, _path, mut rt) = open_file(&format!("fn a() {{\n{body}}}\n"));
+    rt.settle_all();
+    assert!(rt.find("stuck").is_none());
+    assert!(rt.find("end-0").is_some());
+    assert!(rt.find("indent-0-1").is_some());
+    rt.wheel_event(rune::WheelEvent::new(0.0, -1000.0).at(500.0, 400.0));
+    rt.settle_all();
+    click(&mut rt, "stuck-0");
+    assert_eq!(selected(&rt), (0, 0));
+    rt.settle_all();
+    assert!(rt.find("stuck").is_none());
+
+    // The caret is never under these lines.
+    let end = rt.state.docs[0].edit.text.len();
+    rt.update(|app, tx| app.show_bytes(app.docs[0].id, end..end, tx));
+    rt.settle_all();
+    for _ in 0..60 {
+        press(&mut rt, Key::Up, Mods::NONE);
+    }
+    rt.settle_all();
+    let doc = &rt.state.docs[0];
+    let caret = doc.layout.position_for_byte(doc.edit.focus).unwrap()[1];
+    let line = rt.state.config.style.line_height;
+    assert!(caret - doc.layout.scroll_offset()[1] >= line - 8.0);
+
+    let settings = &mut rt.state.config.settings;
+    settings.sticky_lines = false;
+    settings.line_ends = false;
+    settings.indent_colors = false;
+    settings.breadcrumbs = false;
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    for key in ["stuck", "end-0", "indent-0-1", "crumbs"] {
+        assert!(rt.find(key).is_none(), "{key}");
+    }
+}
+
+#[test]
+fn compares_a_file_with_its_past() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "old\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &["commit", "-q", "-m", "The first"],
+    ] {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=Ada", "-c", "user.email=a@b.c"]);
+        let done = git.args(args).current_dir(dir.path()).status().unwrap();
+        assert!(done.success());
+    }
+    let mut rt = open(&[&path]);
+    wait(&mut rt, "git", App::can_use_git);
+    type_text(&mut rt, "new ");
+    use kod_core::command::Command;
+    rt.update(|app, tx| app.run(Command::OpenChanges, tx));
+    rt.settle_all();
+    assert_eq!(rt.state.active_doc().unwrap().name(), "a.txt (changes)");
+    command(&mut rt, 'w');
+    rt.update(|app, tx| app.run(Command::FileHistory, tx));
+    wait(&mut rt, "the history", |app| app.picker.is_some());
+    press(&mut rt, Key::Enter, Mods::NONE);
+    wait(&mut rt, "the commit", |app| app.docs.len() == 2);
+    rt.settle_all();
+    command(&mut rt, 'w');
+
+    rt.state.config.settings.line_author = true;
+    wait(&mut rt, "the author", |app| {
+        app.docs[0].authors.of(0).is_some()
+    });
+    rt.settle_all();
+    assert!(rt.find("line-author").is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn runs_a_test_from_its_button() {
+    let dir = tempfile::tempdir().unwrap();
+    let packs = dir.path().join("packs");
+    fs::create_dir(&packs).unwrap();
+    let pack = r#"
+name = "Run"
+extensions = ["run"]
+[[run]]
+pattern = '^test (?P<name>.+)'
+command = "echo"
+args = ["ran ${name} of ${fileStem}"]
+"#;
+    fs::write(packs.join("run.toml"), pack).unwrap();
+    let path = dir.path().join("a.run");
+    fs::write(&path, "x\ntest it's\n").unwrap();
+    let mut app = App::new(vec![path.clone()], Some(&packs));
+    app.trust.folders.push("/".into());
+    let mut rt = start(app);
+    wait(&mut rt, "the file", |app| {
+        app.active_doc().is_some_and(|doc| doc.runs.is_at(1))
+    });
+    type_text(&mut rt, "y");
+    rt.settle_all();
+    assert!(rt.find("debug-1").is_none());
+    click(&mut rt, "run-1");
+    wait(&mut rt, "the output", |app| {
+        let terminal = app.terminals.active();
+        terminal.is_some_and(|t| t.screen().contains("\nran it's of a"))
+    });
+    // The file was saved first.
+    assert_eq!(fs::read_to_string(&path).unwrap(), "yx\ntest it's\n");
+}
+
+/// Needs `dlv`, `go`, `cargo` and `rust-gdb`.
+#[test]
+#[ignore]
+fn debugs_real_tests() {
+    let go = "package demo\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tsum := 1 + 2\n\tt.Log(sum)\n}\n";
+    let rust = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n#[test]\nfn adds() {\n    let sum = add(1, 2);\n    assert_eq!(sum, 3);\n}\n";
+    let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    for (project, about, file, code, line) in [
+        ("go.mod", "module demo\n\ngo 1.22\n", "a_test.go", go, 6),
+        ("Cargo.toml", manifest, "src/lib.rs", rust, 7),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join(project), about).unwrap();
+        let path = dir.path().join(file);
+        fs::write(&path, code).unwrap();
+        let mut rt = open(&[dir.path(), &path]);
+        wait(&mut rt, "the file", |app| app.active.is_some());
+        rt.settle_all();
+        let id = rt.state.docs[0].id;
+        rt.state.toggle_breakpoint(id, line);
+        let button = if file.ends_with(".go") {
+            "debug-4"
+        } else {
+            "debug-5"
+        };
+        click(&mut rt, button);
+        let shown = |app: &App| {
+            let session = app.debug.session.as_ref();
+            session.and_then(|session| session.line_in(&path))
+        };
+        wait(&mut rt, "the breakpoint", |app| shown(app).is_some());
+        assert_eq!(shown(&rt.state), Some((line, true)), "{file}");
+        press(&mut rt, Key::Function(5), Mods::NONE);
+        wait(&mut rt, "the end", |app| app.debug.session.is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn follows_the_text_under_the_pointer_as_it_scrolls() {
+    let lines: String = (0..200).map(|n| format!("word{n} bad\n")).collect();
+    let (_dir, _path, mut rt) = open_with_server(&format!("{lines}target"));
+    rt.settle_all();
+    let word = |app: &App| {
+        let doc = &app.docs[0];
+        let link = app.lsp.link_in(doc)?;
+        Some(doc.edit.text[link].to_owned())
+    };
+    // The word that is drawn at a height in the window.
+    let drawn = |rt: &Runtime<App>, y: f32| {
+        let doc = &rt.state.docs[0];
+        let top = doc.layout.text_rect().unwrap()[1];
+        let line = (y - top) / rt.state.config.style.line_height;
+        format!("word{}", line as usize)
+    };
+    let (x, y) = (rt.state.docs[0].layout.text_rect().unwrap()[0] + 4.0, 400.0);
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods::CTRL | Mods::CMD));
+    wait(&mut rt, "the link", |app| word(app).is_some());
+    let first = word(&rt.state).unwrap();
+    assert_eq!(first, drawn(&rt, y));
+    rt.wheel_event(rune::WheelEvent::new(0.0, -1000.0).at(x, y));
+    wait(&mut rt, "the scrolling", |app| {
+        app.docs[0].layout.scroll_offset()[1] == 1000.0
+    });
+    rt.settle_all();
+    rt.pointer_move(x + 12.0, y);
+    wait(&mut rt, "another link", |app| {
+        word(app).is_some_and(|word| word != first)
+    });
+    let second = word(&rt.state).unwrap();
+    assert_eq!(second, drawn(&rt, y));
+}
+
+#[test]
+fn large_files_have_no_ligatures() {
+    let (_dir, _path, mut rt) = open_file(&"a -> b;\n".repeat(5000));
+    let style = rt.state.config.style;
+    let of = |app: &App| app.docs[0].style(style).features;
+    assert_eq!(of(&rt.state), style.features);
+    type_text(&mut rt, &"x".repeat(10));
+    rt.state.docs[0].set_text(&"a -> b;\n".repeat(10_000), 0);
+    assert_eq!(of(&rt.state), "");
+    let doc = &rt.state.docs[0];
+    assert_eq!(doc.line_count(), 10_001);
+    for line in [0, 1, 9_999, 10_000, 10_001] {
+        assert_eq!(doc.line(line), doc.edit.line_range(line));
+    }
 }

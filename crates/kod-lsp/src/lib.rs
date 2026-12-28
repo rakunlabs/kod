@@ -10,6 +10,6 @@ pub use kod_rpc::Paths;
 pub use snippet::Snippet;
 pub use types::{
     Action, Capabilities, Completion, Completions, Diagnostic, Encoding, FileEdit, Location,
-    Position, Range, Resolved, Severity, Signature, TextEdit, actions, completions, hover_text,
-    locations, resolved, signature, text_edits, workspace_edit,
+    Position, Range, Resolved, Severity, Signature, Symbol, TextEdit, actions, completions,
+    hierarchy, hover_text, locations, resolved, signature, symbols, text_edits, workspace_edit,
 };

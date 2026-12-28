@@ -1,5 +1,4 @@
 //! Changes that a server makes for the user, in one file or many: renames, fixes and formatting.
-//! Also the places where a name is used.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -11,14 +10,14 @@ use rune::Tx;
 use serde_json::{Value, json};
 
 use super::{Purpose, Server, ServerId, apply_edits, bytes_of, word_at};
-use crate::app::{App, Doc, DocId, Message, Place};
+use crate::app::{App, Doc, DocId, Message};
 use crate::picker::{PickerKind, Source};
 
 /// A file is saved as it is when formatting takes longer.
 const FORMAT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The kinds of changes to ask for. Servers also offer to open web pages, which kod can't.
-const ACTIONS: &[&str] = &[
+pub const ALL_ACTIONS: &[&str] = &[
     "quickfix",
     "refactor",
     "source.addTest",
@@ -26,18 +25,11 @@ const ACTIONS: &[&str] = &[
     "source.organizeImports",
 ];
 
+pub const REFACTORS: &[&str] = &["refactor"];
+pub const SOURCE_ACTIONS: &[&str] = &["source.addTest", "source.fixAll", "source.organizeImports"];
+
 /// The texts of the open documents when a server was asked.
 pub type Revisions = Vec<(DocId, u64)>;
-
-/// A place where a name is used.
-#[derive(Clone, Debug)]
-pub struct Reference {
-    pub path: PathBuf,
-    pub range: kod_lsp::Range,
-    pub encoding: Encoding,
-    /// The line it is in.
-    pub line: String,
-}
 
 /// The changes a server offers.
 pub struct Offers {
@@ -51,86 +43,6 @@ impl App {
         let docs = self.docs.iter();
         docs.map(|doc| (doc.id, doc.edit.content_revision()))
             .collect()
-    }
-
-    pub fn find_references(&mut self) {
-        let Some(doc) = self.active_doc() else { return };
-        let (id, caret) = (doc.id, doc.edit.focus);
-        let asked = self.ask(
-            id,
-            "textDocument/references",
-            |server| server.capabilities().is_some_and(|c| c.references),
-            Purpose::References,
-            |server, doc| {
-                let mut params = server.position(doc, caret);
-                params["context"] = json!({ "includeDeclaration": true });
-                params
-            },
-        );
-        if !asked {
-            self.notice = Some("No language server can find references here".into());
-        }
-    }
-
-    pub(super) fn references_came(&mut self, server: ServerId, result: &Value) {
-        let Some(server) = self.lsp.server(server) else {
-            return;
-        };
-        let (paths, encoding) = (server.paths.clone(), server.encoding());
-        let mut places = kod_lsp::locations(result, &paths);
-        if places.is_empty() {
-            self.notice = Some("No references found".into());
-            return;
-        }
-        places.sort_by(|a, b| (&a.path, a.range.start).cmp(&(&b.path, b.range.start)));
-        places.dedup();
-        let open = |doc: &&Doc| {
-            let path = doc.path.as_deref();
-            path.is_some_and(|path| places.iter().any(|place| paths.same(path, &place.path)))
-        };
-        let open = self.docs.iter().filter(open);
-        let open: Vec<_> = open
-            .filter_map(|doc| Some((doc.path.clone()?, doc.edit.text.clone())))
-            .collect();
-        self.spawn(move || {
-            let mut current: Option<(PathBuf, String)> = None;
-            let mut found = Vec::new();
-            for place in places {
-                if current.as_ref().is_none_or(|(path, _)| *path != place.path) {
-                    let mut open = open.iter();
-                    let text = match open.find(|(path, _)| paths.same(path, &place.path)) {
-                        Some((_, text)) => text.clone(),
-                        None => file::load(&place.path).map_or(String::new(), |l| l.text),
-                    };
-                    current = Some((place.path.clone(), text));
-                }
-                let text = current.as_ref().map_or("", |(_, text)| text);
-                let line = text.split('\n').nth(place.range.start.line as usize);
-                found.push(Reference {
-                    path: place.path,
-                    range: place.range,
-                    encoding,
-                    line: line.unwrap_or_default().trim().chars().take(200).collect(),
-                });
-            }
-            Message::References(found)
-        });
-    }
-
-    pub fn show_references(&mut self, found: Vec<Reference>, tx: &mut Tx) {
-        if !self.has_dialog() {
-            let source = Source::References(found.into());
-            self.open_picker_with(PickerKind::References, source, "", tx);
-        }
-    }
-
-    pub fn go_to_reference(&mut self, reference: Reference, tx: &mut Tx) {
-        self.remember_place();
-        let place = Some(Place {
-            range: reference.range,
-            encoding: reference.encoding,
-        });
-        self.go_to(reference.path, place, tx);
     }
 
     /// Asks for the new name of what is at the caret.
@@ -169,7 +81,8 @@ impl App {
     }
 
     /// Asks for fixes and other changes for the selected text.
-    pub fn find_actions(&mut self) {
+    /// `only` has the kinds to ask for.
+    pub fn find_actions(&mut self, only: &'static [&'static str]) {
         let Some(doc) = self.active_doc() else { return };
         let (id, (start, end)) = (doc.id, doc.edit.range());
         let revisions = self.revisions();
@@ -197,7 +110,7 @@ impl App {
                     "range": range(start..end),
                     "context": {
                         "diagnostics": problems.collect::<Vec<_>>(),
-                        "only": ACTIONS,
+                        "only": only,
                         "triggerKind": 1,
                     },
                 })

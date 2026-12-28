@@ -5,18 +5,23 @@
 mod app;
 mod background;
 mod columns;
+mod crumbs;
 mod debug;
 mod files;
 mod find;
 mod git;
+mod guides;
+mod history;
 mod lines;
 mod lint;
 mod lsp;
 mod menu;
 mod minimap;
 mod modes;
+mod peek;
 mod picker;
 mod places;
+mod runs;
 mod settings;
 mod status;
 mod tabs;
@@ -100,6 +105,7 @@ fn build(state: App) -> rune::App<App> {
     }
     .with_state(state)
     .on_key_capture(|app, event, tx| app.on_key(event, tx))
+    .on_modifiers(|app, mods, tx| app.modifiers_changed(mods, tx))
     .on_focus(|app, focused, _| app.focus_changed(focused))
     .on_ime(|app, event, tx| app.on_ime(event) || app.modes_ime(event, tx))
     .on_close_request(|app, _| app.on_close_request())

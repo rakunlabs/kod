@@ -190,7 +190,7 @@ impl App {
             None => self.files.clear_selection(),
         }
         let on = Target::Files;
-        self.context = Some(ContextMenu { at, on });
+        self.context = Some(ContextMenu::new(at, on));
     }
 
     /// Adds a row to the tree to type the name in.

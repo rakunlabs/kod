@@ -198,7 +198,12 @@ fn initialize(launch: &Launch, paths: &Paths) -> Value {
                 "publishDiagnostics": {},
                 "hover": { "contentFormat": ["markdown", "plaintext"] },
                 "definition": { "linkSupport": true },
+                "typeDefinition": { "linkSupport": true },
+                "implementation": { "linkSupport": true },
                 "references": {},
+                "callHierarchy": {},
+                "typeHierarchy": {},
+                "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                 "rename": {},
                 "formatting": {},
                 "codeAction": {

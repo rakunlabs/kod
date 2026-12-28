@@ -112,6 +112,7 @@ impl App {
     /// Called after the user edits a document.
     pub fn edited(&mut self, id: DocId) {
         self.close_card();
+        self.peek = None;
         let Some(doc) = self.doc_mut(id) else { return };
         let grown = doc.changed();
         let typed = typed_char(doc, grown);

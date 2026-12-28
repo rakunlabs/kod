@@ -1,18 +1,20 @@
 //! The window that finds files, commands, lines and text in the folder.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use kod_core::command::Command;
+use kod_core::git::Commit;
 use kod_core::modal::ex::Ex;
 use kod_core::search::{self, Match, Matches, Query};
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use crate::app::{App, Message, Place};
 use crate::find::FOLDER_REPLACE_KEY;
-use crate::lsp::{Offers, Reference};
+use crate::lsp::{Offers, Reference, What};
 use crate::theme;
 
 const MAX_FILES: usize = 200;
@@ -30,6 +32,8 @@ pub enum PickerKind {
     Fonts,
     TerminalFonts,
     References,
+    /// The commits that changed a file.
+    History,
     Rename,
     Actions,
     /// When a breakpoint stops.
@@ -47,7 +51,8 @@ pub enum PickerKind {
 pub enum Source {
     #[default]
     None,
-    References(Rc<[Reference]>),
+    References(What, Rc<[Reference]>),
+    Commits(PathBuf, Rc<[Commit]>),
     /// The name to replace.
     Name(Rc<str>),
     Offers(Rc<Offers>),
@@ -67,6 +72,8 @@ pub enum Choice {
     Font(usize),
     /// An index in [`Source::References`].
     Reference(usize),
+    /// An index in [`Source::Commits`].
+    Commit(usize),
     /// The new name.
     Rename(String),
     /// An index in [`Source::Offers`].
@@ -158,13 +165,22 @@ impl App {
                 found.into_iter().map(Choice::Font).collect()
             }
             PickerKind::References => {
-                let Source::References(list) = &picker.source else {
+                let Source::References(_, list) = &picker.source else {
                     return;
                 };
                 let row = |r: &Reference| format!("{} {}", r.path.display(), r.line);
                 let rows: Vec<_> = list.iter().map(row).collect();
                 let found = search::fuzzy(&rows, &query, rows.len());
                 found.into_iter().map(Choice::Reference).collect()
+            }
+            PickerKind::History => {
+                let Source::Commits(_, list) = &picker.source else {
+                    return;
+                };
+                let row = |c: &Commit| format!("{} {} {} {}", c.title, c.author, c.date, c.id);
+                let rows: Vec<_> = list.iter().map(row).collect();
+                let found = search::fuzzy(&rows, &query, rows.len());
+                found.into_iter().map(Choice::Commit).collect()
             }
             PickerKind::Actions => {
                 let Source::Offers(offers) = &picker.source else {
@@ -338,8 +354,13 @@ impl App {
         self.close_picker(tx);
         match choice {
             Choice::Reference(index) => {
-                if let Source::References(list) = source {
+                if let Source::References(_, list) = source {
                     self.go_to_reference(list[index].clone(), tx);
+                }
+            }
+            Choice::Commit(index) => {
+                if let Source::Commits(path, list) = source {
+                    self.open_commit(path, list[index].clone());
                 }
             }
             Choice::Rename(name) => self.rename(name),

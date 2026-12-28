@@ -62,6 +62,42 @@ pub struct Language {
     pub linter: Vec<Linter>,
     pub formatter: Option<Tool>,
     pub debugger: Option<Debugger>,
+    /// The tests and programs in a file that can be run on their own.
+    #[serde(default)]
+    pub run: Vec<Run>,
+}
+
+/// How to run a test or a program that a file has. In the command and in what the debugger gets,
+/// `${name}` is what the pattern found, `${file}`, `${fileDir}` and `${fileStem}` are the file, its
+/// folder and its name without the extension, and `${root}` is the project.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Run {
+    /// A regular expression with the group `name`. The buttons are at the line of that group.
+    pub pattern: String,
+    /// A regular expression that the path of the file has to match, written with `/`.
+    pub files: Option<String>,
+    /// One with a `/` is a file in the project. Without that file there are no buttons.
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Where to run it.
+    #[serde(default = "root")]
+    pub folder: String,
+    /// How to start it in the debugger, in place of how that starts a program.
+    pub debug: Option<RunDebug>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RunDebug {
+    pub build: Option<Build>,
+    #[serde(default)]
+    pub launch: Table,
+}
+
+fn root() -> String {
+    "${root}".into()
 }
 
 /// A program that prints the problems in a file.

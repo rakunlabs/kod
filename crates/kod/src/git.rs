@@ -30,6 +30,12 @@ pub struct Base {
     compared: Option<u64>,
 }
 
+impl Base {
+    pub fn text(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+}
+
 impl App {
     /// Asks git about the folder and the open files again.
     pub fn refresh_git(&mut self) {

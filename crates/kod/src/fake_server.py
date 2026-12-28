@@ -44,6 +44,8 @@ while True:
                 "completionProvider": {"triggerCharacters": ["."], "resolveProvider": True},
                 "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
                 "referencesProvider": True,
+                "callHierarchyProvider": True,
+                "documentSymbolProvider": True,
                 "renameProvider": True,
                 "codeActionProvider": True,
                 "hoverProvider": True,
@@ -97,6 +99,14 @@ while True:
             new = params["newName"]
             edits = [{"range": range, "newText": new} for range in ranges]
             result = {"changes": {uri: edits, other: [{"range": start, "newText": new}]}}
+    elif method == "textDocument/prepareCallHierarchy":
+        result = [{"name": "bad", "uri": params["textDocument"]["uri"], "range": span(0, 1), "selectionRange": span(0, 1)}]
+    elif method == "callHierarchy/incomingCalls":
+        ranges = [span(m.start(), m.end()) for m in re.finditer("bad", text)]
+        result = [{"from": params["item"], "fromRanges": ranges}]
+    elif method == "textDocument/documentSymbol":
+        whole = span(0, len(text))
+        result = [{"name": "Everything", "kind": 5, "range": whole, "selectionRange": span(0, 1)}]
     elif method == "textDocument/codeAction":
         found = params["context"]["diagnostics"]
         uri = params["textDocument"]["uri"]

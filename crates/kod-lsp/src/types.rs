@@ -100,7 +100,14 @@ pub struct Capabilities {
     pub signature_triggers: Vec<String>,
     pub hover: bool,
     pub definition: bool,
+    pub type_definition: bool,
+    pub implementation: bool,
     pub references: bool,
+    /// Who calls a function, and what it calls.
+    pub calls: bool,
+    /// What a type is made from, and what is made from it.
+    pub types: bool,
+    pub symbols: bool,
     pub rename: bool,
     pub actions: bool,
     pub formatting: bool,
@@ -129,6 +136,11 @@ impl Capabilities {
             signature_triggers: triggers("signatureHelpProvider"),
             hover: has("hoverProvider"),
             definition: has("definitionProvider"),
+            type_definition: has("typeDefinitionProvider"),
+            implementation: has("implementationProvider"),
+            calls: has("callHierarchyProvider"),
+            types: has("typeHierarchyProvider"),
+            symbols: has("documentSymbolProvider"),
             references: has("referencesProvider"),
             rename: has("renameProvider"),
             actions: has("codeActionProvider"),
@@ -345,6 +357,70 @@ pub fn locations(result: &Value, paths: &Paths) -> Vec<Location> {
     }
 }
 
+/// Reads the answer to a request for a call or type hierarchy. The places are where a caller makes
+/// its calls, and otherwise where the function or type is.
+pub fn hierarchy(result: &Value, paths: &Paths) -> Vec<Location> {
+    let items = result.as_array().into_iter().flatten();
+    let places = items.flat_map(|item| {
+        let calls = item["fromRanges"]
+            .as_array()
+            .filter(|_| item["from"].is_object());
+        let place = [&item["from"], &item["to"], item];
+        let place = place.into_iter().find(|place| place["uri"].is_string());
+        let path = place.and_then(|place| paths.from_uri(place["uri"].as_str()?));
+        let ranges = match (calls, place) {
+            (Some(calls), _) => calls.iter().collect(),
+            (None, Some(place)) => vec![&place["selectionRange"]],
+            (None, None) => Vec::new(),
+        };
+        ranges.into_iter().filter_map(move |range| {
+            Some(Location {
+                path: path.clone()?,
+                range: Range::deserialize(range).ok()?,
+            })
+        })
+    });
+    places.collect()
+}
+
+/// A function, type or the like in a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symbol {
+    pub name: String,
+    /// The protocol's number for what it is.
+    pub kind: u64,
+    /// All of it.
+    pub range: Range,
+    /// Its name.
+    pub at: Position,
+}
+
+/// Reads the answer to a request for the symbols of a file. What is in a symbol comes after it.
+pub fn symbols(result: &Value) -> Vec<Symbol> {
+    fn add(items: &Value, found: &mut Vec<Symbol>) {
+        for item in items.as_array().into_iter().flatten() {
+            let whole = match &item["range"] {
+                Value::Null => &item["location"]["range"],
+                range => range,
+            };
+            if let (Some(name), Ok(range)) = (item["name"].as_str(), Range::deserialize(whole)) {
+                let at = Range::deserialize(&item["selectionRange"]).unwrap_or(range);
+                found.push(Symbol {
+                    name: name.to_owned(),
+                    kind: item["kind"].as_u64().unwrap_or(0),
+                    range,
+                    at: at.start,
+                });
+            }
+            add(&item["children"], found);
+        }
+    }
+    let mut found = Vec::new();
+    add(result, &mut found);
+    found.sort_by_key(|symbol| (symbol.range.start, std::cmp::Reverse(symbol.range.end)));
+    found
+}
+
 /// The call around the caret.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signature {
@@ -478,6 +554,35 @@ mod tests {
 
     fn at(line: u32, character: u32) -> Position {
         Position { line, character }
+    }
+
+    #[test]
+    fn reads_symbols_and_callers() {
+        let range = |from: u32, to: u32| json!({ "start": at(from, 0), "end": at(to, 0) });
+        let method =
+            json!({ "name": "b", "kind": 6, "range": range(1, 3), "selectionRange": range(1, 1) });
+        let class = json!({ "name": "A", "kind": 5, "range": range(0, 4), "selectionRange": range(0, 0), "children": [method] });
+        let old = json!({ "name": "c", "kind": 12, "location": { "uri": "file:///a", "range": range(5, 6) } });
+        let found = symbols(&json!([old, class]));
+        let names: Vec<_> = found.iter().map(|symbol| symbol.name.as_str()).collect();
+        assert_eq!(names, ["A", "b", "c"]);
+        assert_eq!(found[2].at, at(5, 0));
+
+        let item = json!({ "uri": "file:///a", "selectionRange": range(7, 7) });
+        let calls = json!([{ "from": item, "fromRanges": [range(1, 1), range(2, 2)] }]);
+        let lines = |result| {
+            let places = hierarchy(&result, &Paths::Local).into_iter();
+            places
+                .map(|place| place.range.start.line)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines(calls), [1, 2]);
+        assert_eq!(
+            lines(json!([{ "to": item, "fromRanges": [range(1, 1)] }])),
+            [7]
+        );
+        assert_eq!(lines(json!([item])), [7]);
+        assert!(lines(Value::Null).is_empty());
     }
 
     #[test]

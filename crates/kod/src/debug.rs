@@ -12,12 +12,13 @@ use kod_core::command::Command;
 use kod_dap::{
     Capabilities, CargoBuild, Client, Event, Frame, Launch, RequestId, Scope, Thread, Variable,
 };
-use kod_lang::Debugger;
+use kod_lang::{Debugger, RunDebug};
 use kod_rpc::Paths;
 use rune::{TextEdit, Tx};
 use serde_json::{Value, json};
 
 use crate::app::{App, DocId, Message, Place};
+use crate::runs::{fill, values};
 
 pub use breakpoints::{Breakpoints, marks};
 pub use panel::panel;
@@ -58,6 +59,8 @@ struct Target {
     debugger: Debugger,
     file: PathBuf,
     project: PathBuf,
+    /// The test to debug, which the project's own settings are not for.
+    test: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,14 +272,9 @@ fn without_escapes(text: &str) -> String {
 }
 
 /// Puts the values in place of names such as `${file}`.
-fn fill_in(value: &toml::Value, values: &[(&str, &str)]) -> Value {
+fn fill_in(value: &toml::Value, values: &[(&str, String)]) -> Value {
     match value {
-        toml::Value::String(text) => {
-            let filled = values.iter().fold(text.clone(), |text, (name, value)| {
-                text.replace(&format!("${{{name}}}"), value)
-            });
-            filled.into()
-        }
+        toml::Value::String(text) => fill(text, values).into(),
         toml::Value::Array(items) => items.iter().map(|item| fill_in(item, values)).collect(),
         toml::Value::Table(table) => {
             let items = table.iter();
@@ -291,6 +289,7 @@ fn fill_in(value: &toml::Value, values: &[(&str, &str)]) -> Value {
 fn prepare(target: &Target) -> Result<Prepared, String> {
     let file = target.project.join(PROJECT_FILE);
     let debugger = match fs::read_to_string(&file) {
+        _ if target.test.is_some() => target.debugger.clone(),
         Ok(source) => target
             .debugger
             .with(&source)
@@ -404,6 +403,7 @@ impl App {
                 debugger: doc.language.as_ref()?.debugger.clone()?,
                 file: doc.path.clone()?,
                 project: doc.project.clone()?,
+                test: None,
             })
         });
         match own.or_else(|| self.debug.last.clone()) {
@@ -414,18 +414,34 @@ impl App {
         }
     }
 
-    fn debug_target(&mut self, target: Target, tx: &mut Tx) {
-        if !self.is_trusted(&target.project) {
-            self.notice = Some("Trust the folder to run a program in it".into());
-            self.ask_trust();
-            return;
+    /// Debugs a test or a program in a file. `own` is how, when it isn't the usual way.
+    pub fn debug_run(
+        &mut self,
+        mut debugger: Debugger,
+        own: Option<RunDebug>,
+        name: String,
+        file: PathBuf,
+        project: PathBuf,
+        tx: &mut Tx,
+    ) {
+        let test = own.is_some().then_some(name);
+        if let Some(own) = own {
+            debugger.build = own.build;
+            debugger.launch = own.launch;
         }
-        let unsaved = self.docs.iter().filter(|doc| {
-            let path = doc.path.as_deref();
-            doc.dirty && path.is_some_and(|path| path.starts_with(&target.project))
-        });
-        for id in unsaved.map(|doc| doc.id).collect::<Vec<_>>() {
-            self.save(id, tx);
+        self.end_debugging("Stopped");
+        let target = Target {
+            debugger,
+            file,
+            project,
+            test,
+        };
+        self.debug_target(target, tx);
+    }
+
+    fn debug_target(&mut self, target: Target, tx: &mut Tx) {
+        if !self.save_to_run(&target.project, tx) {
+            return;
         }
         self.debug.waiting = Some(target);
     }
@@ -433,19 +449,14 @@ impl App {
     /// Starts what was waiting for files to be saved. Returns whether something changed.
     pub fn sync_debug(&mut self) -> bool {
         let moved = self.sync_breakpoints();
-        let saving = self.docs.iter().any(|doc| doc.is_saving());
-        if saving || self.debug.waiting.is_none() {
+        let waiting = self.debug.waiting.as_ref();
+        let Some(saved) = waiting.and_then(|target| self.is_saved(&target.project)) else {
             return moved;
-        }
+        };
         let Some(target) = self.debug.waiting.take() else {
             return moved;
         };
-        // Saving has failed, and there is a message about it.
-        let failed = self.docs.iter().any(|doc| {
-            let path = doc.path.as_deref();
-            doc.dirty && path.is_some_and(|path| path.starts_with(&target.project))
-        });
-        if !failed {
+        if saved {
             self.build(target);
         }
         true
@@ -540,16 +551,10 @@ impl App {
         let Some(session) = self.debug.session.as_mut() else {
             return;
         };
-        let (paths, target) = (&session.paths, &mut session.target);
-        let folder = target.file.parent().unwrap_or(&target.project);
-        let program = prepared.program.unwrap_or_default();
-        let values = [
-            ("file", paths.to_program(&target.file)),
-            ("fileDir", paths.to_program(folder)),
-            ("root", paths.to_program(&target.project)),
-            ("program", program),
-        ];
-        let values: Vec<_> = values.iter().map(|(name, v)| (*name, v.as_str())).collect();
+        let target = &mut session.target;
+        let name = target.test.as_deref().unwrap_or_default();
+        let mut values = values(&target.file, &target.project, name);
+        values.insert(0, ("program", prepared.program.unwrap_or_default()));
         let debugger = prepared.debugger;
         session.launch = fill_in(&debugger.launch.clone().into(), &values);
         let launch = Launch {
@@ -888,7 +893,7 @@ mod tests {
     #[test]
     fn fills_in_names() {
         let table: toml::Table = "a = ['${x}/${y}', 1]\nb = { c = '${z}' }".parse().unwrap();
-        let filled = fill_in(&table.into(), &[("x", "1"), ("y", "2")]);
+        let filled = fill_in(&table.into(), &[("x", "1".into()), ("y", "2".into())]);
         assert_eq!(filled, json!({ "a": ["1/2", 1], "b": { "c": "${z}" } }));
     }
 }

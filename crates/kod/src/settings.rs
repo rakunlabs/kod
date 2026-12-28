@@ -76,6 +76,12 @@ pub struct Settings {
     pub terminal_font_size: f32,
     pub terminal_colors: TerminalColors,
     pub minimap: bool,
+    pub breadcrumbs: bool,
+    pub sticky_lines: bool,
+    pub indent_colors: bool,
+    pub line_ends: bool,
+    pub line_author: bool,
+    pub run_buttons: bool,
     pub temporary_tabs: bool,
     pub auto_save: AutoSave,
     pub format_on_save: bool,
@@ -96,6 +102,12 @@ impl Default for Settings {
             terminal_font_size: 13.0,
             terminal_colors: TerminalColors::Standard,
             minimap: true,
+            breadcrumbs: true,
+            sticky_lines: true,
+            indent_colors: true,
+            line_ends: true,
+            line_author: false,
+            run_buttons: true,
             temporary_tabs: true,
             auto_save: AutoSave::Off,
             format_on_save: false,
@@ -472,7 +484,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 15);
+        assert_eq!(shown.len(), 21);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()

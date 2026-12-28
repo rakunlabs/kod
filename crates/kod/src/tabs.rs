@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use kod_core::command::Command;
 use rune::{El, PointerPress, Span, Tx};
-use rune_kit::{Kit, Menu, MenuItem};
+use rune_kit::{Kit, Menu, MenuEntry, MenuItem};
 
 use crate::app::{App, DocId, Place, Prompt, editor_key};
 use crate::view::shortcut;
@@ -15,6 +15,18 @@ use crate::view::shortcut;
 pub struct ContextMenu {
     pub at: PointerPress,
     pub on: Target,
+    /// The title of the menu in it that is open.
+    pub submenu: Option<&'static str>,
+}
+
+impl ContextMenu {
+    pub fn new(at: PointerPress, on: Target) -> Self {
+        Self {
+            at,
+            on,
+            submenu: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,7 +34,65 @@ pub enum Target {
     Tab(DocId),
     /// What is selected in the tree.
     Files,
+    /// The text of the active document.
+    Text(DocId),
 }
+
+enum Item {
+    Run(Command),
+    Line,
+    Menu(&'static str, &'static [Command]),
+}
+
+const TEXT_MENU: &[Item] = &[
+    Item::Run(Command::GoToDefinition),
+    Item::Run(Command::GoToTypeDefinition),
+    Item::Run(Command::GoToImplementations),
+    Item::Run(Command::GoToReferences),
+    Item::Menu(
+        "Peek",
+        &[
+            Command::PeekDefinition,
+            Command::PeekTypeDefinition,
+            Command::PeekImplementations,
+            Command::PeekReferences,
+        ],
+    ),
+    Item::Line,
+    Item::Run(Command::FindReferences),
+    Item::Run(Command::FindImplementations),
+    Item::Menu(
+        "Call Hierarchy",
+        &[Command::ShowCallers, Command::ShowCalls],
+    ),
+    Item::Menu(
+        "Type Hierarchy",
+        &[Command::ShowSupertypes, Command::ShowSubtypes],
+    ),
+    Item::Line,
+    Item::Run(Command::Rename),
+    Item::Run(Command::SelectAllMatches),
+    Item::Run(Command::Format),
+    Item::Run(Command::FixProblem),
+    Item::Run(Command::Refactor),
+    Item::Run(Command::SourceAction),
+    Item::Line,
+    Item::Menu(
+        "Git",
+        &[
+            Command::OpenChanges,
+            Command::FileHistory,
+            Command::ToggleLineAuthor,
+            Command::OpenOnWeb,
+            Command::CopyWebLink,
+        ],
+    ),
+    Item::Line,
+    Item::Run(Command::Cut),
+    Item::Run(Command::Copy),
+    Item::Run(Command::Paste),
+    Item::Run(Command::SelectAll),
+];
 
 /// `None` is a line between two groups.
 const TAB_MENU: &[Option<Command>] = &[
@@ -59,6 +129,18 @@ impl App {
         self.open_file(path.clone(), place);
         if self.config.settings.temporary_tabs {
             self.glances.insert(path);
+        }
+    }
+
+    /// Puts the caret where a right click was, unless that is in the selected text.
+    pub fn point_at(&mut self, id: DocId, at: [f32; 2]) {
+        let style = self.config.style;
+        let Some(doc) = self.doc_mut(id) else { return };
+        let (start, end) = doc.edit.range();
+        let at = doc.byte_at(at, style).map(|(byte, _)| byte);
+        if let Some(at) = at.filter(|at| start == end || !(start..=end).contains(at)) {
+            doc.edit.clear_extra_carets();
+            doc.edit.set_caret(at);
         }
     }
 
@@ -175,42 +257,72 @@ pub fn slant(of: &mut El, name: &str) {
 }
 
 pub fn context_menu(app: &App, k: &Kit, layer: &mut Vec<El>) {
-    let Some(ContextMenu { at, on }) = app.context else {
+    let Some(ContextMenu { at, on, submenu }) = app.context else {
         return;
     };
     let mut menu = Menu::new("context")
         .at(at.x, at.y)
         .open(true)
         .on_close(|app: &mut App| app.context = None);
-    if let Target::Tab(id) = on {
+    if let Target::Tab(id) | Target::Text(id) = on {
         menu = menu.focus_return(editor_key(id));
     }
+    let item = |command| command_item(app, command, on);
     let entries = match on {
         Target::Tab(_) => TAB_MENU,
         Target::Files => FILES_MENU,
+        Target::Text(_) => &[],
     };
     for entry in entries {
-        let Some(command) = *entry else {
-            menu = menu.separator();
-            continue;
+        menu = match *entry {
+            Some(command) => menu.item(item(command)),
+            None => menu.separator(),
         };
-        let enabled = match on {
-            Target::Tab(id) => app.can_run_on_tab(command, id),
-            Target::Files => app.can_run_files(command),
+    }
+    let entries = match on {
+        Target::Text(_) => TEXT_MENU,
+        _ => &[],
+    };
+    for entry in entries {
+        menu = match *entry {
+            Item::Run(command) => menu.item(item(command)),
+            Item::Line => menu.separator(),
+            Item::Menu(title, commands) => {
+                let inside = commands
+                    .iter()
+                    .map(|&command| MenuEntry::item(item(command)));
+                menu.item(
+                    MenuItem::new(title)
+                        .key(title)
+                        .submenu(inside.collect(), submenu == Some(title))
+                        .on_submenu(move |app: &mut App, open| {
+                            if let Some(menu) = &mut app.context {
+                                menu.submenu = open.then_some(title);
+                            }
+                        }),
+                )
+            }
         };
-        menu = menu.item(
-            MenuItem::new(command.title())
-                .key(command.id())
-                .shortcut(shortcut(command))
-                .disabled(!enabled)
-                .on_select_tx(move |app: &mut App, tx| {
-                    app.context = None;
-                    match on {
-                        Target::Tab(id) => app.run_on_tab(command, id, tx),
-                        Target::Files => app.run_files(command, tx),
-                    }
-                }),
-        );
     }
     menu.build_overlay(k, layer);
+}
+
+fn command_item(app: &App, command: Command, on: Target) -> MenuItem {
+    let enabled = match on {
+        Target::Tab(id) => app.can_run_on_tab(command, id),
+        Target::Files => app.can_run_files(command),
+        Target::Text(_) => app.can_run(command),
+    };
+    MenuItem::new(command.title())
+        .key(command.id())
+        .shortcut(shortcut(command))
+        .disabled(!enabled)
+        .on_select_tx(move |app: &mut App, tx| {
+            app.context = None;
+            match on {
+                Target::Tab(id) => app.run_on_tab(command, id, tx),
+                Target::Files => app.run_files(command, tx),
+                Target::Text(_) => app.run(command, tx),
+            }
+        })
 }

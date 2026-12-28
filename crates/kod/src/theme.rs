@@ -29,6 +29,17 @@ pub static RESTORE: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M3.5 5.5H10.5V12.5H3.5ZM5.5 5.5V3.5H12.5V10.5H10.5" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,
 };
+pub static RUN: Icon = Icon {
+    name: "kod-run",
+    view: 16.0,
+    body: r#"<path d="M4.5 3V13L12.5 8Z" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,
+};
+/// The same with a breakpoint.
+pub static DEBUG: Icon = Icon {
+    name: "kod-debug",
+    view: 16.0,
+    body: r#"<path d="M6.5 2V9.5L13.5 6Z" fill="none" stroke="currentColor" stroke-linejoin="miter"/><circle cx="5" cy="12" r="2.5" fill="currentColor"/>"#,
+};
 pub static MINIMIZE: Icon = Icon {
     name: "kod-minimize",
     view: 16.0,

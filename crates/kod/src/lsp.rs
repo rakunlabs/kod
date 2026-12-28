@@ -2,6 +2,8 @@
 
 mod changes;
 mod completion;
+mod places;
+mod symbols;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -19,8 +21,10 @@ use serde_json::{Value, json};
 use crate::app::{App, Doc, DocId, Message, Place};
 
 use changes::Revisions;
-pub use changes::{Offers, Reference};
+pub use changes::{ALL_ACTIONS, Offers, REFACTORS, SOURCE_ACTIONS};
 pub use completion::{Call, Menu, Stops};
+pub use places::{Links, Reference, Show, What};
+pub use symbols::Symbols;
 
 pub type ServerId = u64;
 
@@ -132,8 +136,21 @@ enum Purpose {
     Hover {
         byte: usize,
     },
-    Definition,
-    References,
+    /// Whether the word at `start` can be clicked.
+    Link {
+        start: usize,
+    },
+    Symbols,
+    /// Finds the function or type to ask more about.
+    Prepare {
+        what: What,
+        show: Show,
+    },
+    Places {
+        what: What,
+        show: Show,
+        byte: usize,
+    },
     Rename {
         revisions: Revisions,
     },
@@ -151,10 +168,19 @@ impl Purpose {
     fn is_command(&self) -> bool {
         use Purpose::*;
         match self {
-            Definition | References | Rename { .. } | Actions { .. } | Command | Format { .. } => {
-                true
-            }
-            Complete { .. } | Resolve { .. } | Finish { .. } | Signature | Hover { .. } => false,
+            Prepare { .. }
+            | Places { .. }
+            | Rename { .. }
+            | Actions { .. }
+            | Command
+            | Format { .. } => true,
+            Complete { .. }
+            | Resolve { .. }
+            | Finish { .. }
+            | Signature
+            | Hover { .. }
+            | Link { .. }
+            | Symbols => false,
         }
     }
 }
@@ -180,6 +206,7 @@ pub struct Lsp {
     pub call: Option<Call>,
     pub card: Option<Card>,
     pub on_card: bool,
+    pub links: Links,
     next_id: ServerId,
     pending: Vec<Pending>,
     hover_target: Option<(DocId, usize)>,
@@ -315,11 +342,13 @@ impl App {
     pub fn restart_servers(&mut self) {
         self.lsp = Lsp {
             next_id: self.lsp.next_id,
+            links: std::mem::take(&mut self.lsp.links),
             ..Lsp::default()
         };
         for doc in &mut self.docs {
             doc.marks.clear();
             doc.columns = None;
+            doc.forget_symbols();
         }
         self.restart_linters();
     }
@@ -492,7 +521,15 @@ impl App {
                 self.finish_completion(pending.doc, &before, &result, encoding);
             }
             Purpose::Signature => self.signature_came(pending.doc, &result),
-            Purpose::References => self.references_came(pending.server, &result),
+            Purpose::Link { start } => self.link_came(pending.doc, start, &result),
+            Purpose::Symbols => self.symbols_came(pending.doc, &result, encoding),
+            Purpose::Prepare { what, show } => {
+                self.prepared_places(pending.server, pending.doc, (what, show), &result);
+            }
+            Purpose::Places { what, show, byte } => {
+                let asked = (what, show, byte);
+                self.places_came(pending.server, pending.doc, asked, &result);
+            }
             Purpose::Rename { revisions } => {
                 self.change_files(pending.server, &result, Some(&revisions));
             }
@@ -504,22 +541,6 @@ impl App {
                 if let Some(text) = kod_lsp::hover_text(&result) {
                     self.show_hover(pending.doc, byte, text);
                 }
-            }
-            Purpose::Definition => {
-                let found = kod_lsp::locations(&result, &server.paths)
-                    .into_iter()
-                    .next();
-                let Some(location) = found else {
-                    self.notice = Some("No definition found".into());
-                    return;
-                };
-                self.remember_place();
-                let start = location.range.start;
-                let place = Some(Place {
-                    range: kod_lsp::Range { start, end: start },
-                    encoding,
-                });
-                self.go_to(location.path, place, tx);
             }
             Purpose::Format { revision } => {
                 self.formatted(pending.doc, revision, &result, encoding);
@@ -542,8 +563,26 @@ impl App {
         }
     }
 
+    /// Called for each move of the pointer over the text. Returns whether it is on other text now.
+    /// This doesn't ask Rune what is there, which can answer for where the text was before it
+    /// scrolled.
+    pub fn pointer_at(&mut self, id: DocId, at: [f32; 2]) -> bool {
+        let style = self.config.style;
+        let byte = self.doc(id).and_then(|doc| {
+            let (byte, on_it) = doc.byte_at(at, style)?;
+            let char = doc.edit.text[byte..].chars().next();
+            (on_it && char.is_some_and(|char| !char.is_whitespace())).then_some(byte)
+        });
+        let changed = self.lsp.links.is_elsewhere(byte.map(|byte| (id, byte)));
+        if changed {
+            self.hovered(id, byte);
+        }
+        changed
+    }
+
     /// Called when the pointer moves to other text, or off the text.
     pub fn hovered(&mut self, id: DocId, byte: Option<usize>) {
+        self.pointer_moved(byte.map(|byte| (id, byte)));
         let card = self.lsp.card.as_ref();
         if byte.is_some_and(|byte| card.is_some_and(|c| c.doc == id && c.range.contains(&byte))) {
             self.lsp.hover_generation += 1;
@@ -636,19 +675,6 @@ impl App {
         self.lsp.on_card = false;
         self.lsp.hover_target = None;
         self.lsp.hover_generation += 1;
-    }
-
-    /// Returns whether a server can answer.
-    pub fn go_to_definition(&mut self, byte: usize) -> bool {
-        self.close_card();
-        let Some(id) = self.active else { return false };
-        self.ask_at(
-            id,
-            byte,
-            "textDocument/definition",
-            |c| c.definition,
-            Purpose::Definition,
-        )
     }
 
     /// Goes to the first problem after the caret, or around to the first one.

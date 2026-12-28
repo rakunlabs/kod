@@ -20,7 +20,7 @@
 # Edit as in most editors ("standard"), or with the modes of "vim" or "helix".
 # keys = "standard"
 
-# Draw signs such as -> and != as one.
+# Draw signs such as -> and != as one. Files over 48 KB are always drawn without this, as it is slow.
 # ligatures = true
 
 # The font of the terminal. An empty one is the same as "font". Symbols that it doesn't have come
@@ -35,6 +35,24 @@
 
 # Show the small picture of the text at the right.
 # minimap = true
+
+# Show the path of the file above the text, with the function or type the cursor is in.
+# breadcrumbs = true
+
+# Keep the lines that start the function or block you are in at the top as you scroll.
+# sticky_lines = true
+
+# Color each step of the indentation.
+# indent_colors = true
+
+# Show a sign at line ends: ↓ for LF and ↵ for CRLF.
+# line_ends = true
+
+# Show who last changed the line of the cursor, from git.
+# line_author = false
+
+# Show buttons that run and debug tests and programs next to them.
+# run_buttons = true
 
 # Show a file you only look at in a temporary tab, with a slanted name. The next file
 # replaces it. Changing the file or double clicking its tab keeps it.

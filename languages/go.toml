@@ -30,3 +30,33 @@ args = [
     "${fileDir}",
 ]
 pattern = '^(?P<file>.+?):(?P<line>\d+):(?:(?P<column>\d+):)? (?P<message>.+)$'
+
+[[run]]
+pattern = '^func (?P<name>(?:Test|Fuzz)\w*)\(\w+ \*testing\.[TF]\)'
+files = '_test\.go$'
+command = "go"
+args = ["test", "-v", "-run", "^${name}$", "."]
+folder = "${fileDir}"
+debug.launch = { mode = "test", program = "${fileDir}", args = ["-test.v", "-test.run", "^${name}$"], outputMode = "remote" }
+
+[[run]]
+pattern = '^func (?P<name>Example\w*)\(\)'
+files = '_test\.go$'
+command = "go"
+args = ["test", "-v", "-run", "^${name}$", "."]
+folder = "${fileDir}"
+debug.launch = { mode = "test", program = "${fileDir}", args = ["-test.v", "-test.run", "^${name}$"], outputMode = "remote" }
+
+[[run]]
+pattern = '^func (?P<name>Benchmark\w*)\(\w+ \*testing\.B\)'
+files = '_test\.go$'
+command = "go"
+args = ["test", "-run", "^$", "-bench", "^${name}$", "."]
+folder = "${fileDir}"
+debug.launch = { mode = "test", program = "${fileDir}", args = ["-test.run", "^$", "-test.bench", "^${name}$"], outputMode = "remote" }
+
+[[run]]
+pattern = '^func (?P<name>main)\(\)'
+command = "go"
+args = ["run", "."]
+folder = "${fileDir}"

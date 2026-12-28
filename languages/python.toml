@@ -21,3 +21,15 @@ launch = { program = "${file}", cwd = "${root}", console = "internalConsole", su
 command = "ruff"
 args = ["check", "--quiet", "--output-format=concise", "${file}"]
 pattern = '^(?P<file>.+?):(?P<line>\d+):(?:(?P<column>\d+):)? (?P<message>.+)$'
+
+[[run]]
+pattern = '^\s*(?:async )?def (?P<name>test\w*)\('
+files = '(^|/)(test_[^/]*|[^/]*_test)\.py$'
+command = "python3"
+args = ["-m", "pytest", "${file}", "-k", "${name}"]
+debug.launch = { module = "pytest", args = ["${file}", "-k", "${name}"], cwd = "${root}", console = "internalConsole", subProcess = false }
+
+[[run]]
+pattern = '^if (?P<name>__name__) =='
+command = "python3"
+args = ["${file}"]

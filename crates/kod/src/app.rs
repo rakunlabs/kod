@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use kod_core::command::Command;
 use kod_core::file::{self, Format, LoadError, Loaded, SaveError, Stamp};
-use kod_core::git::{Change, Status};
+use kod_core::git::{Author, Change, Commit, Status};
 use kod_core::search::{Matches, Replacement};
 use kod_core::text::toggle_comment;
 use kod_core::workspace::{self, Listing};
@@ -27,13 +27,20 @@ use crate::debug::{Debug, Prepared, SessionId};
 use crate::files::{Changes, Files, TREE};
 use crate::find::{self, Find};
 use crate::git::{Base, Git};
+use crate::guides::Outline;
+use crate::history::{Authors, Diffs};
 use crate::lines::Steps;
 use crate::lint::{Linters, Report};
-use crate::lsp::{Lsp, Mark, Reference, ServerId, Stops};
+use crate::lsp::{
+    ALL_ACTIONS, Lsp, Mark, REFACTORS, Reference, SOURCE_ACTIONS, ServerId, Show, Stops, Symbols,
+    What,
+};
 use crate::minimap::Minimap;
 use crate::modes::Modes;
+use crate::peek::Peek;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::places::Places;
+use crate::runs::{Job, Runnables};
 use crate::settings::{Appearance, AutoSave, Config, SettingsPage};
 use crate::status::{StatusMenus, Zoom};
 use crate::tabs::ContextMenu;
@@ -101,6 +108,10 @@ pub struct Doc {
     pub changes: Rc<[Change]>,
     pub base: Base,
     pub minimap: Minimap,
+    pub outline: Outline,
+    pub symbols: Symbols,
+    pub authors: Authors,
+    pub runs: Runnables,
     /// For a file such as CSV.
     pub columns: Option<Columns>,
     /// The text that is going to be saved by itself.
@@ -127,8 +138,10 @@ impl Doc {
     }
 
     pub fn name(&self) -> String {
-        if self.is_settings() {
-            return "Settings".into();
+        match &self.viewer {
+            Some(Viewer::Settings) => return "Settings".into(),
+            Some(Viewer::Changes { title, .. }) => return title.clone(),
+            _ => {}
         }
         match self.path.as_deref().and_then(Path::file_name) {
             Some(name) => name.to_string_lossy().into_owned(),
@@ -281,7 +294,30 @@ pub enum Message {
     HoverRested {
         generation: u64,
     },
-    References(Vec<Reference>),
+    Places {
+        doc: DocId,
+        what: What,
+        show: Show,
+        found: Vec<Reference>,
+    },
+    History {
+        path: PathBuf,
+        commits: Option<Vec<Commit>>,
+    },
+    /// A file before and after a commit.
+    Versions {
+        path: PathBuf,
+        commit: Commit,
+        texts: Option<[String; 2]>,
+    },
+    Authors {
+        id: DocId,
+        lines: Vec<Arc<Author>>,
+    },
+    WebPage {
+        url: Option<String>,
+        copy: bool,
+    },
     Linted(Report),
     FilesDone(Changes),
     /// Files that are not open were changed for a server.
@@ -327,6 +363,9 @@ pub struct App {
     /// The line that was last copied without selecting it.
     pub copied_line: Option<String>,
     pub picker: Option<Picker>,
+    pub peek: Option<Peek>,
+    pub job: Option<Job>,
+    pub diffs: Diffs,
     pub settings_page: SettingsPage,
     pub modes: Modes,
     pub lsp: Lsp,
@@ -391,6 +430,9 @@ impl App {
             places: Places::default(),
             copied_line: None,
             picker: None,
+            peek: None,
+            job: None,
+            diffs: Diffs::default(),
             settings_page: SettingsPage::default(),
             modes: Modes::default(),
             lsp: Lsp::default(),
@@ -514,7 +556,20 @@ impl App {
                 Message::HoverRested { generation } => self.hover_rested(generation),
                 Message::FilesDone(done) => self.files_done(done, tx),
                 Message::Linted(report) => self.linted(report),
-                Message::References(found) => self.show_references(found, tx),
+                Message::Places {
+                    doc,
+                    what,
+                    show,
+                    found,
+                } => self.show_places(doc, what, show, found, tx),
+                Message::History { path, commits } => self.history_came(path, commits, tx),
+                Message::Versions {
+                    path,
+                    commit,
+                    texts,
+                } => self.versions_came(path, &commit, texts, tx),
+                Message::Authors { id, lines } => self.authors_came(id, lines),
+                Message::WebPage { url, copy } => self.web_page_found(url, copy, tx),
                 Message::FilesChanged {
                     server,
                     written,
@@ -534,12 +589,18 @@ impl App {
         self.sync_font(tx);
         changed |= self.sync_trust();
         self.sync_servers();
+        self.sync_symbols();
+        self.sync_link(tx);
+        self.sync_authors();
         self.sync_linters();
         self.sync_terminals();
         changed |= self.sync_columns();
         changed |= self.sync_typing();
         changed |= self.sync_find();
+        changed |= self.sync_peek();
         changed |= self.sync_debug();
+        changed |= self.sync_runs();
+        changed |= self.sync_job(tx);
         changed |= self.sync_changes();
         self.schedule_auto_save();
         changed
@@ -578,6 +639,9 @@ impl App {
             return self.terminal_key(event, command, tx);
         }
         if !menus && self.files_key(event, tx) {
+            return true;
+        }
+        if !menus && self.peek_key(event, tx) {
             return true;
         }
         if !menus && self.modes_key(event, tx) {
@@ -636,11 +700,17 @@ impl App {
             }
             TrustFolder => self.restricted().is_some(),
             TogglePreview => self.active_doc().is_some_and(viewer::has_preview),
-            Save | SaveAs | Undo | Redo | Cut | Copy | Paste | SelectAll | Find | Replace
-            | FindNext | FindPrevious | GoToLine | Complete | ShowParameters | Format | Rename
-            | FixProblem | GoToDefinition | FindReferences | NextProblem | ToggleComment => {
-                self.active_doc().is_some_and(|doc| doc.viewer.is_none())
+            Rename => self.server_can(|server| server.rename),
+            Format => self.server_can(|server| server.formatting),
+            FixProblem | Refactor | SourceAction => self.server_can(|server| server.actions),
+            OpenChanges | FileHistory | OpenOnWeb | CopyWebLink => self.can_use_git(),
+            command if What::of(command).is_some() => {
+                What::of(command).is_some_and(|(what, _)| self.can_find_places(what))
             }
+            RunHere | DebugHere => self.active_doc().is_some_and(|doc| !doc.runs.is_empty()),
+            Save | SaveAs | Undo | Redo | Cut | Copy | Paste | SelectAll | Find | Replace
+            | FindNext | FindPrevious | GoToLine | Complete | ShowParameters | NextProblem
+            | ToggleComment => self.active_doc().is_some_and(|doc| doc.viewer.is_none()),
             GoToFile | SearchFolder | ReplaceInFolder | ToggleSidebar | RefreshFiles => {
                 self.root.is_some()
             }
@@ -760,14 +830,17 @@ impl App {
             }
             Command::Format => self.format(),
             Command::Rename => self.start_rename(tx),
-            Command::FixProblem => self.find_actions(),
-            Command::FindReferences => self.find_references(),
-            Command::GoToDefinition => {
-                if let Some(doc) = self.active_doc()
-                    && !self.go_to_definition(doc.edit.focus)
-                {
-                    self.notice = Some("No language server can find definitions here".into());
-                }
+            Command::FixProblem => self.find_actions(ALL_ACTIONS),
+            Command::Refactor => self.find_actions(REFACTORS),
+            Command::SourceAction => self.find_actions(SOURCE_ACTIONS),
+            Command::RunHere => self.run_at_caret(false, tx),
+            Command::DebugHere => self.run_at_caret(true, tx),
+            Command::OpenChanges
+            | Command::FileHistory
+            | Command::OpenOnWeb
+            | Command::CopyWebLink => self.run_git(command, tx),
+            Command::ToggleLineAuthor => {
+                self.change_setting("line_author", !self.config.settings.line_author);
             }
             Command::GoBack => self.go_through_places(true, tx),
             Command::GoForward => self.go_through_places(false, tx),
@@ -805,8 +878,11 @@ impl App {
             _ if command.is_for_debugger() => self.run_debug(command, tx),
             _ if command.is_for_find() => self.run_find(command, tx),
             _ if command.is_for_files() => self.run_files(command, tx),
-            // The commands for the text itself.
-            _ => self.run_lines(command, tx),
+            _ => match What::of(command) {
+                Some((what, show)) => self.find_places_at_caret(what, show),
+                // The commands for the text itself.
+                None => self.run_lines(command, tx),
+            },
         }
     }
 
@@ -1001,6 +1077,10 @@ impl App {
             changes: Rc::new([]),
             base: Base::default(),
             minimap: Minimap::default(),
+            outline: Outline::default(),
+            symbols: Symbols::default(),
+            authors: Authors::default(),
+            runs: Runnables::default(),
             columns: None,
             auto_saving: None,
             len: loaded.text.len(),
@@ -1061,6 +1141,7 @@ impl App {
             doc.language = language;
             doc.marks.clear();
             doc.columns = None;
+            doc.forget_symbols();
             doc.linted = None;
         }
         self.load_base(id);

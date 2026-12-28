@@ -207,6 +207,8 @@ pub struct Terminal {
     sender: EventLoopSender,
     size: Size,
     rows: RefCell<Vec<DrawnRow>>,
+    /// A command to type once the shell is there.
+    first: Option<String>,
 }
 
 impl Drop for Terminal {
@@ -345,6 +347,8 @@ pub struct Terminals {
     all: Vec<Terminal>,
     active: TerminalId,
     next_id: TerminalId,
+    /// The one that the buttons next to the code use.
+    runs: Option<TerminalId>,
     /// `None` until it is first dragged.
     height: Option<f32>,
     /// The space for the text, in points.
@@ -420,13 +424,31 @@ impl App {
             self.ask_trust();
             return;
         }
-        match self.start_terminal() {
+        match self.start_terminal(self.root.clone(), None) {
             Ok(id) => self.show_terminal(id, tx),
             Err(e) => self.notice = Some(format!("Could not start a terminal: {e}")),
         }
     }
 
-    fn start_terminal(&mut self) -> io::Result<TerminalId> {
+    /// Runs a command in a new terminal, in place of the one before it.
+    pub fn run_in_terminal(&mut self, folder: PathBuf, line: String, tx: &mut Tx) {
+        match self.start_terminal(Some(folder), Some(line)) {
+            Ok(id) => {
+                let old = self.terminals.runs.replace(id);
+                self.terminals
+                    .all
+                    .retain(|terminal| Some(terminal.id) != old);
+                self.show_terminal(id, tx);
+            }
+            Err(e) => self.notice = Some(format!("Could not start a terminal: {e}")),
+        }
+    }
+
+    fn start_terminal(
+        &mut self,
+        folder: Option<PathBuf>,
+        first: Option<String>,
+    ) -> io::Result<TerminalId> {
         self.find_symbols();
         let id = self.terminals.next_id;
         let listener = || {
@@ -438,7 +460,7 @@ impl App {
         let size = size(area, self.config.terminal);
         let term = Term::new(term::Config::default(), &size, listener());
         let term = Arc::new(FairMutex::new(term));
-        let pty = tty::new(&options(self.root.clone()), size.window(), 0)?;
+        let pty = tty::new(&options(folder), size.window(), 0)?;
         let events = EventLoop::new(Arc::clone(&term), listener(), pty, false, false)?;
         let sender = events.channel();
         events.spawn();
@@ -450,6 +472,7 @@ impl App {
             sender,
             size,
             rows: RefCell::default(),
+            first,
         });
         Ok(id)
     }
@@ -480,6 +503,12 @@ impl App {
             return;
         };
         match event {
+            // The shell has printed something, so it reads what is typed.
+            Event::Wakeup => {
+                if let Some(line) = terminal.first.take() {
+                    terminal.write(format!("{line}\r"));
+                }
+            }
             Event::Exit => self.close_terminal(id, tx),
             Event::Title(title) if !title.trim().is_empty() => terminal.title = title,
             Event::Title(_) | Event::ResetTitle => {

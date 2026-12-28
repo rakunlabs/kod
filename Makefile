@@ -4,7 +4,7 @@ WINDOWS_TARGET := x86_64-pc-windows-msvc
 
 .PHONY: help
 help: ## Show the commands
-	@awk -F ':.*## ' '/^[a-z-]+:.*## / { printf "  %-8s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+	@awk -F ':.*## ' '/^[a-z-]+:.*## / { printf "  %-14s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
 .PHONY: run
 run: ## Run kod in this folder
@@ -16,8 +16,8 @@ build: ## Build dist/kod for this system
 	mkdir -p dist
 	cp target/release/kod dist/kod
 
-.PHONY: exe
-exe: ## Build dist/kod.exe for Windows, from Linux or WSL
+.PHONY: build-windows
+build-windows: ## Build dist/kod.exe for Windows, from Linux or WSL
 	@cargo xwin --version >/dev/null 2>&1 || { echo "cargo-xwin is missing. Run: cargo install --locked cargo-xwin"; exit 1; }
 	rustup target add $(WINDOWS_TARGET)
 	cargo xwin build --release --locked --package kod --target $(WINDOWS_TARGET)

@@ -93,14 +93,14 @@ Some servers run code from the project, such as build scripts. Only open folders
 ## Develop
 
 ```sh
-make run    # run kod in this folder
-make test   # run the tests
-make lint   # check formatting and run clippy
-make build  # build dist/kod for this system
-make exe    # build dist/kod.exe for Windows, from Linux or WSL
+make run           # run kod in this folder
+make test          # run the tests
+make lint          # check formatting and run clippy
+make build         # build dist/kod for this system
+make build-windows # build dist/kod.exe for Windows, from Linux or WSL
 ```
 
-`make exe` needs `cargo-xwin` (`cargo install --locked cargo-xwin`), LLVM and LLD. The first build downloads the Windows SDK.
+`make build-windows` needs `cargo-xwin` (`cargo install --locked cargo-xwin`), LLVM and LLD. The first build downloads the Windows SDK.
 
 | Crate | Contains |
 |---|---|

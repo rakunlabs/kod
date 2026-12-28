@@ -15,10 +15,11 @@ use crate::lsp::Origin;
 use crate::theme;
 
 use window::{Control, ENTRIES};
-pub use window::{SettingsWindow, dialog};
+pub use window::{SAME_FONT, SettingsWindow, dialog};
 
 /// The font of everything but code. It comes with Rune.
 pub const SANS: &str = "Inter";
+const TERMINAL_LINE_HEIGHT: f32 = 1.25;
 const DEFAULT_FONT: &str = "OpenMono";
 const DEFAULT_FONT_FILE: &[u8] = include_bytes!("../../../assets/fonts/OpenMono-Regular.ttf");
 /// What a new settings file contains.
@@ -42,6 +43,14 @@ pub enum AutoSave {
     Focus,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TerminalColors {
+    /// Those most terminals have.
+    Standard,
+    Theme,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -51,6 +60,10 @@ pub struct Settings {
     pub font_size: f32,
     pub line_height: f32,
     pub ligatures: bool,
+    /// Empty for the font of the text.
+    pub terminal_font: String,
+    pub terminal_font_size: f32,
+    pub terminal_colors: TerminalColors,
     pub minimap: bool,
     pub temporary_tabs: bool,
     pub auto_save: AutoSave,
@@ -67,6 +80,9 @@ impl Default for Settings {
             font_size: 13.0,
             line_height: 1.5,
             ligatures: true,
+            terminal_font: String::new(),
+            terminal_font_size: 13.0,
+            terminal_colors: TerminalColors::Standard,
             minimap: true,
             temporary_tabs: true,
             auto_save: AutoSave::Off,
@@ -113,6 +129,21 @@ impl Settings {
         }
     }
 
+    /// How the text in the terminal is drawn. `symbols` is a font for what its own doesn't have.
+    fn terminal(&self, symbols: Option<&str>) -> TextStyle {
+        let fonts = [&self.terminal_font, &self.font, DEFAULT_FONT];
+        let fonts = fonts.into_iter().chain(symbols);
+        let fonts = fonts.map(|font| font.replace(['"', ','], ""));
+        let fonts = fonts.filter(|font| !font.trim().is_empty());
+        let fonts: Vec<_> = fonts.map(|font| format!("\"{font}\"")).collect();
+        let size = self.terminal_font_size;
+        TextStyle {
+            family: Family::try_intern(&fonts.join(", ")).unwrap_or(Family::Mono),
+            features: "'calt' 0, 'liga' 0",
+            ..TextStyle::new(size, 400.0).lh((size * TERMINAL_LINE_HEIGHT).round())
+        }
+    }
+
     /// How the text in the editor is drawn.
     fn style(&self) -> TextStyle {
         TextStyle {
@@ -131,6 +162,10 @@ impl Settings {
 /// The settings in use, and where they come from.
 pub struct Config {
     pub style: TextStyle,
+    pub terminal: TextStyle,
+    /// An installed font with the symbols that prompts use. The outer one is `None` until kod
+    /// has looked for it.
+    symbols: Option<Option<String>>,
     /// What [`Family::Mono`] stands for.
     pub families: &'static str,
     /// What it stands for in the window.
@@ -150,6 +185,8 @@ impl Default for Config {
         let settings = Settings::default();
         Self {
             style: settings.style(),
+            terminal: settings.terminal(None),
+            symbols: None,
             families: settings.families(),
             families_shown: "",
             theme: 0,
@@ -208,6 +245,8 @@ impl App {
             }
         };
         self.config.style = settings.style();
+        let symbols = self.config.symbols.as_ref().and_then(Option::as_deref);
+        self.config.terminal = settings.terminal(symbols);
         self.config.families = settings.families();
         self.config.theme = theme::find(&settings.theme).unwrap_or_default();
         let font = settings.font.clone();
@@ -219,8 +258,12 @@ impl App {
                     .retain(|mark| !matches!(mark.origin, Origin::Linter(_)));
             }
         }
-        let known = |name: &String| name.eq_ignore_ascii_case(&font);
-        if !self.config.fonts.iter().any(known) {
+        let terminal_font = self.config.settings.terminal_font.clone();
+        for font in [font, terminal_font] {
+            let known = |name: &String| name.eq_ignore_ascii_case(&font);
+            if font.is_empty() || self.config.fonts.iter().any(known) {
+                continue;
+            }
             self.spawn(move || Message::FontChecked {
                 installed: rune::text::installed_families()
                     .iter()
@@ -228,6 +271,33 @@ impl App {
                 font,
             });
         }
+    }
+
+    /// Looks for a Nerd Font once, as terminals are full of its symbols.
+    pub fn find_symbols(&mut self) {
+        if self.config.symbols.is_some() {
+            return;
+        }
+        self.config.symbols = Some(None);
+        let mut names = self.config.fonts.clone();
+        self.spawn(move || {
+            let installed = rune::text::installed_families().iter();
+            names.extend(installed.map(|family| family.name().to_owned()));
+            let best = |end: &str| names.iter().find(|name| name.ends_with(end)).cloned();
+            let ends = [
+                "Symbols Nerd Font Mono",
+                "Nerd Font Mono",
+                "Nerd Font",
+                "NFM",
+                "NF",
+            ];
+            Message::SymbolsFound(ends.into_iter().find_map(best))
+        });
+    }
+
+    pub fn symbols_found(&mut self, font: Option<String>) {
+        self.config.terminal = self.config.settings.terminal(font.as_deref());
+        self.config.symbols = Some(font);
     }
 
     pub fn sync_font(&mut self, tx: &mut Tx) {
@@ -385,7 +455,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 11);
+        assert_eq!(shown.len(), 14);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()

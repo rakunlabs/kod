@@ -12,6 +12,7 @@ const BUILTIN: &[(&str, &str)] = &[
     ("c", include_str!("../../../languages/c.toml")),
     ("cpp", include_str!("../../../languages/cpp.toml")),
     ("css", include_str!("../../../languages/css.toml")),
+    ("csv", include_str!("../../../languages/csv.toml")),
     ("go", include_str!("../../../languages/go.toml")),
     ("html", include_str!("../../../languages/html.toml")),
     (
@@ -26,6 +27,7 @@ const BUILTIN: &[(&str, &str)] = &[
     ("shell", include_str!("../../../languages/shell.toml")),
     ("svelte", include_str!("../../../languages/svelte.toml")),
     ("toml", include_str!("../../../languages/toml.toml")),
+    ("tsv", include_str!("../../../languages/tsv.toml")),
     (
         "typescript",
         include_str!("../../../languages/typescript.toml"),
@@ -44,6 +46,9 @@ pub struct Language {
     pub filenames: Vec<String>,
     /// The highlighter's name for the language.
     pub highlight: Option<String>,
+    /// The characters that can separate columns, if the files have them. The one that fits a file
+    /// best is used.
+    pub columns: Option<String>,
     /// The line comment token.
     pub comment: Option<String>,
     #[serde(default)]

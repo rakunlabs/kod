@@ -225,8 +225,9 @@ fn the_highlighter_knows_every_language() {
         let highlight = language
             .unwrap_or_else(|| panic!("{path:?} is not built in"))
             .highlight
-            .clone()
-            .unwrap();
+            .clone();
+        // Files with columns are colored in another way.
+        let Some(highlight) = highlight else { continue };
         assert!(
             rune_highlights::Lang::from_name(&highlight).is_some(),
             "{highlight}"
@@ -1625,4 +1626,34 @@ fn replaces_in_the_folder() {
     );
     assert_eq!(read("b.txt"), "1 two 1\n");
     assert_eq!(read("c.txt"), "changed one\n");
+}
+
+#[test]
+fn shows_the_columns_of_a_csv_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.csv");
+    fs::write(&path, "id;name\n1;Ada, Countess\n22;\"x;y\"\n3\n").unwrap();
+    let mut rt = open(&[&path]);
+    wait(&mut rt, "the columns", |app| {
+        app.active_doc().is_some_and(|doc| doc.columns.is_some())
+    });
+    let doc = &rt.state.docs[0];
+    let columns = doc.columns.as_ref().unwrap();
+    assert_eq!((columns.separator, columns.rows.len()), (';', 4));
+    assert_eq!(
+        columns.name_at(&doc.edit.text, 12),
+        Some((2, "name".into()))
+    );
+    assert_eq!(doc.marks.len(), 1);
+    assert_eq!(&doc.edit.text[doc.marks[0].range.clone()], "3");
+
+    rt.update(|app, tx| app.run(kod_core::command::Command::AlignColumns, tx));
+    let aligned = "id;name\n1 ;Ada, Countess\n22;\"x;y\"\n3\n";
+    assert_eq!(rt.state.docs[0].edit.text, aligned);
+    rt.update(|app, tx| app.run(kod_core::command::Command::TogglePreview, tx));
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    let cells = rt.elements();
+    let shows = |label: &str| cells.iter().any(|e| e.text.as_deref() == Some(label));
+    assert!(shows("x;y") && shows("Ada, Countess"));
 }

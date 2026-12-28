@@ -20,6 +20,7 @@ use rune_kit::{
 };
 
 use crate::app::{App, CARET_KEY, Doc, Prompt, START_KEY, editor_key};
+use crate::columns;
 use crate::debug;
 use crate::files;
 use crate::find;
@@ -463,6 +464,12 @@ fn editor(
         .on_change(move |app: &mut App, _| app.edited(id))
         .line_fills(here)
         .line_fills_include_gutter(true);
+    if let Some(columns) = &doc.columns {
+        let separator = columns.separator;
+        editor = editor
+            .highlight_spans(move |text| columns::spans(text, separator, &syntax))
+            .highlight_key((separator, syntax));
+    }
     if debugs {
         editor = editor
             .markers(debug::marks(app, doc, k))
@@ -499,7 +506,7 @@ fn editor(
         let preview = col().key("preview").h_full().w(width / 2.0);
         let line = el().w(1.0).h_full().fill(k.c.border_base);
         area.child(line)
-            .child(preview.child(viewer::preview(app, doc, height, k)))
+            .child(preview.child(viewer::preview(app, doc, height, &syntax, k)))
     } else if app.config.settings.minimap && width >= MINIMAP_FROM {
         area.child(minimap::view(app, doc, height, syntax, cx, k))
     } else {
@@ -749,6 +756,7 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::Search => ("Search in Folder", "Text"),
         PickerKind::Themes => ("Choose Theme", "Theme"),
         PickerKind::Fonts => ("Choose Font", "Font"),
+        PickerKind::TerminalFonts => ("Choose Terminal Font", "Font"),
         PickerKind::References => ("References", "File or text"),
         PickerKind::Rename => ("Rename", "New name"),
         PickerKind::Actions => ("Fix or Change", "Change"),
@@ -762,7 +770,9 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::Rename => "Type the new name",
         PickerKind::Search if picker.query.text.is_empty() => "Type the text to find",
         PickerKind::Search if picker.mistake => "Not a valid pattern",
-        PickerKind::Search | PickerKind::Fonts if picker.searching => "Searching…",
+        PickerKind::Search | PickerKind::Fonts | PickerKind::TerminalFonts if picker.searching => {
+            "Searching…"
+        }
         _ => "No matches",
     };
     let input = TextInput::new(&picker.query)
@@ -876,7 +886,13 @@ fn picker_row(index: usize, choice: &Choice, source: &Source, k: &Kit) -> PopupI
             let Source::Fonts(names) = source else {
                 return PopupItem::new(id, "");
             };
-            PopupItem::new(id, names[*index].clone())
+            let name = &names[*index];
+            let name = if name.is_empty() {
+                settings::SAME_FONT
+            } else {
+                name
+            };
+            PopupItem::new(id, name)
         }
         Choice::Match(found) => {
             let name = found.path.rsplit('/').next().unwrap_or_default();
@@ -1031,6 +1047,12 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             right = right.child(label(viewer.details()).key("details"));
         } else {
             let (line, column) = caret(doc);
+            let named = doc.columns.as_ref();
+            let named = named.and_then(|c| c.name_at(&doc.edit.text, doc.edit.focus));
+            if let Some((number, name)) = named {
+                let name = label(format!("Column {number}: {name}")).truncate();
+                right = right.child(name.max_w(240.0).key("column"));
+            }
             right = right
                 .child(label(format!("Ln {line}, Col {column}")).key("caret"))
                 .child(status::indent_menu(app, doc, k, layer))

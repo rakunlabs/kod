@@ -1,6 +1,7 @@
 //! Editor logic that does not depend on the user interface.
 
 pub mod command;
+pub mod csv;
 pub mod file;
 pub mod files;
 pub mod git;

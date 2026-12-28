@@ -100,6 +100,8 @@ pub enum Origin {
     Server(ServerId),
     /// By its command.
     Linter(String),
+    /// Rows with another number of columns.
+    Columns,
 }
 
 /// A problem that a server or a linter found.
@@ -317,6 +319,7 @@ impl App {
         };
         for doc in &mut self.docs {
             doc.marks.clear();
+            doc.columns = None;
         }
         self.restart_linters();
     }
@@ -577,11 +580,18 @@ impl App {
             return;
         };
         let problem = doc.marks_at(byte).next().map(|mark| mark.range.clone());
+        let column = doc.columns.as_ref().and_then(|columns| {
+            let (number, name) = columns.name_at(&doc.edit.text, byte)?;
+            Some(format!("Column {number}: `{}`", name.replace('`', "'")))
+        });
         self.lsp.card = problem.map(|range| Card {
             doc: id,
             range,
             text: None,
         });
+        if let Some(column) = column {
+            self.show_hover(id, byte, column);
+        }
         // While a program is stopped, its values say more than its types.
         if !self.ask_value(id, byte) {
             self.ask_hover(id, byte);

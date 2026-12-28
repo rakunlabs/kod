@@ -17,9 +17,11 @@ use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use rune::{
     Color, El, Image, ImageCache, Pixels, ScrollPos, ScrollSpec, SurfaceFit, Tx, col, text,
 };
-use rune_kit::{Kit, Markdown};
+use rune_kit::syntax::SyntaxTheme;
+use rune_kit::{Kit, Markdown, TableState};
 
 use crate::app::{App, Doc, DocId, Message};
+use crate::columns;
 
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// Pages are drawn at this many pixels for each point.
@@ -53,6 +55,8 @@ pub type Page = (u32, u32, Vec<u8>);
 #[derive(Default)]
 pub struct Preview {
     pub open: bool,
+    /// Of a file with columns.
+    pub table: TableState,
     svg: RefCell<Option<(u64, Image)>>,
 }
 
@@ -94,7 +98,7 @@ fn is_markdown(doc: &Doc) -> bool {
 }
 
 pub fn has_preview(doc: &Doc) -> bool {
-    doc.viewer.is_none() && (is_markdown(doc) || is_svg(doc))
+    doc.viewer.is_none() && (is_markdown(doc) || is_svg(doc) || doc.columns.is_some())
 }
 
 impl Pictures {
@@ -184,7 +188,7 @@ impl App {
         let doc = self.active.and_then(|id| self.doc_mut(id));
         match doc.filter(|doc| has_preview(doc)) {
             Some(doc) => doc.preview.open = !doc.preview.open,
-            None => self.notice = Some("Only Markdown and SVG files have a preview".into()),
+            None => self.notice = Some("Only Markdown, SVG and CSV files have a preview".into()),
         }
     }
 
@@ -395,8 +399,12 @@ fn scroll(key: String, height: f32, child: El) -> El {
 }
 
 /// The preview of a Markdown or SVG file.
-pub fn preview(app: &App, doc: &Doc, height: f32, k: &Kit) -> El {
+pub fn preview(app: &App, doc: &Doc, height: f32, theme: &SyntaxTheme, k: &Kit) -> El {
     let id = doc.id;
+    if doc.columns.is_some() {
+        let table = columns::table(app, doc, theme, k);
+        return col().w_full().h(height).child(table);
+    }
     if is_svg(doc) {
         let Some(pictures) = &app.pictures else {
             return col();

@@ -104,6 +104,8 @@ kod shows images (PNG, JPEG, GIF, WebP, BMP, ICO) and PDF files in a tab. `Ctrl+
 
 The terminal opens under the editor, in the open folder. It runs your shell, or PowerShell on Windows. For a folder in WSL, it runs your shell inside WSL.
 
+The terminal has its own font, size and colors in the settings. Symbols that its font does not have come from a [Nerd Font](https://www.nerdfonts.com), if one is installed.
+
 While you type in the terminal, most shortcuts go to the program in it. `Ctrl+Shift+C` copies and `Ctrl+Shift+V` pastes (`Cmd+C` and `Cmd+V` on macOS). `Shift+PageUp` scrolls back. If a program uses the mouse, hold `Shift` to select text.
 
 ### Settings
@@ -117,6 +119,9 @@ font = "JetBrains Mono"
 font_size = 14
 line_height = 1.6
 ligatures = false
+terminal_font = "FiraCode Nerd Font Mono"
+terminal_font_size = 12
+terminal_colors = "theme"  # or "standard"
 minimap = false
 temporary_tabs = false
 auto_save = "delay"    # or "focus", "off"
@@ -127,6 +132,10 @@ lint = false
 `Choose Theme` in the View menu lists the themes and shows each one as you go through the list. With `auto_save`, kod saves a file a second after you stop typing (`"delay"`) or when you go to another window (`"focus"`). It never saves the settings file or a new file without a name by itself. `format_on_save` formats a file with its language server when you save it, but not when kod saves it by itself.
 
 The font can be one that is installed on the system. Or put its `.ttf` or `.otf` files in the `fonts` folder next to the settings file, then save the settings. The default is [OpenMono](https://openmono.com), which comes with kod.
+
+### CSV
+
+Each column of a CSV or TSV file has its own color. kod finds out whether commas, semicolons, tabs or `|` separate them. The status bar names the column at the cursor, and pointing at a field does too. Rows with another number of columns than the first are marked. `Ctrl+Shift+V` shows the file as a table next to the text, and a click on a row goes to it. `Align CSV Columns` and `Shrink CSV Columns` in the list of commands add and remove spaces. Files over 4 MB are shown as plain text.
 
 ### Find and replace
 

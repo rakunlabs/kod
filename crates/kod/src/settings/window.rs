@@ -17,6 +17,8 @@ use crate::view::notice_bar;
 
 const WIDTH: f32 = 720.0;
 const HEIGHT: f32 = 620.0;
+/// What an empty font is called.
+pub const SAME_FONT: &str = "Same as the text";
 const QUERY_KEY: &str = "settings-query";
 
 pub struct Entry {
@@ -67,7 +69,7 @@ pub const ENTRIES: &[Entry] = &[
         name: "font",
         group: "Text",
         title: "Font",
-        help: "The font of the text and the terminal.",
+        help: "The font of the text.",
         control: Control::List(Command::ChooseFont),
     },
     Entry {
@@ -98,6 +100,31 @@ pub const ENTRIES: &[Entry] = &[
         title: "Ligatures",
         help: "Draw signs such as -> and != as one, if the font can.",
         control: Control::Switch,
+    },
+    Entry {
+        name: "terminal_font",
+        group: "Terminal",
+        title: "Terminal font",
+        help: "Symbols that it doesn't have come from a Nerd Font, if one is installed.",
+        control: Control::List(Command::ChooseTerminalFont),
+    },
+    Entry {
+        name: "terminal_font_size",
+        group: "Terminal",
+        title: "Terminal font size",
+        help: "In points, from 6 to 72.",
+        control: Control::Number {
+            from: 6.0,
+            to: 72.0,
+            step: 1.0,
+        },
+    },
+    Entry {
+        name: "terminal_colors",
+        group: "Terminal",
+        title: "Terminal colors",
+        help: "Those most terminals have, or those of the theme.",
+        control: Control::Choice(&[("standard", "Standard"), ("theme", "Theme")]),
     },
     Entry {
         name: "temporary_tabs",
@@ -332,10 +359,13 @@ fn control(entry: &'static Entry, window: &SettingsWindow, value: Option<&Value>
                 })
                 .build(k)
         }
-        &Control::List(command) => Button::new(value.and_then(Value::as_str).unwrap_or_default())
-            .variant(ButtonVariant::Neutral)
-            .on_press(move |app: &mut App, tx: &mut Tx| app.run(command, tx))
-            .build(k),
+        &Control::List(command) => {
+            let value = value.and_then(Value::as_str).unwrap_or_default();
+            Button::new(if value.is_empty() { SAME_FONT } else { value })
+                .variant(ButtonVariant::Neutral)
+                .on_press(move |app: &mut App, tx: &mut Tx| app.run(command, tx))
+                .build(k)
+        }
     }
 }
 

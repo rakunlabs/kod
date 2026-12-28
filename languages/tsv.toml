@@ -1,0 +1,4 @@
+name = "TSV"
+extensions = ["tsv", "tab"]
+columns = "\t"
+indent = { style = "tab", width = 4 }

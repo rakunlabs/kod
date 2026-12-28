@@ -1,5 +1,7 @@
 //! The terminals in the panel under the editor.
 
+mod boxes;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::env;
@@ -22,14 +24,15 @@ use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor,
 use kod_core::command::Command;
 use kod_core::wsl;
 use rune::{
-    Color, Cx, Drag, El, GridRow, Ime, Key, KeyEvent, Mods, Phase, Span, TextDecoration, TextStyle,
-    Tx, WheelEvent, col, el, grid, row, text,
+    Color, Cx, Drag, El, GridRow, Ime, Key, KeyEvent, Mods, Phase, Shape, Span, TextDecoration,
+    TextStyle, Tx, WheelEvent, col, el, grid, row, text,
 };
 use rune_kit::syntax::{Syntax, SyntaxTheme};
 use rune_kit::{IconButton, IconButtonVariant, Kit, glyphs};
 
 use crate::app::{App, Message};
 use crate::minimap::bytes;
+use crate::settings::TerminalColors;
 
 pub type TerminalId = u64;
 
@@ -39,8 +42,6 @@ const PADDING: f32 = 8.0;
 const MIN_HEIGHT: f32 = 80.0;
 /// What the panel leaves for the editor.
 const EDITOR_HEIGHT: f32 = 120.0;
-/// Box drawing characters only touch each other at the font's own line height.
-const LINE_HEIGHT: f32 = 1.25;
 /// Lines for each step of the wheel.
 const WHEEL_LINES: f32 = 3.0;
 /// How long a command gets before the files and git are looked at again.
@@ -95,9 +96,33 @@ struct Palette {
     selection: Color,
 }
 
+/// The colors of Windows Terminal.
+const DARK: [u32; 16] = [
+    0x0c0c0c, 0xc50f1f, 0x13a10e, 0xc19c00, 0x0037da, 0x881798, 0x3a96dd, 0xcccccc, 0x767676,
+    0xe74856, 0x16c60c, 0xf9f1a5, 0x3b78ff, 0xb4009e, 0x61d6d6, 0xf2f2f2,
+];
+/// Those of VS Code, as the others are hard to read on a light ground.
+const LIGHT: [u32; 16] = [
+    0x000000, 0xcd3131, 0x107c10, 0x949800, 0x0451a5, 0xbc05bc, 0x0598bc, 0x555555, 0x666666,
+    0xcd3131, 0x14ce14, 0xb5ba00, 0x0451a5, 0xbc05bc, 0x0598bc, 0xa5a5a5,
+];
+
 impl Palette {
-    fn new(k: &Kit, syntax: &SyntaxTheme) -> Self {
+    fn new(colors: TerminalColors, k: &Kit, syntax: &SyntaxTheme) -> Self {
         let c = &k.c;
+        if colors == TerminalColors::Standard {
+            let ansi = if k.dark { DARK } else { LIGHT };
+            let ansi = ansi.map(|rgb| {
+                let [_, r, g, b] = rgb.to_be_bytes();
+                Color::srgb_u8(r, g, b)
+            });
+            return Self {
+                ansi,
+                text: if k.dark { ansi[7] } else { c.text_base },
+                page: c.page,
+                selection: k.selection(),
+            };
+        }
         let base = [
             if k.dark { c.layer_03 } else { c.text_base },
             c.danger.fg,
@@ -339,14 +364,6 @@ impl Terminals {
     }
 }
 
-/// How code is drawn, but as a terminal needs it.
-fn style(code: TextStyle) -> TextStyle {
-    TextStyle {
-        features: "'calt' 0, 'liga' 0",
-        ..code.lh((code.size * LINE_HEIGHT).round())
-    }
-}
-
 fn size(area: [f32; 2], style: TextStyle) -> Size {
     let cell = [
         rune::text::advance("0", style).max(1.0),
@@ -410,6 +427,7 @@ impl App {
     }
 
     fn start_terminal(&mut self) -> io::Result<TerminalId> {
+        self.find_symbols();
         let id = self.terminals.next_id;
         let listener = || {
             let deliver = self.deliver();
@@ -417,7 +435,7 @@ impl App {
             Listener(Box::new(send))
         };
         let area = self.terminals.area.unwrap_or([800.0, 240.0]);
-        let size = size(area, style(self.config.style));
+        let size = size(area, self.config.terminal);
         let term = Term::new(term::Config::default(), &size, listener());
         let term = Arc::new(FairMutex::new(term));
         let pty = tty::new(&options(self.root.clone()), size.window(), 0)?;
@@ -483,7 +501,7 @@ impl App {
     /// Fits the terminals to the panel and the font.
     pub fn sync_terminals(&mut self) {
         if let Some(area) = self.terminals.area {
-            let size = size(area, style(self.config.style));
+            let size = size(area, self.config.terminal);
             for terminal in &mut self.terminals.all {
                 terminal.resize(size);
             }
@@ -827,8 +845,8 @@ fn header(terminals: &Terminals, k: &Kit) -> El {
 
 fn screen(app: &App, terminal: &Terminal, syntax: &SyntaxTheme, cx: &mut Cx<App>, k: &Kit) -> El {
     let terminals = &app.terminals;
-    let style = style(app.config.style);
-    let palette = Palette::new(k, syntax);
+    let style = app.config.terminal;
+    let palette = Palette::new(app.config.settings.terminal_colors, k, syntax);
     if terminals.style.replace(Some(style)) != Some(style) {
         terminals.fitting.borrow_mut().clear();
         for terminal in &terminals.all {
@@ -855,7 +873,17 @@ fn screen(app: &App, terminal: &Terminal, syntax: &SyntaxTheme, cx: &mut Cx<App>
             let at = Point::new(grid_line, Column(column));
             let cell = &term.grid()[at];
             let flags = cell.flags;
-            let mut color = palette.color(cell.fg, colors);
+            // Terminals show bold text in the bright version of the first eight colors.
+            let fg = match cell.fg {
+                AnsiColor::Named(name) if flags.contains(Flags::BOLD) => {
+                    AnsiColor::Named(name.to_bright())
+                }
+                AnsiColor::Indexed(index @ 0..=7) if flags.contains(Flags::BOLD) => {
+                    AnsiColor::Indexed(index + 8)
+                }
+                fg => fg,
+            };
+            let mut color = palette.color(fg, colors);
             let mut ground = match cell.bg {
                 AnsiColor::Named(NamedColor::Background) => None,
                 bg => Some(palette.color(bg, colors)),
@@ -895,7 +923,13 @@ fn screen(app: &App, terminal: &Terminal, syntax: &SyntaxTheme, cx: &mut Cx<App>
             Some((old, row)) if *old == cells => rows.push(Rc::clone(row)),
             old => {
                 let new = old.is_none();
-                let row = Rc::new(draw_row(&cells, style, width, &palette, terminals));
+                let row = Rc::new(draw_row(
+                    &cells,
+                    style,
+                    [width, height],
+                    &palette,
+                    terminals,
+                ));
                 rows.push(Rc::clone(&row));
                 if new {
                     drawn.push((cells, row));
@@ -968,7 +1002,7 @@ fn screen(app: &App, terminal: &Terminal, syntax: &SyntaxTheme, cx: &mut Cx<App>
 fn draw_row(
     cells: &[Glyph],
     style: TextStyle,
-    width: f32,
+    [width, height]: [f32; 2],
     palette: &Palette,
     terminals: &Terminals,
 ) -> GridRow {
@@ -986,10 +1020,14 @@ fn draw_row(
     let mut last = None;
     let mut alone = Vec::new();
     let mut lines = Vec::new();
+    let mut shape = Shape::new();
     for (column, cell) in cells.iter().enumerate() {
         let start = line.len();
         let wide = cell.flags.contains(Flags::WIDE_CHAR);
-        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+        let single = !wide && cell.marks.is_empty();
+        let at = column as f32 * width;
+        let mut draws = || boxes::draw(&mut shape, cell.text, at, [width, height], cell.color);
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) || (single && draws().is_some()) {
             line.push(' ');
         } else if wide || !cell.marks.is_empty() || !fits(cell.text) {
             alone.push((column as u16, if wide { 2 } else { 1 }, cell));
@@ -1031,12 +1069,19 @@ fn draw_row(
     let mut row = GridRow::new(line, spans, style)
         .byte_order(true)
         .wraps(wraps)
-        .text_decorations(lines);
-    for (column, width, cell) in alone {
+        .text_decorations(lines)
+        .shape(shape);
+    for (column, count, cell) in alone {
         let text: String = std::iter::once(cell.text)
             .chain(cell.marks.iter().copied())
             .collect();
-        row = row.cell(column, width, text, style, cell.color);
+        // One that is wider than its place would cover the next one.
+        let share = f32::from(count) * width / rune::text::advance(&text, style).max(1.0);
+        let style = TextStyle {
+            size: style.size * share.min(1.0),
+            ..style
+        };
+        row = row.cell(column, count, text, style, cell.color);
     }
     for run in cells
         .iter()

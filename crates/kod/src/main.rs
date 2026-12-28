@@ -4,6 +4,7 @@
 
 mod app;
 mod background;
+mod columns;
 mod debug;
 mod files;
 mod find;

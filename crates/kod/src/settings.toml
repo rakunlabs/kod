@@ -20,6 +20,16 @@
 # Draw signs such as -> and != as one.
 # ligatures = true
 
+# The font of the terminal. An empty one is the same as "font". Symbols that it doesn't have come
+# from a Nerd Font, if one is installed.
+# terminal_font = ""
+
+# In points, from 6 to 72.
+# terminal_font_size = 13
+
+# The colors of the terminal: "standard" for those most terminals have, or "theme".
+# terminal_colors = "standard"
+
 # Show the small picture of the text at the right.
 # minimap = true
 

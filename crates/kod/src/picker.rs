@@ -27,6 +27,7 @@ pub enum PickerKind {
     Search,
     Themes,
     Fonts,
+    TerminalFonts,
     References,
     Rename,
     Actions,
@@ -140,7 +141,7 @@ impl App {
                 let found = search::fuzzy(&names, &query, names.len());
                 found.into_iter().map(Choice::Theme).collect()
             }
-            PickerKind::Fonts => {
+            PickerKind::Fonts | PickerKind::TerminalFonts => {
                 let Source::Fonts(names) = &picker.source else {
                     return;
                 };
@@ -177,7 +178,11 @@ impl App {
         if let Some(picker) = &mut self.picker {
             picker.choices = choices;
             // These lists start at the one in use. The one of themes also shows the active one.
-            let font = &self.config.settings.font;
+            let settings = &self.config.settings;
+            let font = match picker.kind {
+                PickerKind::TerminalFonts => &settings.terminal_font,
+                _ => &settings.font,
+            };
             let is_used = |choice: &Choice| match (choice, &picker.source) {
                 (Choice::Theme(index), _) => *index == self.config.theme,
                 (Choice::Font(index), Source::Fonts(names)) => {
@@ -190,17 +195,23 @@ impl App {
         }
     }
 
-    pub fn choose_font(&mut self, tx: &mut Tx) {
-        self.open_picker(PickerKind::Fonts, tx);
+    /// `kind` says for what.
+    pub fn choose_font(&mut self, kind: PickerKind, tx: &mut Tx) {
+        self.open_picker(kind, tx);
         if let Some(picker) = &mut self.picker {
             picker.searching = true;
         }
         self.spawn(self.list_fonts());
     }
 
-    pub fn fonts_listed(&mut self, names: Vec<String>) {
-        let picker = self.picker.as_mut();
-        if let Some(picker) = picker.filter(|picker| picker.kind == PickerKind::Fonts) {
+    pub fn fonts_listed(&mut self, mut names: Vec<String>) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        if picker.kind == PickerKind::TerminalFonts {
+            names.insert(0, String::new());
+        }
+        if matches!(picker.kind, PickerKind::Fonts | PickerKind::TerminalFonts) {
             picker.source = Source::Fonts(names.into());
             picker.searching = false;
             self.update_picker();
@@ -309,7 +320,7 @@ impl App {
         let Some(choice) = picker.choices.get(index).cloned() else {
             return;
         };
-        let source = picker.source.clone();
+        let (source, kind) = (picker.source.clone(), picker.kind);
         self.close_picker(tx);
         match choice {
             Choice::Reference(index) => {
@@ -332,7 +343,11 @@ impl App {
             }
             Choice::Font(index) => {
                 if let Source::Fonts(names) = source {
-                    self.change_setting("font", names[index].as_str());
+                    let setting = match kind {
+                        PickerKind::TerminalFonts => "terminal_font",
+                        _ => "font",
+                    };
+                    self.change_setting(setting, names[index].as_str());
                 }
             }
             Choice::Match(found) => {

@@ -10,6 +10,7 @@ use rune_kit::Kit;
 use rune_kit::syntax::{Highlight, Highlighter, SyntaxTheme};
 
 use crate::app::{App, Doc, editor_key, scroll_key};
+use crate::columns;
 
 pub const WIDTH: f32 = 100.0;
 /// The height of a line in points. The last one stays empty.
@@ -34,6 +35,7 @@ struct Drawn {
 
 struct Colors {
     revision: u64,
+    theme: SyntaxTheme,
     block: usize,
     /// Where the highlighted text starts.
     from: usize,
@@ -186,6 +188,7 @@ impl Minimap {
         let mut colors = self.colors.borrow_mut();
         if let Some(old) = &*colors
             && (old.revision, old.block) == (wanted.revision, block)
+            && old.theme == wanted.theme
         {
             return (old.from, Rc::clone(&old.highlights));
         }
@@ -201,13 +204,16 @@ impl Minimap {
         };
         let language = doc.language.as_ref();
         let language = language.and_then(|language| language.highlight.as_deref());
-        let highlights = if language.is_some() && to - from <= MAX_HIGHLIGHT {
+        let highlights = if let Some(columns) = &doc.columns {
+            columns::highlight(&edit.text[from..to], columns.separator, &wanted.theme).into()
+        } else if language.is_some() && to - from <= MAX_HIGHLIGHT {
             Highlighter::builtin().highlight(language, &edit.text[from..to])
         } else {
             Rc::new([])
         };
         *colors = Some(Colors {
             revision: wanted.revision,
+            theme: wanted.theme,
             block,
             from,
             highlights: Rc::clone(&highlights),

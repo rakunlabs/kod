@@ -175,6 +175,9 @@ commands! {
     ToggleDebugPanel, "debug.panel", "Toggle Debug Panel", ["mod+shift+d"];
     ChooseTheme, "view.theme", "Choose Theme", [];
     ChooseFont, "view.font", "Choose Font", [];
+    ChooseTerminalFont, "terminal.font", "Choose Terminal Font", [];
+    AlignColumns, "csv.align", "Align CSV Columns", [];
+    ShrinkColumns, "csv.shrink", "Shrink CSV Columns", [];
     SwitchAppearance, "view.appearance", "Switch Light and Dark", [];
     ToggleMinimap, "view.toggle_minimap", "Toggle Minimap", [];
     TogglePreview, "view.toggle_preview", "Toggle Preview", ["mod+shift+v"];

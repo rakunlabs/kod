@@ -22,6 +22,7 @@ use rune_kit::code_editor::CodeLayoutHandle;
 use rune_kit::shell::{PaneState, TabDragState, TabReorder};
 use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 
+use crate::columns::Columns;
 use crate::debug::{Debug, Prepared, SessionId};
 use crate::files::{Changes, Files, TREE};
 use crate::find::{self, Find};
@@ -96,6 +97,8 @@ pub struct Doc {
     pub changes: Rc<[Change]>,
     pub base: Base,
     pub minimap: Minimap,
+    /// For a file such as CSV.
+    pub columns: Option<Columns>,
     /// The text that is going to be saved by itself.
     auto_saving: Option<(u64, Format)>,
     /// The length of the text when [`Self::changed`] last ran.
@@ -263,6 +266,7 @@ pub enum Message {
         installed: bool,
     },
     FontsListed(Vec<String>),
+    SymbolsFound(Option<String>),
     HoverRested {
         generation: u64,
     },
@@ -492,6 +496,7 @@ impl App {
                         self.notice = Some(format!("The font {font} is not installed"));
                     }
                 }
+                Message::SymbolsFound(font) => self.symbols_found(font),
                 Message::FontsListed(names) => self.fonts_listed(names),
                 Message::HoverRested { generation } => self.hover_rested(generation),
                 Message::FilesDone(done) => self.files_done(done, tx),
@@ -517,6 +522,7 @@ impl App {
         self.sync_servers();
         self.sync_linters();
         self.sync_terminals();
+        changed |= self.sync_columns();
         changed |= self.sync_typing();
         changed |= self.sync_find();
         changed |= self.sync_debug();
@@ -611,6 +617,9 @@ impl App {
             GoBack => self.can_go(true),
             GoForward => self.can_go(false),
             CloseTerminal => self.terminals.active().is_some(),
+            AlignColumns | ShrinkColumns => {
+                self.active_doc().is_some_and(|doc| doc.columns.is_some())
+            }
             TrustFolder => self.restricted().is_some(),
             TogglePreview => self.active_doc().is_some_and(viewer::has_preview),
             Save | SaveAs | Undo | Redo | Cut | Copy | Paste | SelectAll | Find | Replace
@@ -755,7 +764,8 @@ impl App {
             Command::TrustFolder => self.ask_trust(),
             Command::RefreshFiles => self.refresh_files(),
             Command::ChooseTheme => self.open_picker(PickerKind::Themes, tx),
-            Command::ChooseFont => self.choose_font(tx),
+            Command::ChooseTerminalFont => self.choose_font(PickerKind::TerminalFonts, tx),
+            Command::ChooseFont => self.choose_font(PickerKind::Fonts, tx),
             Command::SwitchAppearance => {
                 let next = match self.config.settings.appearance {
                     Appearance::Light => "dark",
@@ -763,6 +773,7 @@ impl App {
                 };
                 self.change_setting("appearance", next);
             }
+            Command::AlignColumns | Command::ShrinkColumns => self.change_columns(command, tx),
             Command::ToggleMinimap => self.change_setting("minimap", !self.config.settings.minimap),
             Command::ToggleTerminal => self.toggle_terminal(tx),
             Command::NewTerminal => self.new_terminal(tx),
@@ -974,6 +985,7 @@ impl App {
             changes: Rc::new([]),
             base: Base::default(),
             minimap: Minimap::default(),
+            columns: None,
             auto_saving: None,
             len: loaded.text.len(),
             saved: loaded.text,
@@ -1018,6 +1030,7 @@ impl App {
             doc.path = Some(path);
             doc.language = language;
             doc.marks.clear();
+            doc.columns = None;
             doc.linted = None;
         }
         self.load_base(id);

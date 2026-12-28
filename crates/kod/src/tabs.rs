@@ -20,6 +20,8 @@ pub struct ContextMenu {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Tab(DocId),
+    /// What is selected in the tree.
+    Files,
 }
 
 /// `None` is a line between two groups.
@@ -35,6 +37,20 @@ const TAB_MENU: &[Option<Command>] = &[
     None,
     Some(Command::CopyPath),
     Some(Command::CopyRelativePath),
+];
+
+const FILES_MENU: &[Option<Command>] = &[
+    Some(Command::NewFileHere),
+    Some(Command::NewFolder),
+    None,
+    Some(Command::CutFiles),
+    Some(Command::CopyFiles),
+    Some(Command::PasteFiles),
+    None,
+    Some(Command::RenameFile),
+    Some(Command::DeleteFiles),
+    None,
+    Some(Command::RevealFile),
 ];
 
 impl App {
@@ -166,11 +182,12 @@ pub fn context_menu(app: &App, k: &Kit, layer: &mut Vec<El>) {
         .at(at.x, at.y)
         .open(true)
         .on_close(|app: &mut App| app.context = None);
-    if let Some(id) = app.active {
+    if let Target::Tab(id) = on {
         menu = menu.focus_return(editor_key(id));
     }
     let entries = match on {
         Target::Tab(_) => TAB_MENU,
+        Target::Files => FILES_MENU,
     };
     for entry in entries {
         let Some(command) = *entry else {
@@ -179,6 +196,7 @@ pub fn context_menu(app: &App, k: &Kit, layer: &mut Vec<El>) {
         };
         let enabled = match on {
             Target::Tab(id) => app.can_run_on_tab(command, id),
+            Target::Files => app.can_run_files(command),
         };
         menu = menu.item(
             MenuItem::new(command.title())
@@ -189,6 +207,7 @@ pub fn context_menu(app: &App, k: &Kit, layer: &mut Vec<El>) {
                     app.context = None;
                     match on {
                         Target::Tab(id) => app.run_on_tab(command, id, tx),
+                        Target::Files => app.run_files(command, tx),
                     }
                 }),
         );

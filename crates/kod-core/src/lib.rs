@@ -2,6 +2,7 @@
 
 pub mod command;
 pub mod file;
+pub mod files;
 pub mod git;
 pub mod lines;
 pub mod lint;

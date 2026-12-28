@@ -23,6 +23,7 @@ use rune_kit::shell::{PaneState, TabDragState, TabReorder};
 use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 
 use crate::debug::{Debug, Prepared, SessionId};
+use crate::files::{Changes, Files, TREE};
 use crate::find::Find;
 use crate::git::{Base, Git};
 use crate::lines::Steps;
@@ -157,6 +158,12 @@ pub enum Prompt {
     /// Those in [`App::closing`].
     CloseTabs,
     Quit,
+    /// Whether to delete [`Files::asked`], for good or to the trash.
+    Delete {
+        permanent: bool,
+    },
+    /// Whether to move [`Files::asked`].
+    Move,
     /// The file changed on disk since it was opened.
     Overwrite(DocId),
     /// Whether [`Trust::asking`] may run code.
@@ -242,6 +249,7 @@ pub enum Message {
     },
     References(Vec<Reference>),
     Linted(Report),
+    FilesDone(Changes),
     /// Files that are not open were changed for a server.
     FilesChanged {
         server: ServerId,
@@ -259,6 +267,7 @@ pub struct App {
     pub files: TreeModel<FileNode<()>>,
     /// Every file in the folder, relative to the root.
     pub paths: Vec<String>,
+    pub file_ops: Files,
     pub docs: Vec<Doc>,
     pub active: Option<DocId>,
     pub tab_drag: TabDragState,
@@ -321,7 +330,8 @@ impl App {
         let (sender, messages) = channel();
         Self {
             root: None,
-            files: TreeModel::new(),
+            files: TreeModel::new().multi_select(true),
+            file_ops: Files::default(),
             paths: Vec::new(),
             docs: Vec::new(),
             active: None,
@@ -427,7 +437,7 @@ impl App {
         while let Ok(message) = self.messages.try_recv() {
             changed = true;
             match message {
-                Message::Listed { root, listing } => self.listed(root, listing),
+                Message::Listed { root, listing } => self.listed(root, listing, tx),
                 Message::Loaded {
                     path,
                     project,
@@ -461,6 +471,7 @@ impl App {
                 }
                 Message::FontsListed(names) => self.fonts_listed(names),
                 Message::HoverRested { generation } => self.hover_rested(generation),
+                Message::FilesDone(done) => self.files_done(done, tx),
                 Message::Linted(report) => self.linted(report),
                 Message::References(found) => self.show_references(found, tx),
                 Message::FilesChanged {
@@ -476,6 +487,7 @@ impl App {
                 }
             }
         }
+        self.sync_files();
         self.sync_places();
         self.sync_font(tx);
         changed |= self.sync_trust();
@@ -518,6 +530,9 @@ impl App {
         if self.terminals.focused && !menus {
             return self.terminal_key(event, command, tx);
         }
+        if !menus && self.files_key(event, tx) {
+            return true;
+        }
         let text_focused = self.active_doc().is_some_and(|doc| doc.edit.focused);
         let command = command.filter(|command| text_focused || !command.is_for_text());
         if let Some(command) = command {
@@ -554,6 +569,7 @@ impl App {
                 self.active_doc().is_some_and(|doc| doc.viewer.is_none())
             }
             command if command.is_for_debugger() => self.can_debug(command),
+            command if command.is_for_files() => self.can_run_files(command),
             CloseTab | NextTab | PreviousTab => self.active.is_some(),
             CloseOtherTabs | CloseTabsRight | CloseTabsLeft | CloseSavedTabs | CloseAllTabs
             | KeepTab | CopyPath | CopyRelativePath => self
@@ -722,6 +738,7 @@ impl App {
             }
             Command::Quit => tx.request_quit(),
             _ if command.is_for_debugger() => self.run_debug(command, tx),
+            _ if command.is_for_files() => self.run_files(command, tx),
             // The commands for the text itself.
             _ => self.run_lines(command, tx),
         }
@@ -736,7 +753,7 @@ impl App {
     }
 
     pub fn open_folder(&mut self, root: PathBuf) {
-        self.files = TreeModel::new();
+        self.files = TreeModel::new().multi_select(true);
         self.paths.clear();
         self.root = Some(root);
         self.git.files = Rc::default();
@@ -755,8 +772,8 @@ impl App {
         }
     }
 
-    fn listed(&mut self, root: PathBuf, listing: Listing) {
-        if self.root.as_ref() != Some(&root) {
+    fn listed(&mut self, root: PathBuf, listing: Listing, tx: &mut Tx) {
+        if self.root.as_ref() != Some(&root) || self.is_naming() {
             return;
         }
         if listing.truncated {
@@ -771,7 +788,8 @@ impl App {
             .map(|entry| (&entry.path, (!entry.dir).then_some(())));
         let mut files = FileTree::new()
             .compact_folders(false)
-            .build_entries(entries);
+            .build_entries(entries)
+            .multi_select(true);
         for entry in listing.entries.iter().filter(|entry| entry.dir) {
             files.set_expanded(&entry.path, self.files.is_expanded(&entry.path));
         }
@@ -780,7 +798,11 @@ impl App {
         {
             files.select(cursor);
         }
+        for id in self.files.selected() {
+            files.set_selected(id, true);
+        }
         self.files = files;
+        self.select_new(tx);
         let files = listing.entries.into_iter().filter(|entry| !entry.dir);
         self.paths = files.map(|entry| entry.path).collect();
         if self
@@ -795,9 +817,12 @@ impl App {
     /// Opens a file of the folder, by its path relative to the root.
     pub fn open_entry(&mut self, id: &str, place: Option<Place>, tx: &mut Tx) {
         let Some(root) = &self.root else { return };
-        let keep = tx.press_clicks() > 1;
+        let clicks = tx.press_clicks();
+        let keep = clicks > 1;
         // One component at a time gives the system's own separators.
         let path: PathBuf = root.iter().chain(Path::new(id).iter()).collect();
+        let stays = clicks == 1 && tx.focus_within(TREE);
+        self.file_ops.clicked.set(stays.then(|| path.clone()));
         match self
             .docs
             .iter()
@@ -945,6 +970,18 @@ impl App {
         self.languages.for_path(path?).cloned()
     }
 
+    /// Gives a document the path that its file has now.
+    pub fn set_path(&mut self, id: DocId, path: PathBuf) {
+        let language = self.language_for(Some(&path));
+        if let Some(doc) = self.doc_mut(id) {
+            doc.path = Some(path);
+            doc.language = language;
+            doc.marks.clear();
+            doc.linted = None;
+        }
+        self.load_base(id);
+    }
+
     pub fn reload(&mut self, id: DocId) {
         if let Some(path) = self.doc(id).and_then(|doc| doc.path.clone()) {
             self.spawn(move || Message::Reloaded {
@@ -1025,8 +1062,12 @@ impl App {
         if self.settings_window.is_some() {
             return self.focus_settings(tx);
         }
+        let clicked = self.file_ops.clicked.take();
+        let path = self.active_doc().and_then(|doc| doc.path.as_ref());
         if let Some(id) = self.active {
-            tx.focus_when_shown(editor_key(id), false);
+            if clicked.is_none() || clicked.as_ref() != path {
+                tx.focus_when_shown(editor_key(id), false);
+            }
             tx.scroll_into_view_in("tabs-scroll", format!("t-{id}"));
         }
     }
@@ -1397,6 +1438,8 @@ impl App {
                 self.quitting = true;
                 self.continue_quit(tx);
             }
+            Some(Prompt::Delete { permanent }) => self.delete_asked(permanent, tx),
+            Some(Prompt::Move) => self.move_asked(),
             Some(Prompt::Overwrite(id)) => {
                 if let Some(path) = self.doc(id).and_then(|doc| doc.path.clone()) {
                     self.write(id, path, true);
@@ -1417,6 +1460,7 @@ impl App {
                 }
             }
             Some(Prompt::Quit) => tx.quit(),
+            Some(Prompt::Delete { .. } | Prompt::Move) => {}
             Some(Prompt::Overwrite(id)) => self.reload(id),
             Some(Prompt::Trust) => self.answer_trust(false, tx),
             None => {}

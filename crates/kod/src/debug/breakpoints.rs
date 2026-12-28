@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::Purpose;
 use crate::app::{App, Doc, DocId};
+use crate::files::moved_path;
 use crate::picker::{PickerKind, Source};
 
 static BREAKPOINT: Icon = Icon {
@@ -89,6 +90,16 @@ impl Breakpoints {
             (path.to_string_lossy().into_owned(), points.collect())
         });
         Value::Object(files.collect::<Map<_, _>>())
+    }
+
+    /// Follows a file or a folder that got another path.
+    pub fn moved(&mut self, from: &Path, to: &Path) {
+        let all = std::mem::take(&mut self.0);
+        let moved = all.into_iter().map(|(path, file)| {
+            let new = moved_path(&path, from, to);
+            (new.unwrap_or(path), file)
+        });
+        self.0 = moved.collect();
     }
 
     pub fn files(&self) -> impl Iterator<Item = &Path> {

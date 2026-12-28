@@ -21,6 +21,7 @@ use rune_kit::{
 
 use crate::app::{App, CARET_KEY, Doc, Prompt, editor_key};
 use crate::debug;
+use crate::files;
 use crate::git;
 use crate::menu;
 use crate::minimap;
@@ -40,6 +41,11 @@ const TAB_BAR_HEIGHT: f32 = 32.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
 /// The minimap needs an editor at least this wide.
 const MINIMAP_FROM: f32 = 400.0;
+const TRASH: &str = if cfg!(windows) {
+    "Recycle Bin"
+} else {
+    "trash"
+};
 const CARD_HEIGHT: f32 = 320.0;
 /// The parameters must not hide much of the text above.
 const CALL_HEIGHT: f32 = 120.0;
@@ -222,7 +228,7 @@ fn window_buttons(maximized: bool, k: &Kit) -> El {
 
 fn sidebar(app: &App, k: &Kit) -> El {
     let name = app.root.as_deref().map(folder_name).unwrap_or_default();
-    let (files, kit) = (Rc::clone(&app.git.files), k.clone());
+    let (files, kit, row_kit) = (Rc::clone(&app.git.files), k.clone(), k.clone());
     let tree = Tree::new(
         |app: &App| &app.files,
         |app: &mut App| &mut app.files,
@@ -247,10 +253,25 @@ fn sidebar(app: &App, k: &Kit) -> El {
     })
     .on_open(|app: &mut App, id, tx| app.open_entry(id, None, tx))
     .open_on_click(true)
+    .on_menu(|app: &mut App, id, at, _| app.files_menu(Some(id), at))
+    .on_background_menu(|app: &mut App, at, _| app.files_menu(None, at))
+    .on_rename(|app: &mut App, id, name, _| app.named(id, name))
+    .on_rename_cancel(|app: &mut App, _, _| app.naming_cancelled())
+    .on_drag_payload(|app: &App, id| app.drag_files(id))
+    .row_el(move |app: &App, node, row, item| files::row(app, node, row, item, &row_kit))
     .scroll_bar(true)
     .build(app, k)
     .grow(1.0)
     .min_h(0.0);
+    let button = |glyph, command: Command| {
+        IconButton::new(glyph)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label(command.title())
+            .on_press(move |app: &mut App, tx: &mut Tx| app.run(command, tx))
+            .build(k)
+            .key(format!("sidebar-{}", command.id()))
+    };
     col()
         .key("sidebar")
         .w_full()
@@ -259,12 +280,22 @@ fn sidebar(app: &App, k: &Kit) -> El {
         .py(8.0)
         .gap(6.0)
         .child(
-            text(name)
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted)
-                .px(8.0),
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text(name)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted)
+                        .px(8.0)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(button(&files::NEW_FILE, Command::NewFileHere))
+                .child(button(&files::NEW_FOLDER, Command::NewFolder)),
         )
-        .child(tree)
+        .child(files::drop_target(tree, String::new()))
 }
 
 fn folder_name(path: &Path) -> String {
@@ -323,6 +354,8 @@ fn tab_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .tab_radius(0.0)
         .gap(0.0)
         .fill(k.c.bg_deep)
+        // Otherwise a press on the active tab would leave the focus where it is.
+        .select_on_drag_start(false)
         .on_select(|app: &mut App, id, tx| {
             if let Ok(id) = id.parse() {
                 app.select(id, tx);
@@ -1050,6 +1083,26 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
                 "Save All",
             )
         }
+        Prompt::Delete { permanent } => (
+            format!("Delete {}?", app.asked_name()),
+            if permanent {
+                "This can't be undone.".into()
+            } else {
+                format!("You can restore it from the {TRASH}.")
+            },
+            "",
+            if permanent {
+                "Delete Permanently"
+            } else {
+                "Delete"
+            },
+        ),
+        Prompt::Move => (
+            format!("Move {}?", app.asked_name()),
+            format!("It goes to {}.", app.file_ops.goal.display()),
+            "",
+            "Move",
+        ),
         Prompt::Overwrite(id) => (
             format!("{} changed on disk", name(id)),
             "Another program changed the file since you opened it.".into(),
@@ -1082,7 +1135,7 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
         .gap(8.0)
         .justify_end()
         .children((!trust).then_some(cancel))
-        .child(
+        .children((!discard.is_empty()).then(|| {
             Button::new(discard)
                 .variant(if trust {
                     ButtonVariant::Neutral
@@ -1091,8 +1144,8 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
                 })
                 .on_press(|app: &mut App, tx: &mut Tx| app.discard_prompt(tx))
                 .build(k)
-                .key("prompt-discard"),
-        )
+                .key("prompt-discard")
+        }))
         .child(
             Button::new(accept)
                 .variant(ButtonVariant::Contrast)

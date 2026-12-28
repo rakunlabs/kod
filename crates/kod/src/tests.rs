@@ -1400,6 +1400,9 @@ fn a_temporary_tab_is_replaced_until_it_is_kept() {
     glance(&mut rt, "a.txt");
     glance(&mut rt, "b.txt");
     assert_eq!(names(&rt.state), ["b.txt"]);
+    let tab = format!("t-{}", rt.state.docs[0].id);
+    click(&mut rt, &tab);
+    rt.settle_all();
     type_text(&mut rt, "x");
     glance(&mut rt, "c.txt");
     assert_eq!(names(&rt.state), ["b.txt", "c.txt"]);
@@ -1426,4 +1429,102 @@ fn a_temporary_tab_is_replaced_until_it_is_kept() {
     wait(&mut rt, "the tabs to close", |app| app.docs.is_empty());
     let saved = fs::read_to_string(dir.path().join("b.txt")).unwrap();
     assert_eq!(saved, "xb.txt");
+}
+
+#[test]
+fn changes_files_in_the_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(root.join(name), name).unwrap();
+    }
+    let mut rt = open(&[&root]);
+    wait(&mut rt, "the tree", |app| app.files.contains("c.txt"));
+    let menu = |rt: &mut Runtime<App>, on: &str, item: &str| {
+        rt.settle_all();
+        let (x, y) = rt.find(on).unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(1.0 / 60.0);
+        click(rt, item);
+        rt.settle_all();
+    };
+
+    menu(&mut rt, "src", "files.new_file");
+    type_text(&mut rt, "deep/new.rs");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    wait(&mut rt, "the new file", |app| {
+        let doc = app.active_doc();
+        app.files.contains("src/deep/new.rs") && doc.is_some_and(|doc| doc.name() == "new.rs")
+    });
+    menu(&mut rt, "src", "files.new_folder");
+    press(&mut rt, Key::Escape, Mods::NONE);
+    wait(&mut rt, "the tree", |app| app.files.len() == 6);
+
+    // The tab of a file goes with it.
+    click(&mut rt, "a.txt");
+    wait(&mut rt, "the file", |app| {
+        app.active_doc().is_some_and(|doc| doc.name() == "a.txt")
+    });
+    press(&mut rt, Key::Function(2), Mods::NONE);
+    rt.settle_all();
+    type_text(&mut rt, "z");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    wait(&mut rt, "the new name", |app| {
+        app.active_doc().is_some_and(|doc| doc.name() == "z.txt")
+    });
+    wait(&mut rt, "the tree", |app| app.files.contains("z.txt"));
+
+    // Several files at once.
+    let selected = |app: &App| app.files.selected().map(str::to_owned).collect::<Vec<_>>();
+    click(&mut rt, "b.txt");
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods::CMD));
+    click(&mut rt, "c.txt");
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods::NONE));
+    assert_eq!(selected(&rt.state).len(), 2);
+    command(&mut rt, 'x');
+    click(&mut rt, "src");
+    command(&mut rt, 'v');
+    let request = rt.take_clipboard_read_requests().pop().unwrap();
+    let cut = [root.join("b.txt"), root.join("c.txt")];
+    let content = rune::ClipboardContent::default().with_files(cut);
+    assert!(rt.complete_clipboard_read(request.id, content));
+    wait(&mut rt, "the move", |app| {
+        app.files.contains("src/b.txt") && app.files.contains("src/c.txt")
+    });
+    assert!(!root.join("b.txt").exists());
+
+    // Dragging asks first.
+    rt.settle_all();
+    let (from, to) = (rt.find("z.txt").unwrap(), rt.find("src/deep").unwrap());
+    rt.pointer_down(from.0, from.1);
+    for step in 1..=10 {
+        let part = step as f32 / 10.0;
+        let at = |from: f32, to: f32| from + (to - from) * part;
+        rt.pointer_move(at(from.0, to.0), at(from.1, to.1));
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_up(to.0, to.1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.prompt, Some(Prompt::Move));
+    click(&mut rt, "prompt-accept");
+    wait(&mut rt, "the move", |app| {
+        app.files.contains("src/deep/z.txt")
+    });
+
+    menu(&mut rt, "src/b.txt", "files.delete");
+    assert_eq!(rt.state.prompt, Some(Prompt::Delete { permanent: false }));
+    click(&mut rt, "prompt-accept");
+    let request = rt.take_trash_requests().pop().unwrap();
+    assert_eq!(request.paths, [root.join("src/b.txt")]);
+    let failed = Err(rune::TrashError::Failed("no trash".into()));
+    assert!(rt.complete_trash(request.id, failed));
+    wait(&mut rt, "the question", |app| {
+        app.prompt == Some(Prompt::Delete { permanent: true })
+    });
+    assert!(root.join("src/b.txt").exists());
+    click(&mut rt, "prompt-accept");
+    wait(&mut rt, "the tree", |app| !app.files.contains("src/b.txt"));
+    assert!(!root.join("src/b.txt").exists());
 }

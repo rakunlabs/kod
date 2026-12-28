@@ -41,15 +41,25 @@ macro_rules! commands {
                 self.id().starts_with("debug.")
             }
 
+            /// Whether it is for what is selected in the file tree.
+            pub fn is_for_files(self) -> bool {
+                use Command::*;
+                matches!(self, NewFileHere | NewFolder | CutFiles | CopyFiles | PasteFiles | RenameFile | DeleteFiles | RevealFile)
+            }
+
             /// The shortcut to show next to the title.
             pub fn shown_key(self) -> Option<&'static str> {
                 match self {
                     // Text fields handle these themselves, so they are not in `keys`.
                     Command::Undo => Some("mod+z"),
                     Command::Redo => Some("mod+shift+z"),
-                    Command::Cut => Some("mod+x"),
-                    Command::Copy => Some("mod+c"),
-                    Command::Paste => Some("mod+v"),
+                    Command::Cut | Command::CutFiles => Some("mod+x"),
+                    Command::Copy | Command::CopyFiles => Some("mod+c"),
+                    Command::Paste | Command::PasteFiles => Some("mod+v"),
+                    // These work while the tree has the focus.
+                    Command::RenameFile => Some("f2"),
+                    Command::DeleteFiles if cfg!(target_os = "macos") => Some("mod+backspace"),
+                    Command::DeleteFiles => Some("delete"),
                     Command::SelectAll => Some("mod+a"),
                     _ => self.keys().first().copied(),
                 }
@@ -64,6 +74,14 @@ commands! {
     OpenFolder, "workspace.open", "Open Folder", ["mod+shift+o"];
     Save, "file.save", "Save", ["mod+s"];
     SaveAs, "file.save_as", "Save As", ["mod+shift+s"];
+    NewFileHere, "files.new_file", "New File in Folder", [];
+    NewFolder, "files.new_folder", "New Folder", [];
+    CutFiles, "files.cut", "Cut File", [];
+    CopyFiles, "files.copy", "Copy File", [];
+    PasteFiles, "files.paste", "Paste File", [];
+    RenameFile, "files.rename", "Rename File", [];
+    DeleteFiles, "files.delete", "Delete File", [];
+    RevealFile, "files.reveal", "Show in File Manager", [];
     CloseTab, "tab.close", "Close Tab", ["mod+w"];
     CloseOtherTabs, "tab.close_others", "Close Other Tabs", [];
     CloseTabsRight, "tab.close_right", "Close Tabs to the Right", [];

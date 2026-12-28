@@ -596,7 +596,7 @@ impl App {
             return;
         }
         let line = doc.edit.line_of_byte(doc.edit.focus);
-        let Some(new) = with_change(base, &doc.edit.text, line, discard) else {
+        let Some(new) = with_change(base, &doc.edit.text, line, true) else {
             self.notice = Some("Nothing has changed at the cursor".into());
             return;
         };
@@ -606,7 +606,10 @@ impl App {
                 doc.set_text(&new, start.min(new.len()));
             }
         } else {
-            self.git_do("Staging", false, move |_| repo::stage_text(&path, &new));
+            let text = doc.edit.text.clone();
+            self.git_do("Staging", false, move |_| {
+                repo::stage_change(&path, &text, line)
+            });
         }
     }
 

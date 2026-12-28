@@ -2,6 +2,7 @@
 
 use std::io::{self, BufReader};
 use std::path::PathBuf;
+use std::process::{Child, ExitStatus};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -47,8 +48,12 @@ pub enum Event {
 /// Dropping the client stops the server.
 pub struct Client {
     outbox: Arc<Mutex<Outbox>>,
+    /// `None` until the server runs.
+    child: Shared,
     next_id: RequestId,
 }
+
+type Shared = Arc<Mutex<Option<Child>>>;
 
 struct Outbox {
     /// Messages wait here until the server is ready.
@@ -81,8 +86,10 @@ impl Client {
         }));
         lock(&outbox).writer.send(initialize(&launch, &paths)).ok();
         let shared = Arc::clone(&outbox);
+        let child = Shared::default();
+        let own = Arc::clone(&child);
         thread::spawn(move || {
-            let reason = match run(&launch, &paths, &shared, messages, &on_event) {
+            let reason = match run(&launch, &paths, &shared, &own, messages, &on_event) {
                 Ok(reason) => reason,
                 Err(e) => e.to_string(),
             };
@@ -90,6 +97,7 @@ impl Client {
         });
         Self {
             outbox,
+            child,
             next_id: INITIALIZE + 1,
         }
     }
@@ -126,7 +134,15 @@ impl Drop for Client {
             .ok();
         // Without a sender the writer finishes and closes the server's input.
         outbox.writer = channel().0;
+        // One that hangs doesn't read any of this.
+        let child = Arc::clone(&self.child);
+        thread::spawn(move || end(&child));
     }
+}
+
+fn end(child: &Shared) -> io::Result<Option<ExitStatus>> {
+    let mut child = child.lock().unwrap_or_else(PoisonError::into_inner);
+    child.as_mut().map(wait).transpose()
 }
 
 /// Runs the server until it stops, and returns why it did.
@@ -134,6 +150,7 @@ fn run(
     launch: &Launch,
     paths: &Paths,
     outbox: &Arc<Mutex<Outbox>>,
+    shared: &Shared,
     messages: Receiver<Value>,
     on_event: &impl Fn(Event),
 ) -> io::Result<String> {
@@ -143,6 +160,7 @@ fn run(
     else {
         return Err(io::Error::other("the server has no pipes"));
     };
+    *shared.lock().unwrap_or_else(PoisonError::into_inner) = Some(child);
     thread::spawn(move || {
         for message in messages {
             if write_message(&mut input, &message).is_err() {
@@ -160,7 +178,7 @@ fn run(
             Err(e) => break Err(e),
         }
     };
-    let status = wait(&mut child)?;
+    let status = end(shared)?.unwrap_or_default();
     result?;
     let log = log.join().unwrap_or_default();
     let last = log.lines().rev().find(|line| !line.trim().is_empty());

@@ -96,9 +96,10 @@ impl<'a> Parser<'a> {
                 Some('|') => self.choices(),
                 Some('/') => {
                     // A change to make to the text, which is not supported.
-                    let length = self.text.len();
+                    let (length, count) = (self.text.len(), self.stops.len());
                     self.run(true);
                     self.text.truncate(length);
+                    self.stops.truncate(count);
                 }
                 _ => {}
             }
@@ -169,6 +170,7 @@ mod tests {
             parse("${TM_FILENAME:x}${1/a/b/}$TM_LINE_NUMBER"),
             ("x".into(), vec![1..1, 1..1])
         );
+        assert_eq!(parse("${X/(.*)/abc$1/}($1)").0, "()");
         assert_eq!(parse(r"\$1 $ \} \n").0, r"$1 $ } \n");
         for broken in ["${", "${1", "${1:a", "${1|a", "$", "\\", "${1/"] {
             parse(broken);

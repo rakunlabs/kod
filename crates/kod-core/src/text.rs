@@ -4,8 +4,8 @@
 /// Blank lines stay as they are.
 pub fn toggle_comment(block: &str, token: &str) -> String {
     let filled = || block.split('\n').filter(|line| !line.trim().is_empty());
-    let commented =
-        filled().next().is_some() && filled().all(|line| line.trim_start().starts_with(token));
+    let has_token = |line: &str| line[indent_len(line)..].starts_with(token);
+    let commented = filled().next().is_some() && filled().all(has_token);
     let indent = filled().map(indent_len).min().unwrap_or(0);
 
     let lines = block.split('\n').map(|line| {
@@ -58,6 +58,8 @@ mod tests {
         let commented = "    // if a {\n\n    //     b();\n    // }";
         assert_eq!(toggle_comment(code, "//"), commented);
         assert_eq!(toggle_comment(commented, "//"), code);
+        // This space is not indentation.
+        assert_eq!(toggle_comment("\u{3000}// x", "//"), "// \u{3000}// x");
         assert_eq!(toggle_comment("#a\nb", "#"), "# #a\n# b");
         assert_eq!(toggle_comment("", "#"), "");
     }

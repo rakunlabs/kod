@@ -11,7 +11,7 @@ use crate::wsl;
 /// Files larger than this are not opened.
 pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
-const BOM: &str = "\u{feff}";
+pub(crate) const BOM: &str = "\u{feff}";
 
 /// What the text on screen leaves out of the file, restored on save.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -155,7 +155,7 @@ fn decode(mut text: String) -> (String, Format) {
     (text, Format { crlf, bom })
 }
 
-fn encode(text: &str, format: Format) -> String {
+pub(crate) fn encode(text: &str, format: Format) -> String {
     let body = if format.crlf {
         text.replace("\r\n", "\n").replace('\n', "\r\n")
     } else {

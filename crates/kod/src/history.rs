@@ -445,17 +445,10 @@ impl App {
         let Some(path) = doc.path.clone() else { return };
         doc.authors.running = true;
         doc.authors.asked = Some(revision);
-        let (id, crlf, text) = (doc.id, doc.format.crlf, doc.edit.text.clone());
-        self.spawn_after(AUTHORS_DELAY, move || {
-            let text = if crlf {
-                text.replace('\n', "\r\n")
-            } else {
-                text
-            };
-            Message::Authors {
-                id,
-                lines: git::authors(&path, &text).unwrap_or_default(),
-            }
+        let (id, format, text) = (doc.id, doc.format, doc.edit.text.clone());
+        self.spawn_after(AUTHORS_DELAY, move || Message::Authors {
+            id,
+            lines: git::authors(&path, &text, format).unwrap_or_default(),
         });
     }
 

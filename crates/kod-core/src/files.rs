@@ -46,10 +46,16 @@ pub fn relocate(from: &Path, to: &Path) -> io::Result<()> {
     if to != from && to.starts_with(from) {
         return Err(io::Error::other("a folder can't go into itself"));
     }
-    // Where case doesn't matter, a name that only differs in it is the same file.
-    let same = || match (from.canonicalize(), to.canonicalize()) {
-        (Ok(from), Ok(to)) => from == to,
-        _ => false,
+    // Where case doesn't matter, a name that only differs in it is the same file. A link and the
+    // file it leads to are not.
+    let same = || {
+        let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+        let is_link = |path: &Path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink());
+        let found = from.canonicalize().ok().zip(to.canonicalize().ok());
+        lower(from) == lower(to)
+            && !is_link(from)
+            && !is_link(to)
+            && found.is_some_and(|(from, to)| from == to)
     };
     if exists(to) && !same() {
         return Err(exists_error(to));
@@ -125,6 +131,18 @@ pub fn remove(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_does_not_replace_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name| dir.path().join(name);
+        fs::create_dir(path("real")).unwrap();
+        fs::write(path("real/a"), "text").unwrap();
+        std::os::unix::fs::symlink("real/a", path("a")).unwrap();
+        assert!(relocate(&path("a"), &path("real/a")).is_err());
+        assert_eq!(fs::read_to_string(path("real/a")).unwrap(), "text");
+    }
 
     #[test]
     fn never_replaces_a_file() {

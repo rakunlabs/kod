@@ -156,7 +156,10 @@ pub fn carry_out(top: &Path, plan: &Plan, steps: &[Step]) -> Result<(), String> 
         };
         list += &format!("{word} {id}\n");
     }
-    let args = [
+    // One that only has a new message would stay as it is here, without a signature.
+    let signs = ask(top, &["config", "--type=bool", "commit.gpgSign"]);
+    let signs = signs.as_deref() == Some("true") && steps.iter().any(|step| step.message.is_some());
+    let mut args = vec![
         // Those with a new message are other commits to git.
         "-c",
         "rebase.missingCommitsCheck=ignore",
@@ -166,8 +169,9 @@ pub fn carry_out(top: &Path, plan: &Plan, steps: &[Step]) -> Result<(), String> 
         "--empty=drop",
         "--no-autosquash",
         "--no-rebase-merges",
-        plan.base.as_deref().unwrap_or("--root"),
     ];
+    args.extend(signs.then_some("--no-ff"));
+    args.push(plan.base.as_deref().unwrap_or("--root"));
     or_conflicts(top, &args, Some(&list))
 }
 

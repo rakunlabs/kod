@@ -3,10 +3,12 @@
 use std::path::{Path, PathBuf};
 
 use std::fs;
+use std::io;
 
 use super::graph::{Touched, details};
-use super::{Entry, FileState, ask, text, try_run};
-use crate::conflict;
+use super::{Entry, FileState, ask, text, try_run, with_change};
+use crate::file::{BOM, Format, encode};
+use crate::{conflict, wsl};
 
 type Done = Result<(), String>;
 
@@ -39,8 +41,12 @@ fn paths_of(entries: &[Entry]) -> Vec<String> {
 /// resolved, so it fails when some are left.
 pub fn stage(top: &Path, entries: &[Entry]) -> Done {
     for entry in entries.iter().filter(|e| e.state == FileState::Conflict) {
-        let text = fs::read_to_string(top.join(&entry.path)).unwrap_or_default();
-        if !conflict::find(&text).is_empty() {
+        let bytes = match fs::read(top.join(&entry.path)) {
+            // One side has deleted it, and that is what stays.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            bytes => bytes.map_err(|e| format!("Could not read {}: {e}", entry.path))?,
+        };
+        if !conflict::find(&text(bytes)).is_empty() {
             return Err(format!("{} still has conflicts", entry.path));
         }
     }
@@ -54,7 +60,14 @@ pub fn unstage(top: &Path, entries: &[Entry]) -> Done {
 
 /// Makes files as they are in the next commit, which loses their other changes.
 pub fn discard(top: &Path, entries: &[Entry]) -> Done {
-    let paths: Vec<_> = entries.iter().map(|entry| entry.path.clone()).collect();
+    // git knows only the names of new ones that were added with `add -N`. It would empty them, so
+    // this makes them untracked again.
+    let (new, known): (Vec<_>, Vec<_>) = entries
+        .iter()
+        .cloned()
+        .partition(|entry| entry.state == FileState::Added);
+    on_paths(top, &["reset", "-q"], &paths_of(&new))?;
+    let paths: Vec<_> = known.into_iter().map(|entry| entry.path).collect();
     on_paths(top, &["checkout", "-q"], &paths)
 }
 
@@ -142,7 +155,16 @@ impl Operation {
     }
 
     pub fn go_on(self, top: &Path) -> Done {
-        or_conflicts(top, &[self.name(), "--continue"], None)
+        let args = [self.name(), "--continue"];
+        // If it was started somewhere else, its message has the usual comments.
+        let file = ask(top, &["rev-parse", "--git-path", "MERGE_MSG"]).unwrap_or_default();
+        let file = top.join(wsl::from_program(top, &file));
+        let message = fs::read_to_string(file).unwrap_or_default();
+        let is_foreign = |line: &str| line.ends_with(" Conflicts:") && !line.starts_with(COMMENT);
+        if message.lines().any(is_foreign) {
+            return or_left(top, try_run(top, &args, None));
+        }
+        or_conflicts(top, &args, None)
     }
 
     pub fn skip(self, top: &Path) -> Done {
@@ -155,9 +177,19 @@ impl Operation {
     }
 }
 
+/// Starts the comments that git writes in messages. With `#`, lines such as `#12 Fix it` would be
+/// comments too, and git leaves them out.
+const COMMENT: char = '\u{1}';
+
 /// Runs git, and says it in a simple way if there are conflicts.
 pub(super) fn or_conflicts(top: &Path, args: &[&str], input: Option<&str>) -> Done {
-    try_run(top, args, input).map(drop).map_err(|e| {
+    let comment = format!("core.commentChar={COMMENT}");
+    let args: Vec<_> = ["-c", &comment].iter().chain(args).copied().collect();
+    or_left(top, try_run(top, &args, input))
+}
+
+fn or_left(top: &Path, result: Result<Vec<u8>, String>) -> Done {
+    result.map(drop).map_err(|e| {
         let left = ask(top, &["ls-files", "--unmerged"]);
         if left.is_some_and(|left| !left.is_empty()) {
             "Some files have conflicts. Resolve and stage them first.".into()
@@ -363,22 +395,36 @@ pub fn init(folder: &Path) -> Done {
     try_run(folder, &["init", "-q"], None).map(drop)
 }
 
+/// Puts the change of a file at one line in the next commit. `content` is what the editor has.
+pub fn stage_change(file: &Path, content: &str, line: usize) -> Done {
+    // Something else may have been staged since the editor has asked git.
+    let base = super::base(file).ok_or("Git has no version of this file")?;
+    match with_change(&base, content, line, false) {
+        Some(new) => stage_text(file, &new),
+        None => Err("Nothing has changed at the cursor".into()),
+    }
+}
+
 /// Puts one text of a file in the next commit, whatever the file has now.
-pub fn stage_text(file: &Path, content: &str) -> Done {
+fn stage_text(file: &Path, content: &str) -> Done {
     let failed = || "Git has no version of this file".to_owned();
     let folder = file.parent().ok_or_else(failed)?;
     let name = file.file_name().and_then(|name| name.to_str());
     let name = name.ok_or_else(failed)?;
     let old = try_run(folder, &["cat-file", "blob", &format!(":./{name}")], None)?;
-    let content = if text(old).contains("\r\n") {
-        content.replace('\n', "\r\n")
-    } else {
-        content.to_owned()
+    let old = text(old);
+    let format = Format {
+        crlf: old.contains("\r\n"),
+        bom: old.starts_with(BOM),
     };
+    let content = encode(content, format);
     let prefix = ask(folder, &["rev-parse", "--show-prefix"]).ok_or_else(failed)?;
     let args = ["--literal-pathspecs", "ls-files", "-s", "-z", "--", name];
     let mode = ask(folder, &args).ok_or_else(failed)?;
     let mode = mode.split(' ').next().unwrap_or("100644");
+    if !mode.starts_with("100") {
+        return Err("This is a link, so only all of it can be staged".into());
+    }
     let args = ["hash-object", "-w", "--stdin", "--no-filters"];
     let id = text(try_run(folder, &args, Some(&content))?);
     let info = format!("{mode},{},{prefix}{name}", id.trim());
@@ -513,6 +559,72 @@ mod tests {
         assert_eq!(last_message(dir.path()).unwrap(), "Work");
         pick(dir.path(), "HEAD", false, true).unwrap();
         assert_eq!(fs::read_to_string(dir.path().join("a")).unwrap(), "a\n");
+    }
+
+    #[test]
+    fn messages_keep_their_signs() {
+        let dir = diverged();
+        let top = dir.path();
+        run(top, &["switch", "-q", "work"]).unwrap();
+        commit(top, "#12 Work\n\n# More\n\ntext", false, true).unwrap();
+        run(top, &["switch", "-q", "main"]).unwrap();
+        // One that kod has started, and one from a terminal.
+        for own in [true, false] {
+            let conflicts = if own {
+                pick(top, "work", false, false).unwrap_err()
+            } else {
+                try_run(top, &["cherry-pick", "work"], None).unwrap_err()
+            };
+            assert!(conflicts.contains("conflicts"), "{conflicts}");
+            fs::write(top.join("a"), "both\n").unwrap();
+            stage(top, &status(top).unwrap().changes.conflicts).unwrap();
+            Operation::CherryPick.go_on(top).ok();
+            if own {
+                assert_eq!(last_message(top).unwrap(), "#12 Work\n\n# More\n\ntext");
+                run(top, &["reset", "-q", "--hard", "HEAD^"]).unwrap();
+            } else {
+                assert!(!last_message(top).unwrap().contains("Conflicts"));
+            }
+        }
+    }
+
+    #[test]
+    fn stages_changes_one_after_the_other() {
+        let dir = repository();
+        let top = dir.path();
+        let file = top.join("a");
+        fs::write(&file, "\u{feff}one\r\ntwo\r\nthree\r\n").unwrap();
+        fs::write(top.join("new"), "text").unwrap();
+        run(top, &["add", "a"]).unwrap();
+        commit(top, "First", false, false).unwrap();
+        assert_eq!(super::super::base(&file).unwrap(), "one\ntwo\nthree\n");
+        let now = "ONE\ntwo\nTHREE\n";
+        stage_change(&file, now, 0).unwrap();
+        stage_change(&file, now, 2).unwrap();
+        let staged = run(top, &["cat-file", "blob", ":a"]).unwrap();
+        assert_eq!(text(staged), "\u{feff}ONE\r\ntwo\r\nTHREE\r\n");
+        // Discarding must not empty a file that git knows only by name.
+        run(top, &["add", "-N", "new"]).unwrap();
+        let changed = status(top).unwrap().changes.changed;
+        let new: Vec<_> = changed.into_iter().filter(|e| e.path == "new").collect();
+        discard(top, &new).unwrap();
+        assert_eq!(fs::read_to_string(top.join("new")).unwrap(), "text");
+        assert_eq!(status(top).unwrap().changes.untracked.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_wait_for_what_a_hook_leaves_running() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = repository();
+        let hook = dir.path().join(".git/hooks/post-commit");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, "#!/bin/sh\nsleep 20 &\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.path().join("a"), "a").unwrap();
+        let start = std::time::Instant::now();
+        commit(dir.path(), "First", true, false).unwrap();
+        assert!(start.elapsed().as_secs() < 10);
     }
 
     #[test]

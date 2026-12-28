@@ -62,8 +62,11 @@ pub fn project_root(path: &Path, markers: &[String], folder: Option<&Path>) -> P
 
 pub(crate) fn walk(root: &Path) -> WalkBuilder {
     let mut walk = WalkBuilder::new(root);
+    // In a repository, the rules of the folders around it don't count, as for git. Without one,
+    // those of the folder still do.
+    let in_git = root.ancestors().any(|folder| folder.join(".git").exists());
     walk.hidden(false)
-        .require_git(false)
+        .require_git(in_git)
         .filter_entry(|entry| entry.file_name() != ".git");
     walk
 }
@@ -79,6 +82,17 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn a_repository_has_its_own_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("inner");
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::create_dir_all(inner.join(".git")).unwrap();
+        fs::write(dir.path().join(".gitignore"), "*").unwrap();
+        fs::write(inner.join("a"), "").unwrap();
+        assert_eq!(list(&inner).entries.len(), 1);
+    }
 
     #[test]
     fn lists_files_but_not_ignored_ones() {

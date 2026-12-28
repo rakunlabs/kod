@@ -5,19 +5,25 @@ pub mod plan;
 pub mod repo;
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 use imara_diff::{Algorithm, Diff, InternedInput};
 
+use crate::file::{BOM, Format, encode};
 use crate::wsl;
 
 pub use repo::{Operation, Stash};
 
 const MAX_COMMITS: usize = 500;
+/// How long to wait for the rest of what git has printed.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FileState {
@@ -129,7 +135,12 @@ pub fn head(file: &Path) -> Option<String> {
 fn version(file: &Path, id: &str) -> Option<String> {
     let (folder, name) = place(file)?;
     let bytes = run(folder, &["cat-file", "blob", &format!("{id}:./{name}")])?;
-    Some(String::from_utf8(bytes).ok()?.replace("\r\n", "\n"))
+    Some(shown(&String::from_utf8(bytes).ok()?))
+}
+
+/// A text as the editor has it: without what [`crate::file::Format`] remembers.
+fn shown(text: &str) -> String {
+    text.strip_prefix(BOM).unwrap_or(text).replace("\r\n", "\n")
 }
 
 /// The folder to run git in for a file, and the path from there. The file's own folder may be
@@ -207,7 +218,7 @@ pub fn versions(folder: &Path, commit: &Commit) -> [String; 2] {
     let at = |id: &str, path: &str| {
         let args = ["cat-file", "blob", &format!("{id}:{path}")];
         let bytes = folder.and_then(|folder| run(folder, &args));
-        text(bytes.unwrap_or_default()).replace("\r\n", "\n")
+        shown(&text(bytes.unwrap_or_default()))
     };
     let old = commit.from.as_ref().unwrap_or(&commit.path);
     [
@@ -227,7 +238,7 @@ pub struct Author {
 }
 
 /// Who last changed each line of `text`, which is what the file has now or will have.
-pub fn authors(file: &Path, content: &str) -> Option<Vec<Arc<Author>>> {
+pub fn authors(file: &Path, content: &str, format: Format) -> Option<Vec<Arc<Author>>> {
     let name = file.file_name()?.to_str()?;
     let args = [
         "blame",
@@ -238,7 +249,8 @@ pub fn authors(file: &Path, content: &str) -> Option<Vec<Arc<Author>>> {
         "--",
         name,
     ];
-    let output = run_with(file.parent()?, &args, Some(content))?;
+    let content = encode(content, format);
+    let output = run_with(file.parent()?, &args, Some(&content))?;
     Some(parse_authors(&text(output)))
 }
 
@@ -455,12 +467,44 @@ fn ask(folder: &Path, args: &[&str]) -> Option<String> {
     Some(output.trim_end_matches('\n').to_owned())
 }
 
+/// What a program prints, read on another thread.
+struct Collected {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    ended: Receiver<()>,
+}
+
+fn collect(mut pipe: impl Read + Send + 'static) -> Collected {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let (end, ended) = channel();
+    let own = Arc::clone(&bytes);
+    thread::spawn(move || {
+        let mut part = vec![0; 64 * 1024];
+        while let Ok(count @ 1..) = pipe.read(&mut part) {
+            let mut all = own.lock().unwrap_or_else(PoisonError::into_inner);
+            all.extend_from_slice(&part[..count]);
+        }
+        end.send(()).ok();
+    });
+    Collected { bytes, ended }
+}
+
+impl Collected {
+    /// For after the program has ended. What a hook has left running may still have the pipe open.
+    fn take(self) -> Vec<u8> {
+        self.ended.recv_timeout(LAST_WORDS).ok();
+        std::mem::take(&mut self.bytes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 /// Runs git. An error is what git says about it.
 fn try_run(folder: &Path, args: &[&str], input: Option<&str>) -> Result<Vec<u8>, String> {
     // Nobody could answer a question about a password.
     // Nor write a message in an editor: git keeps the one it has.
     // The list of an interactive rebase comes from the input.
-    const QUIET: [(&str, &str); 3] = [
+    // `ssh` would ask in the terminal that kod was started from, which stops kod.
+    const QUIET: [(&str, &str); 5] = [
+        ("SSH_ASKPASS_REQUIRE", "force"),
+        ("SSH_ASKPASS", "false"),
         ("GIT_TERMINAL_PROMPT", "0"),
         ("GIT_EDITOR", ":"),
         ("GIT_SEQUENCE_EDITOR", "cat>"),
@@ -476,11 +520,20 @@ fn try_run(folder: &Path, args: &[&str], input: Option<&str>) -> Result<Vec<u8>,
         None => {
             let mut command = Command::new("git");
             command.current_dir(folder).envs(QUIET);
+            // The user's own program for this has a window. On Windows, git brings one.
+            if let Some(own) = std::env::var_os("SSH_ASKPASS") {
+                command.env("SSH_ASKPASS", own);
+            } else if cfg!(windows) {
+                command.env_remove("SSH_ASKPASS");
+                command.env_remove("SSH_ASKPASS_REQUIRE");
+            }
             command
         }
     };
     // The repository's own settings could make `status` run a program.
     command.args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
+    // That would be printed between the commits.
+    command.args(["-c", "log.showSignature=false"]);
     command.args(args).stdin(match input {
         Some(_) => Stdio::piped(),
         None => Stdio::null(),
@@ -494,22 +547,23 @@ fn try_run(folder: &Path, args: &[&str], input: Option<&str>) -> Result<Vec<u8>,
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let failed = |e: std::io::Error| format!("Could not run git: {e}");
     let mut child = command.spawn().map_err(failed)?;
-    let pipe = child.stdin.take();
-    let output = std::thread::scope(|scope| {
-        // git may write before it has read everything.
-        if let (Some(mut pipe), Some(input)) = (pipe, input) {
-            scope.spawn(move || pipe.write_all(input.as_bytes()));
-        }
-        child.wait_with_output()
-    });
-    let output = output.map_err(failed)?;
-    if output.status.success() {
-        return Ok(output.stdout);
+    // git may write before it has read everything.
+    if let (Some(mut pipe), Some(input)) = (child.stdin.take(), input) {
+        let input = input.to_owned();
+        thread::spawn(move || pipe.write_all(input.as_bytes()));
     }
-    let errors = text(output.stderr);
+    let output = child.stdout.take().map(collect);
+    let errors = child.stderr.take().map(collect);
+    let status = child.wait().map_err(failed)?;
+    let printed = |part: Option<Collected>| part.map(Collected::take).unwrap_or_default();
+    let (output, errors) = (printed(output), printed(errors));
+    if status.success() {
+        return Ok(output);
+    }
+    let errors = text(errors);
     let errors = match errors.trim() {
         // `commit` says there that there is nothing to commit.
-        "" => text(output.stdout),
+        "" => text(output),
         errors => errors.to_owned(),
     };
     Err(match errors.trim() {
@@ -672,7 +726,7 @@ mod tests {
         let versions = |at: usize| versions(dir.path(), &history[at]);
         assert_eq!(versions(0), ["one\n", "one\ntwo\n"]);
         assert_eq!(versions(1), ["", "one\n"]);
-        let authors = authors(&file, "one\nnew\ntwo\n").unwrap();
+        let authors = authors(&file, "one\nnew\ntwo\n", Format::default()).unwrap();
         let titles: Vec<_> = authors.iter().map(|author| author.title.as_str()).collect();
         assert_eq!((titles[0], titles[2]), ("First", "Second"));
         assert!(authors[1].commit.starts_with("0000"));

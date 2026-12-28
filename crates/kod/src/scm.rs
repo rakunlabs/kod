@@ -7,6 +7,7 @@ use std::rc::Rc;
 use kod_core::command::Command;
 use kod_core::file::{LoadError, Loaded};
 use kod_core::git::graph::Touched;
+use kod_core::git::plan::{self, Plan, Step};
 use kod_core::git::repo::{self, Branch};
 use kod_core::git::{Commit, Entry, FileState, Operation, Stash, with_change};
 use rune::{El, Icon, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
@@ -69,12 +70,21 @@ pub enum Group {
 
 type Work = Box<dyn FnOnce(&Path) -> Result<(), String> + Send>;
 
+/// What to do after a job that went well.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Then {
+    Nothing,
+    /// The message is used up.
+    ClearMessage,
+    CloseRebase,
+}
+
 struct Job {
     /// What the panel says while it runs.
     label: &'static str,
     /// It may change files that are open.
     files: bool,
-    commits: bool,
+    then: Then,
     work: Work,
 }
 
@@ -95,8 +105,8 @@ pub struct Scm {
     open_stash: Option<(String, Vec<(String, Touched)>)>,
     /// They run one after the other, as git locks the repository.
     jobs: VecDeque<Job>,
-    /// The label, `files` and `commits` of the job that runs.
-    running: Option<(&'static str, bool, bool)>,
+    /// The label, `files` and `then` of the job that runs.
+    running: Option<(&'static str, bool, Then)>,
 }
 
 impl Default for Scm {
@@ -159,7 +169,9 @@ impl App {
             Command::GoOn => repo.operation.is_some() && changes.conflicts.is_empty(),
             Command::SkipCommit => repo.operation.is_some_and(Operation::can_skip),
             Command::Abort => repo.operation.is_some(),
-            Command::MergeBranch | Command::RebaseOnto => repo.operation.is_none(),
+            Command::MergeBranch | Command::RebaseOnto | Command::EditCommits => {
+                repo.operation.is_none()
+            }
             Command::Stash => {
                 let lists = [&changes.staged, &changes.changed, &changes.untracked];
                 changes.conflicts.is_empty() && lists.iter().any(|list| !list.is_empty())
@@ -217,6 +229,11 @@ impl App {
             Command::SwitchBranch => self.ask_branch(PickerKind::Branches),
             Command::MergeBranch => self.ask_branch(PickerKind::Merge),
             Command::RebaseOnto => self.ask_branch(PickerKind::Rebase),
+            Command::EditCommits => {
+                let at = self.selected_commit();
+                let from = at.and_then(|at| self.graph.id(at));
+                self.plan_rebase(from);
+            }
             Command::Abort => self.prompt = Some(Prompt::Abort),
             Command::GoOn | Command::SkipCommit => {
                 let operation = self.git.repo.as_ref().and_then(|repo| repo.operation);
@@ -255,13 +272,33 @@ impl App {
         files: bool,
         work: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
     ) {
+        self.add_job(label, files, Then::Nothing, work);
+    }
+
+    fn add_job(
+        &mut self,
+        label: &'static str,
+        files: bool,
+        then: Then,
+        work: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+    ) {
         self.scm.jobs.push_back(Job {
             label,
             files,
-            commits: false,
+            then,
             work: Box::new(work),
         });
         self.next_job();
+    }
+
+    pub fn is_git_running(&self) -> bool {
+        self.scm.running.is_some()
+    }
+
+    pub fn git_rebase(&mut self, plan: Plan, steps: Vec<Step>) {
+        self.add_job("Rebasing", true, Then::CloseRebase, move |top| {
+            plan::carry_out(top, &plan, &steps)
+        });
     }
 
     fn next_job(&mut self) {
@@ -273,21 +310,24 @@ impl App {
             return;
         }
         if let Some(job) = self.scm.jobs.pop_front() {
-            self.scm.running = Some((job.label, job.files, job.commits));
+            self.scm.running = Some((job.label, job.files, job.then));
             self.spawn(move || Message::GitDone((job.work)(&top)));
         }
     }
 
-    pub fn git_done(&mut self, result: Result<(), String>) {
-        let Some((_, files, commits)) = self.scm.running.take() else {
+    pub fn git_done(&mut self, result: Result<(), String>, tx: &mut Tx) {
+        let Some((_, files, then)) = self.scm.running.take() else {
             return;
         };
         match result {
-            Ok(()) if commits => {
-                self.scm.message = TextEdit::new("");
-                self.scm.amend = false;
-            }
-            Ok(()) => {}
+            Ok(()) => match then {
+                Then::Nothing => {}
+                Then::ClearMessage => {
+                    self.scm.message = TextEdit::new("");
+                    self.scm.amend = false;
+                }
+                Then::CloseRebase => self.close_rebase(tx),
+            },
             Err(e) => {
                 // What comes next may count on this.
                 self.scm.jobs.clear();
@@ -384,13 +424,9 @@ impl App {
         }
         let amend = self.scm.amend;
         let all = self.commits_all();
-        self.scm.jobs.push_back(Job {
-            label: "Committing",
-            files: false,
-            commits: true,
-            work: Box::new(move |top| repo::commit(top, &message, all, amend)),
+        self.add_job("Committing", false, Then::ClearMessage, move |top| {
+            repo::commit(top, &message, all, amend)
         });
-        self.next_job();
     }
 
     /// Without anything staged, a commit takes everything, but not when it changes the last one.
@@ -543,7 +579,7 @@ impl App {
             return self.ask_trust();
         }
         if self.scm.running.is_none() {
-            self.scm.running = Some(("Initializing", false, false));
+            self.scm.running = Some(("Initializing", false, Then::Nothing));
             self.spawn(move || Message::GitDone(repo::init(&root)));
         }
     }

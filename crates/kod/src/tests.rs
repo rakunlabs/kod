@@ -2505,3 +2505,55 @@ fn lists_the_breakpoints() {
     assert_eq!(rt.state.debug.breakpoints.count(), 0);
     assert!(rt.find("breakpoints").is_none());
 }
+
+#[test]
+fn changes_commits_in_the_rebase_tab() {
+    use kod_core::command::Command;
+    let dir = repository(&[("a.txt", "a\n")]);
+    for name in ["b", "c", "d"] {
+        fs::write(dir.path().join(name), name).unwrap();
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-qm", name]);
+    }
+    let log = |format: &str| {
+        let output = std::process::Command::new("git")
+            .args(["log", &format!("--format={format}")])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let log = String::from_utf8(output.stdout).unwrap();
+        log.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let path = dir.path().join("a.txt");
+    let mut rt = open(&[dir.path(), &path]);
+    wait(&mut rt, "git", |app| {
+        app.active.is_some() && app.can_run(Command::EditCommits)
+    });
+    let ids = log("%H");
+    rt.update(|app, _| app.plan_rebase(Some(ids[2].clone())));
+    wait(&mut rt, "the commits", |app| app.rebase.is_some());
+    rt.settle_all();
+    let steps = |app: &App| app.rebase.as_ref().unwrap().steps();
+    // `d` goes to the bottom, with the mouse and then with the keys.
+    let grip = rt.find(&format!("step-grip-{}", ids[0])).unwrap();
+    rt.pointer_down(grip.0, grip.1);
+    rt.pointer_move(grip.0, grip.1 + 31.0);
+    rt.pointer_up(grip.0, grip.1 + 31.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(steps(&rt.state)[1].id, ids[0]);
+    press(&mut rt, Key::Down, Mods::ALT);
+    assert_eq!(steps(&rt.state)[2].id, ids[0]);
+    press(&mut rt, Key::Up, Mods::NONE);
+    press(&mut rt, Key::Text("f".into()), Mods::NONE);
+    press(&mut rt, Key::Down, Mods::NONE);
+    click(&mut rt, &format!("step-message-{}", ids[0]));
+    type_text(&mut rt, "New ");
+    rt.settle_all();
+    click(&mut rt, "rebase-start");
+    wait(&mut rt, "the rebase", |app| app.rebase.is_none());
+    assert_eq!(rt.state.notice, None);
+    assert_eq!(rt.state.docs.len(), 1);
+    let titles = log("%s");
+    assert_eq!((&*titles[0], titles.len()), ("c", 3));
+    assert!(titles[1].contains("New") && titles[1].contains('d'));
+}

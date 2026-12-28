@@ -343,7 +343,7 @@ fn tab_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         let item = TabItem::new(doc.id.to_string(), doc.name())
             .icon(if doc.is_settings() {
                 &settings::ICON
-            } else if matches!(doc.viewer, Some(Viewer::Graph)) {
+            } else if matches!(doc.viewer, Some(Viewer::Graph | Viewer::Rebase)) {
                 &scm::GRAPH
             } else {
                 file_icon(&doc.name())

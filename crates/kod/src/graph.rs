@@ -41,6 +41,11 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// The id of a commit.
+    pub fn id(&self, at: usize) -> Option<String> {
+        self.nodes.get(at).map(|node| node.id.clone())
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.nodes.len()
@@ -128,6 +133,7 @@ impl App {
             Command::CherryPick => self.pick(id, is_merge, false),
             Command::RevertCommit => self.pick(id, is_merge, true),
             Command::RebaseHere => self.ask_rebase(id),
+            Command::EditFromHere => self.plan_rebase(Some(id)),
             Command::BranchHere => {
                 let source = Source::Name(id.as_str().into());
                 self.open_picker_with(PickerKind::NewBranch, source, "", tx);

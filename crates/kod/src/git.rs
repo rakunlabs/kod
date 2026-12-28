@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use kod_core::git::{self, Change, Changes, FileState, Operation, Stash, Status};
-use rune::Color;
+use rune::{Color, Tx};
 use rune_kit::Kit;
 
 use crate::app::{App, DocId, Message};
@@ -72,7 +72,7 @@ impl App {
         });
     }
 
-    pub fn git_status(&mut self, root: PathBuf, status: Option<Status>) {
+    pub fn git_status(&mut self, root: PathBuf, status: Option<Status>, tx: &mut Tx) {
         self.git.running = false;
         if std::mem::take(&mut self.git.again) || self.root.as_ref() != Some(&root) {
             self.refresh_git();
@@ -93,6 +93,14 @@ impl App {
             let status = status.unwrap_or_default();
             self.git.head = status.head;
             self.git.files = Rc::new(status.files);
+            if self
+                .git
+                .repo
+                .as_ref()
+                .is_some_and(|r| r.operation.is_some())
+            {
+                self.close_rebase(tx);
+            }
             self.reload_diffs();
             self.load_graph();
         }

@@ -200,6 +200,8 @@ In a git repository, bars next to the line numbers and in the minimap show which
 
 `Merge Branch` and `Rebase onto Branch` are in the `Git` menu. When git stops because of conflicts, the panel has buttons to continue, to skip the commit, or to abort. A file with conflicts shows both versions side by side above its text. Take one of them or both, there or in the text, or write something else. `Save and Stage` then tells git that the file is resolved. In a rebase, `Current` is the branch you rebase onto, and `Incoming` is your own commit. `Force Push` replaces the branch on the remote after a rebase, unless it has commits you haven't fetched.
 
+`Interactive Rebase` changes the last commits of the branch. It lists those that are not pushed. To start further back, right click a commit in the graph and choose `Interactive Rebase from Here`. The newest is at the top, as in the graph. Drag a commit by its handle or press `Alt+Up` and `Alt+Down` to move it, and choose what happens to it: `Squash` (`s`) makes it a part of the commit below and joins the messages, `Fixup` (`f`) does so without its message, `Stop` (`e`) pauses there so that you can change it, `Drop` (`d`) removes it, and `Keep` (`p`) leaves it. The message can be changed under the list. Nothing happens before `Start Rebase`. Merges can't be among the commits.
+
 The button next to `Amend` stashes all changes, also new files. The panel lists the stashes: click one to see its files, and use its buttons to bring the changes back or delete it.
 
 The `Git` menu of a right click also stages or discards only the change at the cursor, shows who last changed the line, and opens the line on the site of the remote, such as GitHub. This needs the `git` command, and for files in WSL, git inside WSL.

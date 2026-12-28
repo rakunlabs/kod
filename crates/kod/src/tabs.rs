@@ -134,6 +134,7 @@ const COMMIT_MENU: &[Option<Command>] = &[
     Some(Command::CherryPick),
     Some(Command::RevertCommit),
     Some(Command::RebaseHere),
+    Some(Command::EditFromHere),
     None,
     Some(Command::CopyCommitId),
 ];

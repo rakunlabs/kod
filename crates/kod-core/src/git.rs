@@ -1,6 +1,7 @@
 //! What git knows about a folder. It runs the `git` command, inside WSL for files there.
 
 pub mod graph;
+pub mod plan;
 pub mod repo;
 
 use std::collections::HashMap;
@@ -458,7 +459,12 @@ fn ask(folder: &Path, args: &[&str]) -> Option<String> {
 fn try_run(folder: &Path, args: &[&str], input: Option<&str>) -> Result<Vec<u8>, String> {
     // Nobody could answer a question about a password.
     // Nor write a message in an editor: git keeps the one it has.
-    const QUIET: [(&str, &str); 2] = [("GIT_TERMINAL_PROMPT", "0"), ("GIT_EDITOR", ":")];
+    // The list of an interactive rebase comes from the input.
+    const QUIET: [(&str, &str); 3] = [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_EDITOR", ":"),
+        ("GIT_SEQUENCE_EDITOR", "cat>"),
+    ];
     let mut command = match wsl::linux_path(folder) {
         Some((distro, path)) => {
             let mut command = Command::new("wsl.exe");

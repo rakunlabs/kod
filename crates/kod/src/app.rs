@@ -10,6 +10,7 @@ use std::time::Duration;
 use kod_core::command::Command;
 use kod_core::file::{self, Format, LoadError, Loaded, SaveError, Stamp};
 use kod_core::git::graph::{Details, Node, Touched};
+use kod_core::git::plan::Plan;
 use kod_core::git::repo::Branch;
 use kod_core::git::{Author, Change, Commit, Status};
 use kod_core::runnable::Found;
@@ -46,6 +47,7 @@ use crate::modes::Modes;
 use crate::peek::Peek;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::places::Places;
+use crate::rebase::Rebase;
 use crate::runs::{Job, Runnables};
 use crate::scm::{Scm, Side};
 use crate::settings::{Appearance, AutoSave, Config, SettingsPage};
@@ -159,6 +161,7 @@ impl Doc {
             Some(Viewer::Settings) => return "Settings".into(),
             Some(Viewer::Changes { title, .. }) => return title.clone(),
             Some(Viewer::Graph) => return "Git Graph".into(),
+            Some(Viewer::Rebase) => return "Interactive Rebase".into(),
             _ => {}
         }
         match self.path.as_deref().and_then(Path::file_name) {
@@ -315,6 +318,8 @@ pub enum Message {
     },
     /// A job of git has ended.
     GitDone(Result<(), String>),
+    /// The commits for an interactive rebase.
+    RebasePlanned(Result<Plan, String>),
     /// A file that git may have changed.
     Reread {
         id: DocId,
@@ -447,6 +452,7 @@ pub struct App {
     pub git: Git,
     pub scm: Scm,
     pub graph: Graph,
+    pub rebase: Option<Rebase>,
     pub pictures: Option<Rc<Pictures>>,
     /// Counts folder searches, so that an outdated one can tell and stop.
     pub search_generation: Arc<AtomicU64>,
@@ -518,6 +524,7 @@ impl App {
             git: Git::default(),
             scm: Scm::default(),
             graph: Graph::default(),
+            rebase: None,
             pictures: None,
             search_generation: Arc::default(),
             languages,
@@ -620,7 +627,7 @@ impl App {
                 Message::Server { server, event } => self.on_server(server, event, tx),
                 Message::Viewed { id, path, result } => self.viewed(id, path, result, tx),
                 Message::PageDrawn { id, index, page } => self.page_drawn(id, index, page),
-                Message::GitStatus { root, status } => self.git_status(root, status),
+                Message::GitStatus { root, status } => self.git_status(root, status, tx),
                 Message::GitBase { id, path, text } => self.git_base(id, path, text),
                 Message::Prepared { session, result } => self.prepared(session, result, tx),
                 Message::Debugger { session, event } => self.on_debugger(session, event, tx),
@@ -660,7 +667,8 @@ impl App {
                     revision,
                     found,
                 } => self.runs_found(id, revision, found),
-                Message::GitDone(result) => self.git_done(result),
+                Message::GitDone(result) => self.git_done(result, tx),
+                Message::RebasePlanned(plan) => self.rebase_planned(plan, tx),
                 Message::Reread { id, result } => self.reread(id, result),
                 Message::LastCommit(message) => self.last_message_came(message),
                 Message::Branches(kind, branches) => self.branches_came(kind, branches, tx),
@@ -810,11 +818,14 @@ impl App {
             NewerChange => self.can_step_change(false),
             StageChange | DiscardChange => self.can_use_git(),
             StageFile | UnstageFile | StageAll | UnstageAll | Commit | GitFetch | GitPull
-            | GitPush | ForcePush | SwitchBranch | NewBranch | MergeBranch | RebaseOnto | GoOn
-            | SkipCommit | Abort | Stash | ApplyStash | PopStash => self.can_run_scm(command),
-            CherryPick | RevertCommit | RebaseHere | BranchHere | CopyCommitId => self
-                .selected_commit()
-                .is_some_and(|at| self.can_run_on_commit(command, at)),
+            | GitPush | ForcePush | SwitchBranch | NewBranch | MergeBranch | RebaseOnto
+            | EditCommits | GoOn | SkipCommit | Abort | Stash | ApplyStash | PopStash => {
+                self.can_run_scm(command)
+            }
+            CherryPick | RevertCommit | RebaseHere | EditFromHere | BranchHere | CopyCommitId => {
+                self.selected_commit()
+                    .is_some_and(|at| self.can_run_on_commit(command, at))
+            }
             ShowGit | ShowFiles | GitGraph => self.root.is_some(),
             OpenChanges | FileHistory | OpenOnWeb | CopyWebLink => self.can_use_git(),
             command if What::of(command).is_some() => {
@@ -968,6 +979,7 @@ impl App {
             | Command::NewBranch
             | Command::MergeBranch
             | Command::RebaseOnto
+            | Command::EditCommits
             | Command::GoOn
             | Command::SkipCommit
             | Command::Abort
@@ -983,6 +995,7 @@ impl App {
             Command::CherryPick
             | Command::RevertCommit
             | Command::RebaseHere
+            | Command::EditFromHere
             | Command::BranchHere
             | Command::CopyCommitId => match self.selected_commit() {
                 Some(at) => self.run_on_commit(command, at, tx),
@@ -1064,6 +1077,7 @@ impl App {
         self.scm = Scm::default();
         self.scm.side = side;
         self.graph = Graph::default();
+        self.rebase = None;
         self.stop_idle_servers();
         self.refresh_files();
     }

@@ -80,7 +80,7 @@ pub fn fetch(top: &Path) -> Done {
 }
 
 pub fn pull(top: &Path) -> Done {
-    or_conflicts(top, &["pull", "--no-edit", "-q"])
+    or_conflicts(top, &["pull", "--no-edit", "-q"], None)
 }
 
 /// Something that git goes on with after conflicts are resolved.
@@ -142,11 +142,11 @@ impl Operation {
     }
 
     pub fn go_on(self, top: &Path) -> Done {
-        or_conflicts(top, &[self.name(), "--continue"])
+        or_conflicts(top, &[self.name(), "--continue"], None)
     }
 
     pub fn skip(self, top: &Path) -> Done {
-        or_conflicts(top, &[self.name(), "--skip"])
+        or_conflicts(top, &[self.name(), "--skip"], None)
     }
 
     /// Makes everything as it was before.
@@ -156,8 +156,8 @@ impl Operation {
 }
 
 /// Runs git, and says it in a simple way if there are conflicts.
-fn or_conflicts(top: &Path, args: &[&str]) -> Done {
-    try_run(top, args, None).map(drop).map_err(|e| {
+pub(super) fn or_conflicts(top: &Path, args: &[&str], input: Option<&str>) -> Done {
+    try_run(top, args, input).map(drop).map_err(|e| {
         let left = ask(top, &["ls-files", "--unmerged"]);
         if left.is_some_and(|left| !left.is_empty()) {
             "Some files have conflicts. Resolve and stage them first.".into()
@@ -169,12 +169,12 @@ fn or_conflicts(top: &Path, args: &[&str]) -> Done {
 
 /// Brings the commits of another branch into the current one.
 pub fn merge(top: &Path, branch: &str) -> Done {
-    or_conflicts(top, &["merge", "--no-edit", "-q", branch])
+    or_conflicts(top, &["merge", "--no-edit", "-q", branch], None)
 }
 
 /// Puts the commits that only the current branch has on top of `onto`, a branch or a commit.
 pub fn rebase(top: &Path, onto: &str) -> Done {
-    or_conflicts(top, &["rebase", "-q", onto])
+    or_conflicts(top, &["rebase", "-q", onto], None)
 }
 
 /// Makes the change of a commit again on the current branch, or if `undo`, takes it back. That of a
@@ -189,7 +189,7 @@ pub fn pick(top: &Path, id: &str, is_merge: bool, undo: bool) -> Done {
         args.extend(["-m", "1"]);
     }
     args.push(id);
-    or_conflicts(top, &args)
+    or_conflicts(top, &args, None)
 }
 
 /// Changes that were put aside.
@@ -241,7 +241,7 @@ pub fn stash(top: &Path, message: &str) -> Done {
 impl Stash {
     /// Brings the changes back and keeps the stash.
     pub fn apply(&self, top: &Path) -> Done {
-        or_conflicts(top, &["stash", "apply", "-q", &self.id])
+        or_conflicts(top, &["stash", "apply", "-q", &self.id], None)
     }
 
     /// Brings the changes back. The stash stays if there are conflicts.

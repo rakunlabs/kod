@@ -25,6 +25,7 @@ mod modes;
 mod peek;
 mod picker;
 mod places;
+mod rebase;
 mod runs;
 mod scm;
 mod settings;

@@ -193,6 +193,7 @@ commands! {
     NewBranch, "git.new_branch", "New Branch", [];
     MergeBranch, "git.merge", "Merge Branch", [];
     RebaseOnto, "git.rebase", "Rebase onto Branch", [];
+    EditCommits, "git.rebase_interactive", "Interactive Rebase", [];
     GoOn, "git.continue", "Continue After Conflicts", [];
     SkipCommit, "git.skip", "Skip This Commit", [];
     Abort, "git.abort", "Abort Merge or Rebase", [];
@@ -202,6 +203,7 @@ commands! {
     CherryPick, "git.cherry_pick", "Cherry-Pick Commit", [];
     RevertCommit, "git.revert", "Revert Commit", [];
     RebaseHere, "git.rebase_here", "Rebase onto Commit", [];
+    EditFromHere, "git.rebase_from", "Interactive Rebase from Here", [];
     BranchHere, "git.branch_here", "New Branch at Commit", [];
     CopyCommitId, "git.copy_id", "Copy Commit ID", [];
     NextConflict, "conflict.next", "Next Conflict", ["alt+f5"];

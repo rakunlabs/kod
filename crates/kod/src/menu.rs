@@ -137,6 +137,7 @@ const GIT: Entries = &[
     Some(Command::NewBranch),
     Some(Command::MergeBranch),
     Some(Command::RebaseOnto),
+    Some(Command::EditCommits),
     None,
     Some(Command::GoOn),
     Some(Command::SkipCommit),

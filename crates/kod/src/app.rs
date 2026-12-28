@@ -717,6 +717,7 @@ impl App {
     pub fn focus_editor(&self, tx: &mut Tx) {
         if let Some(id) = self.active {
             tx.focus_when_shown(editor_key(id), false);
+            tx.scroll_into_view_in("tabs-scroll", format!("t-{id}"));
         }
     }
 

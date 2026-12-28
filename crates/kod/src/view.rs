@@ -6,10 +6,12 @@ use kod_lang::{IndentStyle, Language};
 use kod_lsp::Severity;
 use rune::{
     Align, Color, Cx, El, Keybind, MultiCaretClick, ScrollSpec, Side, TextDecoration,
-    TextHighlight, Tx, col, row, text,
+    TextHighlight, Tx, col, el, row, text,
 };
 use rune_kit::code_editor::IndentStyle as EditorIndent;
-use rune_kit::shell::{SplitView, TabItem, TabOrientation, TabStrip};
+use rune_kit::shell::{
+    SplitView, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabStrip, TabWords,
+};
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, ControlSize, Dialog, FileNode, FindBar, HoverCard,
     IconButton, IconButtonVariant, Kit, Markdown, Menubar, Placement, PopupItem, PopupList,
@@ -22,7 +24,7 @@ use crate::picker::{Choice, Picker, PickerKind};
 use crate::status;
 
 pub const TITLE_BAR_HEIGHT: f32 = 36.0;
-const TAB_BAR_HEIGHT: f32 = 40.0;
+const TAB_BAR_HEIGHT: f32 = 32.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
 const CARD_HEIGHT: f32 = 320.0;
 const PICKER_HEIGHT: f32 = 420.0;
@@ -150,25 +152,42 @@ fn folder_name(path: &Path) -> String {
 }
 
 fn tabs(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
+    let line = k.c.border_base;
     let items = app.docs.iter().map(|doc| {
-        let name = doc.name();
-        let title = if doc.dirty {
-            format!("● {name}")
-        } else {
-            name
-        };
-        let item = TabItem::new(doc.id.to_string(), title).icon(file_icon(&doc.name()));
+        let item = TabItem::new(doc.id.to_string(), doc.name())
+            .icon(file_icon(&doc.name()))
+            .status(doc.dirty.then_some(TabItemStatus::Unread))
+            .decorate(move |tab, _| {
+                let edge = el().pin(None, Some(0.0), Some(0.0), Some(0.0));
+                tab.child(edge.w(1.0).fill(line).key("edge"))
+            });
         match &doc.path {
             Some(path) => item.help(path.display().to_string()),
             None => item,
         }
     });
     let active = app.active.map(|id| id.to_string());
+    // The active tab looks like a part of the editor below it.
+    let mut look = k.clone();
+    look.c.pressed = k.c.page;
+    look.c.layer_02 = Color::TRANSPARENT;
+    look.ty.ui_medium.weight = k.ty.small.weight;
     let strip = TabStrip::new("tabs", TabOrientation::Horizontal)
         .tabs(items)
         .active(active.as_deref())
         .viewport_width(cx.layout_size("tabs").map(|size| size[0]))
         .drag_state(&app.tab_drag, |app: &mut App| &mut app.tab_drag)
+        .overflow(TabOverflow::Scroll { fade_width: 16.0 })
+        .overflow_chevrons(false)
+        .tab_min_width(90.0)
+        .tab_max_width(260.0)
+        .row_height(TAB_BAR_HEIGHT)
+        .tab_radius(0.0)
+        .gap(0.0)
+        .words(TabWords {
+            unread: "Not saved",
+            ..TabWords::default()
+        })
         .fill(k.c.bg_base)
         .on_select(|app: &mut App, id, tx| {
             if let Ok(id) = id.parse() {
@@ -181,13 +200,14 @@ fn tabs(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
             }
         })
         .on_reorder(|app: &mut App, reorder, _| app.reorder_tab(reorder))
-        .build_layered(k, layer);
+        .build_layered(&look, layer);
+    // The line is under the tabs, so the active one covers it.
+    let bottom = el().pin(Some(0.0), None, Some(0.0), Some(0.0));
     row()
         .w_full()
         .h(TAB_BAR_HEIGHT)
-        .px(6.0)
-        .center_y()
         .fill(k.c.bg_base)
+        .child(bottom.h(1.0).fill(line).key("tab-line"))
         .child(strip)
 }
 

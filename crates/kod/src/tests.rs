@@ -590,3 +590,30 @@ fn chooses_the_line_endings() {
     wait(&mut rt, "the save", |app| !app.docs[0].dirty);
     assert_eq!(fs::read_to_string(&path).unwrap(), "a\nb\n");
 }
+
+#[test]
+fn the_active_tab_is_in_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (0..20)
+        .map(|n| dir.path().join(format!("a_long_file_name_{n}.txt")))
+        .collect();
+    let mut rt = open(&[]);
+    let in_view = |rt: &mut Runtime<App>, id: u64| {
+        for _ in 0..90 {
+            rt.frame(1.0 / 60.0);
+        }
+        let elements = rt.elements();
+        let key = format!("t-{id}");
+        let tab = elements.iter().find(|e| e.key.as_ref() == Some(&key));
+        let [x, _, w, _] = tab.unwrap().rect;
+        assert!(x >= -1.0 && x + w <= 1001.0, "tab {id} is at {x}, {w} wide");
+    };
+    for (n, path) in paths.into_iter().enumerate() {
+        rt.state.open_file(path, None);
+        wait(&mut rt, "the file", |app| app.docs.len() == n + 1);
+    }
+    in_view(&mut rt, 20);
+    press(&mut rt, Key::Tab, Mods::CTRL);
+    assert_eq!(rt.state.active, Some(1));
+    in_view(&mut rt, 1);
+}

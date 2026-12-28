@@ -4,6 +4,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use rune::Tx;
+use serde_json::Value;
 
 use crate::app::{App, Doc, Prompt};
 
@@ -69,10 +70,13 @@ impl App {
             return;
         };
         if trusted {
+            let new = Value::from(folder.to_string_lossy());
             self.trust.folders.push(folder);
-            let folders = self.trust.folders.iter();
-            let folders: Vec<_> = folders.map(|folder| folder.to_string_lossy()).collect();
-            self.save_state("trusted", folders.into());
+            self.change_state("trusted", |known| match known.as_array_mut() {
+                Some(known) if known.contains(&new) => {}
+                Some(known) => known.push(new),
+                None => *known = vec![new].into(),
+            });
             self.refresh_git();
             self.sync_servers();
         } else if !self.trust.declined.contains(&folder) {

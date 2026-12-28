@@ -61,7 +61,10 @@ struct File {
 }
 
 #[derive(Default)]
-pub struct Breakpoints(BTreeMap<PathBuf, File>);
+pub struct Breakpoints(BTreeMap<PathBuf, File>, Kept);
+
+/// What was last written for the next start.
+type Kept = Map<String, Value>;
 
 impl Breakpoints {
     /// Reads what [`Self::to_state`] gives.
@@ -83,10 +86,12 @@ impl Breakpoints {
             };
             (PathBuf::from(path), file)
         });
-        Self(files.collect())
+        let mut all = Self(files.collect(), Kept::new());
+        all.1 = all.to_state();
+        all
     }
 
-    fn to_state(&self) -> Value {
+    fn to_state(&self) -> Kept {
         let files = self.0.iter().map(|(path, file)| {
             let points = file.points.iter().map(|point| {
                 let mut state = json!({ "line": point.line });
@@ -100,7 +105,7 @@ impl Breakpoints {
             });
             (path.to_string_lossy().into_owned(), points.collect())
         });
-        Value::Object(files.collect::<Map<_, _>>())
+        files.collect()
     }
 
     /// Follows a file or a folder that got another path.
@@ -170,8 +175,9 @@ impl Breakpoints {
 }
 
 impl App {
-    /// Moves the breakpoints with their lines. Returns whether some have moved.
-    pub fn sync_breakpoints(&mut self) -> bool {
+    /// Moves the breakpoints with their lines. Returns whether some have moved. Unless it has to be
+    /// `now`, large texts wait until typing pauses.
+    pub fn sync_breakpoints(&mut self, now: bool) -> bool {
         let mut moved = false;
         for doc in &self.docs {
             let path = doc.path.as_ref();
@@ -180,7 +186,7 @@ impl App {
             };
             let revision = doc.edit.content_revision();
             if let Some((old, text)) = &file.text {
-                if *old == revision {
+                if *old == revision || (!now && !doc.has_rested()) {
                     continue;
                 }
                 let lines: Vec<_> = file.points.iter().map(|point| point.line).collect();
@@ -228,7 +234,7 @@ impl App {
             return;
         };
         let text = (doc.edit.content_revision(), doc.edit.text.clone());
-        self.sync_breakpoints();
+        self.sync_breakpoints(true);
         let file = self.debug.breakpoints.0.entry(path.clone()).or_default();
         file.text = Some(text);
         self.change_points(path, change);
@@ -258,8 +264,28 @@ impl App {
 
     /// Keeps the breakpoints for the next start.
     pub fn keep_breakpoints(&mut self) {
-        let state = self.debug.breakpoints.to_state();
-        self.save_state("breakpoints", state);
+        let new = self.debug.breakpoints.to_state();
+        let old = std::mem::replace(&mut self.debug.breakpoints.1, new.clone());
+        if old == new {
+            return;
+        }
+        // Only the files that have changed here, as another window has its own breakpoints.
+        self.change_state("breakpoints", |state| {
+            if !state.is_object() {
+                *state = Value::Object(Map::new());
+            }
+            let Some(state) = state.as_object_mut() else {
+                return;
+            };
+            for path in old.keys().filter(|path| !new.contains_key(*path)) {
+                state.remove(path);
+            }
+            for (path, points) in new {
+                if old.get(&path) != Some(&points) {
+                    state.insert(path, points);
+                }
+            }
+        });
     }
 
     pub fn ask_condition(&mut self, tx: &mut Tx) {
@@ -472,7 +498,7 @@ mod tests {
     fn keeps_and_sends_breakpoints() {
         let state = json!({ "/a": [{ "line": 2 }, { "line": 5, "condition": "x > 1" }] });
         let mut all = Breakpoints::from_state(&state);
-        assert_eq!(all.to_state(), state);
+        assert_eq!(Value::Object(all.to_state()), state);
         let sent = all.request(Path::new("/a"), &Paths::Local);
         let points = json!([{ "line": 3 }, { "line": 6, "condition": "x > 1" }]);
         assert_eq!(sent["breakpoints"], points);
@@ -491,7 +517,7 @@ mod tests {
         // One that is off is kept but not sent, and the answers are for the others.
         let state = json!({ "/a": [{ "line": 2, "off": true }, { "line": 5 }] });
         let mut all = Breakpoints::from_state(&state);
-        assert_eq!((all.to_state(), all.count()), (state, 2));
+        assert_eq!((Value::Object(all.to_state()), all.count()), (state, 2));
         let sent = all.request(Path::new("/a"), &Paths::Local);
         assert_eq!(sent["breakpoints"], json!([{ "line": 6 }]));
         all.confirmed(

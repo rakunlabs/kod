@@ -13,6 +13,7 @@ use rune_kit::Kit;
 
 use crate::app::{App, CARET_KEY, Doc, DocId, editor_key};
 use crate::picker::{PickerKind, Source};
+use crate::viewer;
 
 #[derive(Default)]
 pub struct Modes {
@@ -171,10 +172,6 @@ impl Host for Page<'_> {
 }
 
 impl Doc {
-    fn undo_steps(&self) -> usize {
-        self.edit.history_len().0
-    }
-
     /// Undoes a whole command, with what was typed after it.
     fn undo_command(&mut self) {
         let steps = self.undo_steps();
@@ -475,7 +472,7 @@ impl App {
             Ex::Open(path) => {
                 let own = self.doc(id).and_then(|doc| doc.path.as_ref()?.parent());
                 let folder = self.root.as_deref().or(own).unwrap_or(".".as_ref());
-                let path = folder.join(path);
+                let path = viewer::clean(&folder.join(path));
                 self.open_file(path, None);
             }
             Ex::Format => self.format(),

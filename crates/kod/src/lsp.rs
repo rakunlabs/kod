@@ -484,7 +484,10 @@ impl App {
         // A newer question of the same kind makes the older one pointless.
         let kind = std::mem::discriminant(&purpose);
         self.lsp.pending.retain(|pending| {
-            let keep = std::mem::discriminant(&pending.purpose) != kind;
+            // Several files can wait to be saved until they are formatted.
+            let formats = matches!(pending.purpose, Purpose::Format { .. });
+            let other = formats && pending.doc != id;
+            let keep = other || std::mem::discriminant(&pending.purpose) != kind;
             if !keep && pending.server == server.id {
                 server.client.cancel(pending.id);
             }
@@ -737,8 +740,15 @@ fn bytes_of(
 }
 
 /// Makes `edits` as one undo step, and keeps the selection. Their ranges must not overlap.
+/// Edits at the same place are applied so that their texts are in the order of the list. Those
+/// that overlap have no meaning, so then nothing changes.
 fn apply_edits(edit: &mut TextEdit, mut edits: Vec<(Range<usize>, String)>) {
+    edits.reverse();
     edits.sort_by_key(|(range, _)| std::cmp::Reverse((range.start, range.end)));
+    let is_wrong = |pair: &[(Range<usize>, String)]| pair[1].0.end > pair[0].0.start;
+    if edits.windows(2).any(is_wrong) || edits.iter().any(|(range, _)| range.start > range.end) {
+        return;
+    }
     let mut ends = [edit.anchor, edit.focus];
     // An edit in a hidden part would go around it.
     edit.clear_concealed();
@@ -814,6 +824,15 @@ mod tests {
         edit.undo();
         assert_eq!(edit.text, "a\nfo\nz");
         edit.set_selection(2, 4);
+        let mut other = TextEdit::new("abc");
+        let at = |range, text: &str| (range, text.to_owned());
+        apply_edits(
+            &mut other,
+            vec![at(1..1, "X"), at(1..1, "Y"), at(1..2, "B")],
+        );
+        assert_eq!(other.text, "aXYBc");
+        apply_edits(&mut other, vec![at(0..3, ""), at(2..5, "")]);
+        assert_eq!(other.text, "aXYBc");
         apply_edits(&mut edit, vec![(0..0, "x\n".into())]);
         assert_eq!(edit.selected(), "fo");
     }

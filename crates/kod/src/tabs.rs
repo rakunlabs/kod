@@ -244,6 +244,10 @@ impl App {
 
     /// Saves the tabs that are being closed, one at a time, and closes those that are saved.
     pub fn continue_closing(&mut self, tx: &mut Tx) {
+        // A save that was running before may end while the question is open.
+        if self.prompt == Some(Prompt::CloseTabs) {
+            return;
+        }
         let mut unsaved = None;
         for id in std::mem::take(&mut self.closing) {
             let Some(doc) = self.doc(id) else { continue };

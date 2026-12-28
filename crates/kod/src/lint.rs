@@ -17,7 +17,16 @@ use crate::lsp::{Mark, Origin, word_at};
 /// What a shell says when there is no such command.
 const NOT_FOUND: i32 = 127;
 
-/// A linter and the file or folder it checks.
+/// Tells linters apart. Some have the same command, such as `npx`.
+pub fn key(linter: &Linter) -> String {
+    let args = linter.args.iter().map(String::as_str);
+    let words: Vec<_> = std::iter::once(linter.command.as_str())
+        .chain(args)
+        .collect();
+    words.join(" ")
+}
+
+/// The [`key`] of a linter and the file or folder it checks.
 type Job = (String, PathBuf);
 
 #[derive(Default)]
@@ -25,7 +34,7 @@ pub struct Linters {
     running: HashSet<Job>,
     /// To run once more, because a file was saved in the meantime.
     again: HashMap<Job, DocId>,
-    /// Why linters have failed, by command.
+    /// Why linters have failed, by their [`key`].
     pub failed: HashMap<String, String>,
 }
 
@@ -85,11 +94,12 @@ impl App {
             if let Some(doc) = self.doc_mut(id) {
                 doc.linted = doc.stamp;
             }
-            self.lint(id);
+            self.lint(id, None);
         }
     }
 
-    fn lint(&mut self, id: DocId) {
+    /// `only` leaves out all other jobs.
+    fn lint(&mut self, id: DocId, only: Option<&Job>) {
         let Some(doc) = self.docs.iter().find(|doc| doc.id == id) else {
             return;
         };
@@ -104,7 +114,10 @@ impl App {
                 let mut args = linter.args.iter();
                 args.any(|arg| arg.contains("${fileDir}"))
             });
-            let job = (linter.command.clone(), folder.unwrap_or(file).to_owned());
+            let job = (key(linter), folder.unwrap_or(file).to_owned());
+            if only.is_some_and(|only| *only != job) {
+                continue;
+            }
             if self.linters.running.contains(&job) {
                 self.linters.again.insert(job, id);
                 continue;
@@ -139,10 +152,11 @@ impl App {
             result,
         } = report;
         self.linters.running.remove(&job);
-        let command = job.0.clone();
         if let Some(id) = self.linters.again.remove(&job) {
-            self.lint(id);
+            // The others may run now, and asking them again as well would never end.
+            self.lint(id, Some(&job));
         }
+        let command = job.0;
         self.linters.failed.remove(&command);
         let found = match result {
             Ok(found) if self.config.settings.lint => found.unwrap_or_default(),

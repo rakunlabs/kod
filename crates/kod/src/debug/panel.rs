@@ -205,7 +205,7 @@ fn calls(session: &Session, k: &Kit) -> El {
                 Color::TRANSPARENT
             })
             .hover(k.c.hover)
-            .on_press(move |app: &mut App, tx: &mut Tx| app.select_frame(index, tx))
+            .on_press(move |app: &mut App, _: &mut Tx| app.select_frame(index))
             .child(
                 text(frame.name.clone())
                     .font(k.ty.small)

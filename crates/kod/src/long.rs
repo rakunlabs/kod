@@ -140,7 +140,9 @@ impl Doc {
         let width = rune::text::advance("0", style);
         let line = self.line_at(byte);
         let drawn = self.drawn(self.line(line));
-        let before = &self.edit.text[drawn.start..byte.clamp(drawn.start, drawn.end)];
+        // A mark of a linter can be inside of a character after an edit.
+        let end = byte.clamp(drawn.start, drawn.end);
+        let before = &self.edit.text[drawn.start..self.edit.text.floor_char_boundary(end)];
         let columns = before.chars().fold(0, |at, char| match char {
             '\t' => (at / TAB + 1) * TAB,
             _ => at + 1,

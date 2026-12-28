@@ -1,6 +1,7 @@
 //! The choices in the status bar: indentation, line endings and zoom.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use kod_core::command::Command;
@@ -59,16 +60,28 @@ impl StatusMenus {
     }
 }
 
-fn read_state(file: &Path) -> Map<String, Value> {
-    let state = fs::read(file).ok();
-    let state = state.and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    state.unwrap_or_default()
+fn read_state(file: &Path) -> io::Result<Map<String, Value>> {
+    match fs::read(file) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_state(file: &Path, state: Map<String, Value>) -> io::Result<()> {
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    // In one step, as another window may read it now.
+    let new = file.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&new, Value::Object(state).to_string())?;
+    fs::rename(new, file)
 }
 
 impl App {
     /// Reads what was kept from the last time, and keeps later changes in the same file.
     pub fn load_state(&mut self, file: PathBuf) {
-        let state = read_state(&file);
+        let state = read_state(&file).unwrap_or_default();
         if let Some(zoom) = state.get("zoom").and_then(Value::as_u64) {
             let zoom = u16::try_from(zoom).unwrap_or(ZOOM_MAX);
             self.zoom.percent = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
@@ -88,12 +101,16 @@ impl App {
 
     /// Keeps one value for the next start.
     pub fn save_state(&mut self, name: &str, value: Value) {
+        self.change_state(name, |old| *old = value);
+    }
+
+    /// Changes one of the kept values. Another window may have changed it, or the others.
+    pub fn change_state(&mut self, name: &str, change: impl FnOnce(&mut Value)) {
         let Some(file) = &self.state_file else { return };
-        // Another window may have changed the other values.
-        let mut state = read_state(file);
-        state.insert(name.to_owned(), value);
-        let dir = file.parent().map_or(Ok(()), fs::create_dir_all);
-        let saved = dir.and_then(|()| fs::write(file, Value::Object(state).to_string()));
+        let saved = read_state(file).and_then(|mut state| {
+            change(state.entry(name).or_insert(Value::Null));
+            write_state(file, state)
+        });
         if let Err(e) = saved {
             self.notice = Some(format!("Could not write {}: {e}", file.display()));
         }

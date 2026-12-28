@@ -252,6 +252,11 @@ impl App {
         true
     }
 
+    /// As [`Self::sync_find`], but only while the matches are shown.
+    pub fn sync_shown_find(&mut self) -> bool {
+        self.find.open && self.sync_find()
+    }
+
     /// The index of the match that is selected in the document.
     pub fn current_match(&self) -> Option<usize> {
         let (start, end) = self.active_doc()?.edit.range();

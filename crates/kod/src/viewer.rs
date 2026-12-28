@@ -236,8 +236,11 @@ fn beside(path: &Path, link: &str) -> Option<PathBuf> {
         return None;
     }
     let link = link.replace("%20", " ");
-    let joined = path.parent()?.join(link);
-    // Without `..`, so that a file that is open already is found.
+    Some(clean(&path.parent()?.join(link)))
+}
+
+/// A path without `..`, so that a file that is open already is found.
+pub fn clean(joined: &Path) -> PathBuf {
     let mut clean = PathBuf::new();
     for part in joined.components() {
         match part {
@@ -248,7 +251,7 @@ fn beside(path: &Path, link: &str) -> Option<PathBuf> {
             part => clean.push(part),
         }
     }
-    Some(clean)
+    clean
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {

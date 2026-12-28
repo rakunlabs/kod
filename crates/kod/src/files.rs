@@ -12,7 +12,8 @@ use rune::{
 };
 use rune_kit::{FileNode, Kit, TreeRow};
 
-use crate::app::{App, Message, Prompt};
+use crate::app::{App, DocId, Message, Prompt};
+use crate::scm::Side;
 use crate::tabs::{ContextMenu, Target};
 
 /// The key of the tree.
@@ -121,6 +122,14 @@ impl App {
         if !self.can_run_files(command) {
             return;
         }
+        if matches!(
+            command,
+            Command::NewFileHere | Command::NewFolder | Command::RenameFile
+        ) {
+            // The name is typed in the tree.
+            self.scm.side = Side::Files;
+            self.sidebar.set_open(true);
+        }
         match command {
             Command::NewFileHere => self.start_new(false),
             Command::NewFolder => self.start_new(true),
@@ -195,7 +204,6 @@ impl App {
 
     /// Adds a row to the tree to type the name in.
     fn start_new(&mut self, dir: bool) {
-        self.sidebar.set_open(true);
         let folder = self.folder();
         let id = if folder.is_empty() {
             NEW.to_owned()
@@ -308,7 +316,7 @@ impl App {
         });
     }
 
-    pub fn files_done(&mut self, changes: Changes, tx: &mut Tx) {
+    pub fn files_done(&mut self, changes: Changes) {
         for (from, to) in changes.moved {
             self.path_moved(&from, &to);
             self.file_ops.select.push(to);
@@ -317,7 +325,7 @@ impl App {
         if !changes.errors.is_empty() {
             self.notice = Some(changes.errors.join("\n"));
         }
-        self.close_gone(tx);
+        self.close_gone();
         if let Some(path) = changes.open {
             self.open_file(path, None);
         }
@@ -336,6 +344,12 @@ impl App {
         }
         for (id, path) in moved {
             self.set_path(id, path);
+        }
+        for doc in &mut self.docs {
+            let project = doc.project.as_deref();
+            if let Some(project) = project.and_then(|project| moved_path(project, from, to)) {
+                doc.project = Some(project);
+            }
         }
         self.debug.breakpoints.moved(from, to);
         self.keep_breakpoints();
@@ -377,8 +391,8 @@ impl App {
             });
         }
         let all = paths.clone();
-        let sent = tx.trash_paths(&paths, move |app: &mut App, result, tx| {
-            app.close_gone(tx);
+        let sent = tx.trash_paths(&paths, move |app: &mut App, result, _| {
+            app.close_gone();
             app.refresh_files();
             if let Err(e) = result {
                 app.trash_failed(all, e);
@@ -402,15 +416,25 @@ impl App {
     }
 
     /// Closes the files that are gone, except those with changes.
-    fn close_gone(&mut self, tx: &mut Tx) {
-        let docs = self.docs.iter().filter(|doc| {
-            // A new file is not on the disk yet.
-            let was_there = doc.stamp.is_some() || doc.viewer.is_some();
-            let path = doc.path.as_ref().filter(|_| was_there);
-            !doc.dirty && !doc.is_saving() && path.is_some_and(|path| !path.exists())
+    fn close_gone(&mut self) {
+        // A new file is not on the disk yet.
+        let there = self.docs.iter();
+        let there = there.filter(|doc| doc.stamp.is_some() || doc.viewer.is_some());
+        let mut open: Vec<_> = there
+            .filter_map(|doc| Some((doc.id, doc.path.clone()?)))
+            .collect();
+        self.spawn(move || {
+            open.retain(|(_, path)| !path.exists());
+            Message::Gone(open)
         });
-        for id in docs.map(|doc| doc.id).collect::<Vec<_>>() {
-            self.remove(id, tx);
+    }
+
+    pub fn close_these(&mut self, gone: Vec<(DocId, PathBuf)>, tx: &mut Tx) {
+        for (id, path) in gone {
+            let doc = self.doc(id).filter(|doc| doc.path.as_ref() == Some(&path));
+            if doc.is_some_and(|doc| !doc.dirty && !doc.is_saving()) {
+                self.remove(id, tx);
+            }
         }
     }
 

@@ -6,6 +6,7 @@ mod panel;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use kod_core::command::Command;
@@ -127,6 +128,15 @@ pub struct Session {
     pending: HashMap<RequestId, Purpose>,
 }
 
+/// A call whose file is there.
+pub struct FoundFrame {
+    index: usize,
+    /// The debugger's number for the call.
+    id: i64,
+    path: PathBuf,
+    line: usize,
+}
+
 /// What has to be known before the debugger starts.
 pub struct Prepared {
     debugger: Debugger,
@@ -206,11 +216,16 @@ impl Session {
         }
     }
 
-    /// The file and line of a call, if the file is there.
-    fn place(&self, index: usize) -> Option<(PathBuf, usize)> {
-        let (path, line) = self.frames.get(index)?.place.as_ref()?;
-        let path = self.paths.from_program(path);
-        path.is_file().then_some((path, *line))
+    /// The file and line of a call. The file may not be here.
+    fn place(&self, index: usize) -> Option<FoundFrame> {
+        let frame = self.frames.get(index)?;
+        let (path, line) = frame.place.as_ref()?;
+        Some(FoundFrame {
+            index,
+            id: frame.id,
+            path: self.paths.from_program(path),
+            line: *line,
+        })
     }
 
     /// The line where the program is, if it is in this file. Also whether that is the last call.
@@ -454,7 +469,7 @@ impl App {
 
     /// Starts what was waiting for files to be saved. Returns whether something changed.
     pub fn sync_debug(&mut self) -> bool {
-        let moved = self.sync_breakpoints();
+        let moved = self.sync_breakpoints(false);
         let waiting = self.debug.waiting.as_ref();
         let Some(saved) = waiting.and_then(|target| self.is_saved(&target.project)) else {
             return moved;
@@ -598,7 +613,7 @@ impl App {
         }
     }
 
-    pub fn on_debugger(&mut self, id: SessionId, event: Event, tx: &mut Tx) {
+    pub fn on_debugger(&mut self, id: SessionId, event: Event) {
         let debug = &mut self.debug;
         let Some(session) = debug.session.as_mut().filter(|session| session.id == id) else {
             return;
@@ -607,7 +622,7 @@ impl App {
             Event::Happened { name, body } => self.happened(&name, &body),
             Event::Response { id, result } => {
                 if let Some(purpose) = session.pending.remove(&id) {
-                    self.debugger_answered(purpose, result, tx);
+                    self.debugger_answered(purpose, result);
                 }
             }
             Event::Ended { reason } => {
@@ -700,7 +715,7 @@ impl App {
         }
     }
 
-    fn debugger_answered(&mut self, purpose: Purpose, result: Result<Value, String>, tx: &mut Tx) {
+    fn debugger_answered(&mut self, purpose: Purpose, result: Result<Value, String>) {
         let Some(session) = &mut self.debug.session else {
             return;
         };
@@ -720,9 +735,8 @@ impl App {
             Purpose::Stack => {
                 session.frames = kod_dap::frames(&body);
                 // The program may have stopped in code that is not here, such as a library.
-                let count = session.frames.len();
-                let first = (0..count).find(|&index| session.place(index).is_some());
-                self.select_frame(first.unwrap_or(0), tx);
+                session.show_frame(0);
+                self.find_frame(0..usize::MAX);
             }
             Purpose::Scopes => {
                 session.scopes = kod_dap::scopes(&body);
@@ -773,14 +787,43 @@ impl App {
     }
 
     /// Shows a call: its line and its variables.
-    pub fn select_frame(&mut self, index: usize, tx: &mut Tx) {
+    pub fn select_frame(&mut self, index: usize) {
         let Some(session) = &mut self.debug.session else {
             return;
         };
         session.show_frame(index);
-        if let Some((path, line)) = session.place(index) {
-            self.go_to(path, Some(Place::new(line, 0..0)), tx);
+        self.find_frame(index..index + 1);
+    }
+
+    /// Looks for the first of these calls whose file is there.
+    fn find_frame(&mut self, calls: Range<usize>) {
+        let Some(session) = &self.debug.session else {
+            return;
+        };
+        let calls = calls.start..calls.end.min(session.frames.len());
+        let places: Vec<_> = calls.filter_map(|index| session.place(index)).collect();
+        let session = session.id;
+        self.spawn(move || Message::FrameFound {
+            session,
+            found: places.into_iter().find(|place| place.path.is_file()),
+        });
+    }
+
+    pub fn frame_found(&mut self, id: SessionId, found: Option<FoundFrame>, tx: &mut Tx) {
+        let session = self.debug.session.as_mut();
+        let session = session.filter(|session| session.id == id && session.stopped().is_some());
+        let (Some(session), Some(found)) = (session, found) else {
+            return;
+        };
+        // The program may have gone on since.
+        let known = session.frames.get(found.index);
+        if known.is_none_or(|frame| frame.id != found.id) {
+            return;
         }
+        if session.frame != found.index {
+            session.show_frame(found.index);
+        }
+        self.go_to(found.path, Some(Place::new(found.line, 0..0)), tx);
     }
 
     fn toggle_variable(&mut self, path: Vec<String>) {

@@ -267,6 +267,7 @@ fn finds_text_and_steps_through_the_matches() {
         rt.state.docs[0].edit.text, "one two\nOne\nx\n",
         "the editor has the focus again"
     );
+    press(&mut rt, Key::Function(3), Mods::NONE);
     assert_eq!(rt.state.find.matches, [0..3, 8..11], "matches follow edits");
 }
 
@@ -2142,7 +2143,9 @@ fn changes_a_language_in_the_settings() {
     let packs = dir.path().join("packs");
     let path = dir.path().join("go.mod");
     fs::write(&path, "module a // x\n").unwrap();
-    let mut rt = start(App::new(vec![path], Some(&packs)));
+    let mut app = App::new(vec![path], Some(&packs));
+    app.trust.folders.push("/".into());
+    let mut rt = start(app);
     wait(&mut rt, "the file", |app| app.active.is_some());
     let language = |rt: &Runtime<App>| rt.state.docs[0].language.clone().unwrap();
     assert_eq!(language(&rt).name, "Go Module");
@@ -2759,4 +2762,77 @@ fn git_answers_for_the_folder_that_is_open() {
     });
     assert_eq!(rt.state.scm.message.text, "Two");
     assert_eq!(rt.state.notice, None);
+}
+
+#[test]
+fn a_running_save_does_not_answer_a_question() {
+    use kod_core::command::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["a.txt", "b.txt"].map(|name| dir.path().join(name));
+    for path in &paths {
+        fs::write(path, "old\n").unwrap();
+    }
+    let mut rt = open(&[&paths[0], &paths[1]]);
+    wait(&mut rt, "the files", |app| app.docs.len() == 2);
+    for doc in &mut rt.state.docs {
+        doc.set_text("new\n", 0);
+    }
+    let id = rt.state.docs[0].id;
+    rt.update(|app, tx| {
+        app.save(id, tx);
+        app.run(Command::CloseAllTabs, tx);
+    });
+    assert_eq!(rt.state.prompt, Some(Prompt::CloseTabs));
+    wait(&mut rt, "the save", |app| !app.docs[0].dirty);
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rt.state.docs.len(), 2);
+    click(&mut rt, "prompt-cancel");
+    let unsaved = &rt.state.docs[1].path.clone().unwrap();
+    assert_eq!(fs::read_to_string(unsaved).unwrap(), "old\n");
+}
+
+#[test]
+fn undoes_one_command_after_very_many() {
+    let (_dir, _path, mut rt) = open_file(&"ab\n".repeat(400));
+    rt.state.modes.set_style(kod_core::modal::Style::Vim);
+    rt.settle_all();
+    let id = rt.state.active.unwrap();
+    // Each `cwx` is two steps for the text, and one command.
+    for _ in 0..100 {
+        type_text(&mut rt, "cwx");
+        press(&mut rt, Key::Escape, Mods::NONE);
+        type_text(&mut rt, "j0");
+    }
+    let before = rt.state.doc(id).unwrap().edit.text.clone();
+    type_text(&mut rt, "x");
+    type_text(&mut rt, "u");
+    assert_eq!(rt.state.doc(id).unwrap().edit.text, before);
+}
+
+#[test]
+fn two_windows_keep_their_breakpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.json");
+    let paths = ["a.go", "b.go"].map(|name| dir.path().join(name));
+    let mut windows = paths.each_ref().map(|path| {
+        fs::write(path, "a\nb\n").unwrap();
+        let mut app = App::new(vec![path.clone()], None);
+        app.load_state(state.clone());
+        app.trust.folders.push("/".into());
+        let mut rt = start(app);
+        wait(&mut rt, "the file", |app| app.active.is_some());
+        rt
+    });
+    for rt in &mut windows {
+        let id = rt.state.active.unwrap();
+        rt.update(|app, _| app.toggle_breakpoint(id, 1));
+    }
+    let id = windows[0].state.active.unwrap();
+    windows[0].update(|app, tx| app.save(id, tx));
+    wait(&mut windows[0], "the save", |app| !app.docs[0].is_saving());
+    let kept = fs::read_to_string(&state).unwrap();
+    assert!(kept.contains("a.go") && kept.contains("b.go"), "{kept}");
 }

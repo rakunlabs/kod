@@ -29,6 +29,7 @@ use crate::files;
 use crate::find;
 use crate::git;
 use crate::guides;
+use crate::lint;
 use crate::long;
 use crate::lsp::{Show, What};
 use crate::menu;
@@ -1197,7 +1198,7 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         }
         let linters = doc.language.iter().flat_map(|language| &language.linter);
         for linter in linters {
-            if let Some(reason) = app.linters.failed.get(&linter.command) {
+            if let Some(reason) = app.linters.failed.get(&lint::key(linter)) {
                 let name = label(linter.command.clone()).color(k.c.warning.icon);
                 right = right.child(name.help(reason));
             }
@@ -1423,11 +1424,17 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
         }
     };
     let trust = prompt == Prompt::Trust;
+    // These can come while the user types, or can't be undone.
+    let careful = matches!(
+        prompt,
+        Prompt::Overwrite(_) | Prompt::Delete { permanent: true }
+    );
     let cancel = Button::new("Cancel")
         .variant(ButtonVariant::Ghost)
         .on_press(|app: &mut App, tx: &mut Tx| app.dismiss_prompt(tx))
         .build(k)
         .key("prompt-cancel");
+    let cancel = if careful { cancel.autofocus() } else { cancel };
     let actions = row()
         .w_full()
         .padding(16.0)
@@ -1445,14 +1452,14 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("prompt-discard")
         }))
-        .child(
-            Button::new(accept)
+        .child({
+            let accept = Button::new(accept)
                 .variant(ButtonVariant::Contrast)
                 .on_press(|app: &mut App, tx: &mut Tx| app.accept_prompt(tx))
                 .build(k)
-                .key("prompt-accept")
-                .autofocus(),
-        );
+                .key("prompt-accept");
+            if careful { accept } else { accept.autofocus() }
+        });
     Dialog::alert("prompt", title)
         .description(description)
         .width(440.0)

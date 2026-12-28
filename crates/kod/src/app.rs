@@ -29,7 +29,7 @@ use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 
 use crate::columns::Columns;
 use crate::conflicts::Conflicts;
-use crate::debug::{Debug, Prepared, SessionId};
+use crate::debug::{Debug, FoundFrame, Prepared, SessionId};
 use crate::files::{Changes, Files, TREE};
 use crate::find::{self, Find};
 use crate::git::{Base, Git};
@@ -49,7 +49,7 @@ use crate::peek::Peek;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::places::Places;
 use crate::rebase::Rebase;
-use crate::runs::{Job, Runnables};
+use crate::runs::{self, Job, Runnables};
 use crate::scm::{Scm, Side};
 use crate::scrolls::Scrolls;
 use crate::settings::{Appearance, AutoSave, Config, SettingsPage};
@@ -121,6 +121,10 @@ pub struct Doc {
     /// The steps to undo that belong to one command of Vim or Helix.
     pub commands: Vec<Range<usize>>,
     pub command_start: usize,
+    /// How many steps to undo the text has forgotten, as it only keeps the last ones.
+    forgotten: usize,
+    /// The number of the last step, and how many there were, when [`Self::changed`] last ran.
+    history: (u64, usize),
     /// Where the text differs from the version in git.
     pub changes: Rc<[Change]>,
     pub base: Base,
@@ -183,6 +187,11 @@ impl Doc {
         self.viewer.is_none() && language.is_some_and(|language| language.debugger.is_some())
     }
 
+    /// How many steps to undo there were, with those that are forgotten.
+    pub fn undo_steps(&self) -> usize {
+        self.forgotten + self.edit.history_len().0
+    }
+
     /// Looking through all of it for each letter that is typed would slow typing down.
     pub fn is_large(&self) -> bool {
         self.edit.text.len() > LARGE
@@ -209,6 +218,12 @@ impl Doc {
 
     /// Has to run after every edit. Returns how much longer the text is.
     pub fn changed(&mut self) -> isize {
+        let (id, count) = (self.edit.history_group_id(), self.edit.history_len().0);
+        let added = id.saturating_sub(self.history.0) as usize;
+        if added > 0 {
+            self.forgotten += (self.history.1 + added).saturating_sub(count);
+        }
+        self.history = (id, count);
         self.dirty = self.edit.text != self.saved || self.format != self.saved_format;
         self.temporary &= !self.dirty;
         self.mixed_endings = self.edit.text.contains("\r\n");
@@ -324,6 +339,18 @@ pub enum Message {
         id: DocId,
         revision: u64,
         found: Vec<Found>,
+    },
+    /// What can be run in a file, by the programs that its project has.
+    RunsKnown {
+        id: DocId,
+        finder: runs::Known,
+    },
+    /// Files that are open but not on the disk any more.
+    Gone(Vec<(DocId, PathBuf)>),
+    /// The first of some calls whose file is there.
+    FrameFound {
+        session: SessionId,
+        found: Option<FoundFrame>,
     },
     /// A job of git has ended.
     GitDone(Result<(), String>),
@@ -664,7 +691,7 @@ impl App {
                 Message::GitStatus { root, status } => self.git_status(root, status, tx),
                 Message::GitBase { id, path, text } => self.git_base(id, path, text),
                 Message::Prepared { session, result } => self.prepared(session, result, tx),
-                Message::Debugger { session, event } => self.on_debugger(session, event, tx),
+                Message::Debugger { session, event } => self.on_debugger(session, event),
                 Message::Terminal { id, event } => self.on_terminal(id, event, tx),
                 Message::CommandRan => self.refresh_files(),
                 Message::AutoSave { id, version } => self.auto_save(id, version),
@@ -675,7 +702,7 @@ impl App {
                 }
                 Message::FontsListed(names) => self.fonts_listed(names),
                 Message::HoverRested { generation } => self.hover_rested(generation),
-                Message::FilesDone(done) => self.files_done(done, tx),
+                Message::FilesDone(done) => self.files_done(done),
                 Message::Linted(report) => self.linted(report),
                 Message::Places {
                     doc,
@@ -700,6 +727,9 @@ impl App {
                     revision,
                     found,
                 } => self.runs_found(id, revision, found),
+                Message::RunsKnown { id, finder } => self.runs_known(id, finder),
+                Message::Gone(gone) => self.close_these(gone, tx),
+                Message::FrameFound { session, found } => self.frame_found(session, found, tx),
                 Message::GitDone(result) => self.git_done(result, tx),
                 Message::RebasePlanned(plan) => self.rebase_planned(plan, tx),
                 Message::Reread { id, result } => self.reread(id, result),
@@ -740,7 +770,7 @@ impl App {
         self.sync_covered(tx);
         changed |= self.sync_columns();
         changed |= self.sync_typing();
-        changed |= self.sync_find();
+        changed |= self.sync_shown_find();
         changed |= self.sync_peek();
         changed |= self.sync_conflicts(tx);
         self.sync_rest();
@@ -754,7 +784,9 @@ impl App {
 
     pub fn on_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.prompt.is_some() {
-            return false;
+            // This one can come while the user types, and a space would press its button.
+            let types = matches!(&event.key, Key::Text(text) if text == " ");
+            return types && !tx.text_focused() && self.prompt == Some(Prompt::Trust);
         }
         let found = self
             .keys
@@ -1154,6 +1186,7 @@ impl App {
             && files.contains(cursor)
         {
             files.select(cursor);
+            files.set_selected(cursor, self.files.is_selected(cursor));
         }
         for id in self.files.selected() {
             files.set_selected(id, true);
@@ -1241,6 +1274,10 @@ impl App {
             }
             return;
         }
+        if matches!(&result, Ok(loaded) if loaded.stamp.is_none()) && self.place_is_gone(&path, tx)
+        {
+            return;
+        }
         match result {
             Ok(loaded) => {
                 let id = self.add_doc(Some(path), Some(project), loaded);
@@ -1290,6 +1327,8 @@ impl App {
             steps: Steps::default(),
             commands: Vec::new(),
             command_start: 0,
+            forgotten: 0,
+            history: (0, 0),
             changes: Rc::new([]),
             base: Base::default(),
             minimap: Minimap::default(),
@@ -1731,6 +1770,7 @@ impl App {
         let save_again = std::mem::take(&mut doc.save_again) && doc.dirty;
         let close = doc.close_after_save && !doc.dirty;
         self.tell_saved(id);
+        self.sync_breakpoints(true);
         self.keep_breakpoints();
         let path = self.doc(id).and_then(|doc| doc.path.as_ref());
         if path.is_some() && path == self.config.file().as_ref() {

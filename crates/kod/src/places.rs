@@ -1,6 +1,6 @@
 //! Where the caret has been, to go back and forward through.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rune::Tx;
 
@@ -31,8 +31,8 @@ pub struct Places {
     forward: Vec<Spot>,
     /// Where the caret was last seen, and the revision of the text then.
     last: Option<(Spot, u64)>,
-    /// A file that is being opened to go back or forward to.
-    opening: Option<PathBuf>,
+    /// A file that is being opened to go back or forward to, and whether it is back.
+    opening: Option<(PathBuf, bool)>,
 }
 
 impl Places {
@@ -49,12 +49,12 @@ impl Places {
 impl App {
     fn spot(&self) -> Option<(Spot, u64)> {
         let doc = self.active_doc()?;
-        let line = doc.edit.line_of_byte(doc.edit.focus);
+        let line = doc.line_at(doc.edit.focus);
         let spot = Spot {
             doc: doc.id,
             path: doc.path.clone(),
             line,
-            column: doc.edit.focus - doc.edit.line_range(line).start,
+            column: doc.edit.focus - doc.line(line).start,
         };
         Some((spot, doc.edit.content_revision()))
     }
@@ -73,7 +73,7 @@ impl App {
                 }
             } else {
                 let opened = places.opening.take();
-                if opened.is_none() || opened != spot.path {
+                if opened.is_none() || opened.map(|(path, _)| path) != spot.path {
                     places.push(last);
                 }
             }
@@ -91,6 +91,24 @@ impl App {
     pub fn can_go(&self, back: bool) -> bool {
         let places = &self.places;
         !if back { &places.back } else { &places.forward }.is_empty()
+    }
+
+    /// Goes on to the next place if the file of this one was deleted.
+    pub fn place_is_gone(&mut self, path: &Path, tx: &mut Tx) -> bool {
+        let opening = self.places.opening.take_if(|(own, _)| own == path);
+        let Some((_, back)) = opening else {
+            return false;
+        };
+        self.glances.remove(path);
+        // The place that this has left is still the one to come back to.
+        let to = if back {
+            &mut self.places.forward
+        } else {
+            &mut self.places.back
+        };
+        to.pop();
+        self.go_through_places(back, tx);
+        true
     }
 
     pub fn go_through_places(&mut self, back: bool, tx: &mut Tx) {
@@ -111,7 +129,7 @@ impl App {
             let is_same = |path: &Option<PathBuf>| path.is_some() && *path == spot.path;
             let open = docs.find(|doc| doc.id == spot.doc || is_same(&doc.path));
             let open = open.map(|doc| doc.id);
-            let file = spot.path.filter(|path| open.is_some() || path.is_file());
+            let file = spot.path;
             // A new file that was closed is gone.
             if open.is_none() && file.is_none() {
                 continue;
@@ -131,7 +149,7 @@ impl App {
                     self.places.last = self.spot();
                 }
                 (None, Some(path)) => {
-                    self.places.opening = Some(path.clone());
+                    self.places.opening = Some((path.clone(), back));
                     self.glance_at(path, place);
                 }
                 (None, None) => {}

@@ -22,11 +22,16 @@ const GAP: f32 = 24.0;
 /// The width of the buttons with the space around them.
 pub const ROOM: f32 = 170.0;
 
+/// For the path that the document had: how to run what is found.
+pub type Known = (PathBuf, Vec<Run>, Arc<Finder>);
+
 /// What can be run in a document.
 #[derive(Default)]
 pub struct Runnables {
     /// For the path that the document had.
-    finder: Option<(PathBuf, Vec<Run>, Arc<Finder>)>,
+    finder: Option<Known>,
+    /// The path that this was asked for.
+    asked: Option<PathBuf>,
     revision: Option<u64>,
     found: Vec<Found>,
 }
@@ -101,14 +106,25 @@ impl App {
             return false;
         }
         if !same_file {
-            let runs = language.run.iter();
-            let runs = runs
-                .filter(|run| !run.command.contains('/') || project.join(&run.command).exists());
-            let runs: Vec<_> = runs.cloned().collect();
-            let patterns = runs.iter().map(|run| (&*run.pattern, run.files.as_deref()));
-            let name = path.display().to_string().replace('\\', "/");
-            let finder = Finder::new(patterns, &name);
-            doc.runs.finder = Some((path.clone(), runs, Arc::new(finder)));
+            if doc.runs.asked.as_ref() == Some(path) {
+                return false;
+            }
+            let (path, project, mut runs) = (path.clone(), project.clone(), language.run.clone());
+            doc.runs.asked = Some(path.clone());
+            let id = doc.id;
+            self.spawn(move || {
+                runs.retain(|run| {
+                    !run.command.contains('/') || project.join(&run.command).exists()
+                });
+                let patterns = runs.iter().map(|run| (&*run.pattern, run.files.as_deref()));
+                let name = path.display().to_string().replace('\\', "/");
+                let finder = Finder::new(patterns, &name);
+                Message::RunsKnown {
+                    id,
+                    finder: (path, runs, Arc::new(finder)),
+                }
+            });
+            return false;
         }
         if doc.is_large()
             && doc.edit.text.len() <= MAX_BYTES
@@ -129,6 +145,15 @@ impl App {
         };
         doc.runs.revision = Some(revision);
         doc.runs.set(found)
+    }
+
+    pub fn runs_known(&mut self, id: DocId, known: Known) {
+        if let Some(doc) = self.doc_mut(id)
+            && doc.runs.asked.as_ref() == Some(&known.0)
+        {
+            doc.runs.finder = Some(known);
+            doc.runs.revision = None;
+        }
     }
 
     pub fn runs_found(&mut self, id: DocId, revision: u64, found: Vec<Found>) {

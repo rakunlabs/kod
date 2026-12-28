@@ -1,0 +1,83 @@
+//! Which folders may run code. Language servers and git can run what a folder contains, such as
+//! build scripts or programs in its git settings, so they only start in folders the user trusts.
+
+use std::path::{Component, Path, PathBuf};
+
+use rune::Tx;
+
+use crate::app::{App, Doc, Prompt};
+
+#[derive(Default)]
+pub struct Trust {
+    /// Trusted, with everything in them.
+    pub folders: Vec<PathBuf>,
+    /// Not trusted, until kod is closed.
+    declined: Vec<PathBuf>,
+    /// The folder that [`Prompt::Trust`] is about.
+    pub asking: Option<PathBuf>,
+}
+
+impl App {
+    pub fn is_trusted(&self, path: &Path) -> bool {
+        // `a/../b` starts with `a`, but isn't in it.
+        if path.components().any(|part| part == Component::ParentDir) {
+            return false;
+        }
+        let own = self.config.dir().into_iter();
+        let mut trusted = own.chain(self.trust.folders.iter().map(PathBuf::as_path));
+        trusted.any(|folder| path.starts_with(folder))
+    }
+
+    /// The folder that would run code if it was trusted.
+    pub fn restricted(&self) -> Option<&Path> {
+        let runs_code = |doc: &&Doc| {
+            let language = doc.language.as_ref();
+            language.is_some_and(|language| !language.lsp.is_empty())
+        };
+        let doc = self.active_doc().filter(runs_code);
+        let project = doc.and_then(|doc| doc.project.as_deref());
+        let folders = self.root.as_deref().into_iter().chain(project);
+        folders.into_iter().find(|folder| !self.is_trusted(folder))
+    }
+
+    /// Asks about a folder that was not asked about before.
+    pub fn sync_trust(&mut self) -> bool {
+        if self.prompt.is_some() || self.picker.is_some() {
+            return false;
+        }
+        let folder = self.restricted().map(Path::to_owned);
+        match folder.filter(|folder| !self.trust.declined.contains(folder)) {
+            Some(folder) => {
+                self.trust.asking = Some(folder);
+                self.prompt = Some(Prompt::Trust);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Asks again, even if the answer was no.
+    pub fn ask_trust(&mut self) {
+        self.trust.asking = self.restricted().map(Path::to_owned);
+        if self.trust.asking.is_some() {
+            self.prompt = Some(Prompt::Trust);
+        }
+    }
+
+    pub fn answer_trust(&mut self, trusted: bool, tx: &mut Tx) {
+        let Some(folder) = self.trust.asking.take() else {
+            return;
+        };
+        if trusted {
+            self.trust.folders.push(folder);
+            let folders = self.trust.folders.iter();
+            let folders: Vec<_> = folders.map(|folder| folder.to_string_lossy()).collect();
+            self.save_state("trusted", folders.into());
+            self.refresh_git();
+            self.sync_servers();
+        } else if !self.trust.declined.contains(&folder) {
+            self.trust.declined.push(folder);
+        }
+        self.focus_editor(tx);
+    }
+}

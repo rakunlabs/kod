@@ -659,6 +659,15 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some(distro) = place.and_then(wsl::distro) {
         left = left.child(label(format!("WSL: {distro}")).color(k.c.text_accent));
     }
+    if app.restricted().is_some() {
+        let restricted = label("Restricted".into())
+            .color(k.c.warning.fg)
+            .key("restricted")
+            .role("button")
+            .help("Git and language servers are off. Click to trust the folder.")
+            .on_press(|app: &mut App| app.ask_trust());
+        left = left.child(restricted);
+    }
     if !app.git.head.is_empty() {
         left = left.child(label(app.git.head.clone()).key("branch").help("Git branch"));
     }
@@ -741,7 +750,7 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
     let (title, description, discard, accept) = match prompt {
         Prompt::CloseTab(id) => (
             format!("Save changes to {}?", name(id)),
-            "Your changes will be lost if you don't save them.",
+            "Your changes will be lost if you don't save them.".into(),
             "Don't Save",
             "Save",
         ),
@@ -754,33 +763,50 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
             };
             (
                 format!("Save changes to {files}?"),
-                "Your changes will be lost if you don't save them.",
+                "Your changes will be lost if you don't save them.".into(),
                 "Don't Save",
                 "Save All",
             )
         }
         Prompt::Overwrite(id) => (
             format!("{} changed on disk", name(id)),
-            "Another program changed the file since you opened it.",
+            "Another program changed the file since you opened it.".into(),
             "Reload From Disk",
             "Overwrite",
         ),
+        Prompt::Trust => {
+            let folder = app.trust.asking.as_deref().unwrap_or(Path::new(""));
+            (
+                format!("Do you trust the files in {}?", folder_name(folder)),
+                format!(
+                    "{}\n\nGit and language servers can run code from this folder, such as build \
+                     scripts. If you don't trust it, you can still read and edit the files.",
+                    folder.display()
+                ),
+                "Don't Trust",
+                "Trust",
+            )
+        }
     };
+    let trust = prompt == Prompt::Trust;
+    let cancel = Button::new("Cancel")
+        .variant(ButtonVariant::Ghost)
+        .on_press(|app: &mut App, tx: &mut Tx| app.dismiss_prompt(tx))
+        .build(k)
+        .key("prompt-cancel");
     let actions = row()
         .w_full()
         .padding(16.0)
         .gap(8.0)
         .justify_end()
-        .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|app: &mut App, tx: &mut Tx| app.dismiss_prompt(tx))
-                .build(k)
-                .key("prompt-cancel"),
-        )
+        .children((!trust).then_some(cancel))
         .child(
             Button::new(discard)
-                .variant(ButtonVariant::Danger)
+                .variant(if trust {
+                    ButtonVariant::Neutral
+                } else {
+                    ButtonVariant::Danger
+                })
                 .on_press(|app: &mut App, tx: &mut Tx| app.discard_prompt(tx))
                 .build(k)
                 .key("prompt-discard"),

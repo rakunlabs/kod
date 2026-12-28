@@ -15,6 +15,7 @@ mod status;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod trust;
 mod view;
 mod viewer;
 

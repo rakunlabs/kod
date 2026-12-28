@@ -1,14 +1,14 @@
 //! The choices in the status bar: indentation, line endings and zoom.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use kod_core::command::Command;
 use kod_core::text::convert_indent;
 use kod_lang::{Indent, IndentStyle};
 use rune::{El, Tx, WheelEvent};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, MenuState, Placement};
-use serde_json::json;
+use serde_json::{Map, Value};
 
 use crate::app::{App, Doc, editor_key};
 use crate::view::shortcut;
@@ -24,8 +24,6 @@ pub struct Zoom {
     pub percent: u16,
     /// Wheel movement that did not add up to a step yet.
     wheel: f32,
-    /// Where the zoom is kept for the next start.
-    file: Option<PathBuf>,
 }
 
 impl Default for Zoom {
@@ -33,7 +31,6 @@ impl Default for Zoom {
         Self {
             percent: 100,
             wheel: 0.0,
-            file: None,
         }
     }
 }
@@ -61,31 +58,45 @@ impl StatusMenus {
     }
 }
 
+fn read_state(file: &Path) -> Map<String, Value> {
+    let state = fs::read(file).ok();
+    let state = state.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    state.unwrap_or_default()
+}
+
 impl App {
     /// Reads what was kept from the last time, and keeps later changes in the same file.
     pub fn load_state(&mut self, file: PathBuf) {
-        let state = fs::read(&file).ok();
-        let state =
-            state.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-        if let Some(zoom) = state.and_then(|state| state["zoom"].as_u64()) {
+        let state = read_state(&file);
+        if let Some(zoom) = state.get("zoom").and_then(Value::as_u64) {
             let zoom = u16::try_from(zoom).unwrap_or(ZOOM_MAX);
             self.zoom.percent = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
         }
-        self.zoom.file = Some(file);
+        if let Some(folders) = state.get("trusted").and_then(Value::as_array) {
+            let folders = folders.iter().filter_map(Value::as_str);
+            self.trust.folders = folders.map(PathBuf::from).collect();
+        }
+        self.state_file = Some(file);
+    }
+
+    /// Keeps one value for the next start.
+    pub fn save_state(&mut self, name: &str, value: Value) {
+        let Some(file) = &self.state_file else { return };
+        // Another window may have changed the other values.
+        let mut state = read_state(file);
+        state.insert(name.to_owned(), value);
+        let dir = file.parent().map_or(Ok(()), fs::create_dir_all);
+        let saved = dir.and_then(|()| fs::write(file, Value::Object(state).to_string()));
+        if let Err(e) = saved {
+            self.notice = Some(format!("Could not write {}: {e}", file.display()));
+        }
     }
 
     pub fn set_zoom(&mut self, percent: u16) {
         let percent = percent.clamp(ZOOM_MIN, ZOOM_MAX);
-        if percent == self.zoom.percent {
-            return;
-        }
-        self.zoom.percent = percent;
-        if let Some(file) = &self.zoom.file {
-            let dir = file.parent().map_or(Ok(()), fs::create_dir_all);
-            let saved = dir.and_then(|()| fs::write(file, json!({ "zoom": percent }).to_string()));
-            if let Err(e) = saved {
-                self.notice = Some(format!("Could not save the zoom: {e}"));
-            }
+        if percent != self.zoom.percent {
+            self.zoom.percent = percent;
+            self.save_state("zoom", percent.into());
         }
     }
 

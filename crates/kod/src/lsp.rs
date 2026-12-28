@@ -170,6 +170,9 @@ impl App {
             let (Some(language), Some(root)) = (&doc.language, &doc.project) else {
                 continue;
             };
+            if !self.is_trusted(root) {
+                continue;
+            }
             for tool in &language.lsp {
                 let wanted = (tool, root);
                 let known = self

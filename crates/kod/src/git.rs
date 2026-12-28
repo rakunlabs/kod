@@ -37,7 +37,7 @@ impl App {
         for id in ids {
             self.load_base(id);
         }
-        let Some(root) = self.root.clone() else {
+        let Some(root) = self.root.clone().filter(|root| self.is_trusted(root)) else {
             return;
         };
         if self.git.running {
@@ -64,7 +64,8 @@ impl App {
     }
 
     pub fn load_base(&mut self, id: DocId) {
-        if let Some(path) = self.doc(id).and_then(|doc| doc.path.clone()) {
+        let path = self.doc(id).and_then(|doc| doc.path.clone());
+        if let Some(path) = path.filter(|path| self.is_trusted(path)) {
             self.spawn(move || Message::GitBase {
                 id,
                 text: git::base(&path),

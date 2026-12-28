@@ -75,6 +75,7 @@ commands! {
     RestartServers, "lsp.restart", "Restart Language Servers", [];
     ToggleComment, "edit.toggle_comment", "Toggle Comment", ["mod+/"];
     ToggleSidebar, "view.toggle_sidebar", "Toggle Sidebar", ["mod+b"];
+    TrustFolder, "workspace.trust", "Trust This Folder", [];
     RefreshFiles, "workspace.refresh", "Refresh File Tree", ["f5"];
     ChooseTheme, "view.theme", "Choose Theme", [];
     SwitchAppearance, "view.appearance", "Switch Light and Dark", [];

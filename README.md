@@ -123,7 +123,7 @@ The status bar shows the server's name. If it is yellow, the server isn't runnin
 
 For files in WSL, the servers run inside WSL, so install them there.
 
-Some servers run code from the project, such as build scripts. Only open folders you trust.
+Some servers run code from the project, such as build scripts. So kod asks whether you trust a folder before it runs servers or git there. If you say no, you can still read and edit the files, and `Restricted` in the status bar lets you change your mind. Trusting a folder includes everything in it. To stop trusting one, remove it from `state.json` next to the settings file.
 
 ## Develop
 

@@ -8,7 +8,12 @@ use crate::app::{App, Prompt};
 use crate::build;
 
 fn open(paths: &[&Path]) -> Runtime<App> {
-    let app = App::new(paths.iter().map(|path| path.to_path_buf()).collect(), None);
+    let mut app = App::new(paths.iter().map(|path| path.to_path_buf()).collect(), None);
+    app.trust.folders.push("/".into());
+    start(app)
+}
+
+fn start(app: App) -> Runtime<App> {
     let mut rt = build(app).headless_runtime(
         (1000.0, 700.0),
         Env {
@@ -362,7 +367,8 @@ fn open_with_server(content: &str) -> (tempfile::TempDir, std::path::PathBuf, Ru
     fs::write(packs.join("fake.toml"), pack).unwrap();
     let path = dir.path().join("a.fake");
     fs::write(&path, content).unwrap();
-    let app = App::new(vec![path.clone()], Some(&packs));
+    let mut app = App::new(vec![path.clone()], Some(&packs));
+    app.trust.folders.push("/".into());
     let mut rt = build(app).headless_runtime(
         (1000.0, 700.0),
         Env {
@@ -475,7 +481,8 @@ fn a_missing_server_is_not_an_error() {
     let pack = "name = \"X\"\nextensions = [\"x\"]\n[[lsp]]\ncommand = \"kod-no-such-server\"\n";
     fs::write(dir.path().join("x.toml"), pack).unwrap();
     let path = dir.path().join("a.x");
-    let app = App::new(vec![path], Some(dir.path()));
+    let mut app = App::new(vec![path], Some(dir.path()));
+    app.trust.folders.push("/".into());
     let mut rt = build(app).headless_runtime(
         (1000.0, 700.0),
         Env {
@@ -853,4 +860,42 @@ fn previews_markdown_and_shows_images() {
     let details = rt.state.active_doc().unwrap().viewer.as_ref().unwrap();
     assert_eq!(details.details(), "1200 × 800");
     assert!(rt.find("image").is_some());
+}
+
+#[test]
+fn asks_before_running_code_from_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("project");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a.x"), "").unwrap();
+    run_git(&folder, &["init", "-q", "-b", "work"]);
+    let pack = "name = \"X\"\nextensions = [\"x\"]\n[[lsp]]\ncommand = \"kod-no-such-server\"\n";
+    fs::write(dir.path().join("x.toml"), pack).unwrap();
+    let state = dir.path().join("state.json");
+    let run = || {
+        let mut app = App::new(vec![folder.clone(), folder.join("a.x")], Some(dir.path()));
+        app.load_state(state.clone());
+        let mut rt = start(app);
+        wait(&mut rt, "the file", |app| app.active.is_some());
+        rt
+    };
+
+    let mut rt = run();
+    assert_eq!(rt.state.prompt, Some(Prompt::Trust));
+    click(&mut rt, "prompt-discard");
+    std::thread::sleep(Duration::from_millis(50));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.prompt, None);
+    assert!(rt.state.lsp.servers.is_empty() && rt.state.git.head.is_empty());
+    click(&mut rt, "restricted");
+    click(&mut rt, "prompt-accept");
+    wait(&mut rt, "git", |app| app.git.head == "work");
+    assert_eq!(rt.state.lsp.servers.len(), 1);
+    command(&mut rt, '=');
+
+    let mut rt = run();
+    assert_eq!((rt.state.prompt, rt.state.zoom.percent), (None, 110));
+    wait(&mut rt, "git", |app| app.git.head == "work");
+    assert!(!rt.state.is_trusted(&folder.join("../other")));
+    assert!(!rt.state.is_trusted(dir.path()));
 }

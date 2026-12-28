@@ -28,6 +28,7 @@ use crate::minimap::Minimap;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::settings::{Appearance, AutoSave, Config};
 use crate::status::{StatusMenus, Zoom};
+use crate::trust::Trust;
 use crate::viewer::{self, Page, Pictures, Preview, Viewer};
 
 pub type DocId = u64;
@@ -128,6 +129,8 @@ pub enum Prompt {
     Quit,
     /// The file changed on disk since it was opened.
     Overwrite(DocId),
+    /// Whether [`Trust::asking`] may run code.
+    Trust,
 }
 
 pub enum Message {
@@ -205,6 +208,9 @@ pub struct App {
     pub menu: MenubarState,
     pub status_menus: StatusMenus,
     pub zoom: Zoom,
+    /// What is kept for the next start.
+    pub state_file: Option<PathBuf>,
+    pub trust: Trust,
     pub config: Config,
     pub notice: Option<String>,
     pub prompt: Option<Prompt>,
@@ -254,6 +260,8 @@ impl App {
             menu: MenubarState::new(),
             status_menus: StatusMenus::default(),
             zoom: Zoom::default(),
+            state_file: None,
+            trust: Trust::default(),
             config: Config::default(),
             notice: errors
                 .first()
@@ -371,6 +379,7 @@ impl App {
                 Message::HoverRested { generation } => self.hover_rested(generation),
             }
         }
+        changed |= self.sync_trust();
         self.sync_servers();
         changed |= self.check_menu();
         changed |= self.sync_find();
@@ -430,6 +439,7 @@ impl App {
         use Command::*;
         match command {
             CloseTab | NextTab | PreviousTab => self.active.is_some(),
+            TrustFolder => self.restricted().is_some(),
             TogglePreview => self.active_doc().is_some_and(viewer::has_preview),
             Save | SaveAs | Undo | Redo | Cut | Copy | Paste | SelectAll | Find | FindNext
             | FindPrevious | GoToLine | Complete | Format | GoToDefinition | NextProblem
@@ -540,6 +550,7 @@ impl App {
             Command::RestartServers => self.restart_servers(),
             Command::ToggleComment => self.toggle_comment(),
             Command::ToggleSidebar => self.sidebar.toggle(),
+            Command::TrustFolder => self.ask_trust(),
             Command::RefreshFiles => self.refresh_files(),
             Command::ChooseTheme => self.open_picker(PickerKind::Themes, tx),
             Command::SwitchAppearance => {
@@ -1146,8 +1157,10 @@ impl App {
     }
 
     pub fn dismiss_prompt(&mut self, tx: &mut Tx) {
-        if self.prompt.take() == Some(Prompt::Quit) {
-            tx.cancel_quit();
+        match self.prompt.take() {
+            Some(Prompt::Quit) => tx.cancel_quit(),
+            Some(Prompt::Trust) => self.answer_trust(false, tx),
+            _ => {}
         }
     }
 
@@ -1169,6 +1182,7 @@ impl App {
                     self.write(id, path, true);
                 }
             }
+            Some(Prompt::Trust) => self.answer_trust(true, tx),
             None => {}
         }
     }
@@ -1179,6 +1193,7 @@ impl App {
             Some(Prompt::CloseTab(id)) => self.remove(id, tx),
             Some(Prompt::Quit) => tx.quit(),
             Some(Prompt::Overwrite(id)) => self.reload(id),
+            Some(Prompt::Trust) => self.answer_trust(false, tx),
             None => {}
         }
     }

@@ -1,4 +1,10 @@
-# kod
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/icon/logo-dark.svg">
+    <img src="assets/icon/logo-light.svg" alt="" width="40" align="top">
+  </picture>
+  kod
+</h1>
 
 [![License](https://img.shields.io/github/license/rakunlabs/kod?color=red&style=flat-square)](https://raw.githubusercontent.com/rakunlabs/kod/main/LICENSE)
 [![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/rakunlabs/kod/ci.yml?branch=main&logo=github&style=flat-square&label=ci)](https://github.com/rakunlabs/kod/actions)

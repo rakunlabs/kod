@@ -189,7 +189,17 @@ fn title_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .label("Menu")
         .control_size(ControlSize::Small)
         .build(k, layer);
-    let bar = bar.child(menus).child(space);
+    let logo = row()
+        .key("logo")
+        .role("button")
+        .label("About kod")
+        .help("About kod")
+        .h_full()
+        .px(6.0)
+        .center_y()
+        .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::About, tx))
+        .child(icon(&theme::LOGO, 18.0).color(k.c.text_base));
+    let bar = bar.child(logo).child(menus).child(space);
     // Without a height, the system draws a title bar of its own.
     if OWN_WINDOW_BUTTONS && insets.height > 0.0 {
         bar.pr(0.0).child(window_buttons(cx.is_maximized(), k))

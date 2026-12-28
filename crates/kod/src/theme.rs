@@ -19,6 +19,12 @@ pub static CLOSE: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M3.5 3.5L12.5 12.5M12.5 3.5L3.5 12.5" stroke="currentColor" stroke-linecap="butt"/>"#,
 };
+/// The shapes of `assets/icon/kod.svg`, in one color so that they are seen on every theme.
+pub static LOGO: Icon = Icon {
+    name: "kod-logo",
+    view: 104.0,
+    body: r#"<path d="M80 12H96L56 52L96 92H80L40 52Z" fill="currentColor"/><path d="M64 12H80L40 52L80 92H64L24 52Z" fill="currentColor" fill-opacity="0.5"/><path d="M48 12H64L24 52L64 92H48L8 52Z" fill="currentColor" fill-opacity="0.25"/>"#,
+};
 pub static MAXIMIZE: Icon = Icon {
     name: "kod-maximize",
     view: 16.0,

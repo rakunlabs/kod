@@ -617,3 +617,16 @@ fn the_active_tab_is_in_view() {
     assert_eq!(rt.state.active, Some(1));
     in_view(&mut rt, 1);
 }
+
+#[test]
+fn an_unsaved_tab_is_marked() {
+    let (_dir, _path, mut rt) = open_file("a");
+    assert!(rt.find("unsaved").is_none());
+    type_text(&mut rt, "b");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("unsaved").is_some());
+    command(&mut rt, 's');
+    wait(&mut rt, "the save", |app| !app.docs[0].dirty);
+    rt.settle_all();
+    assert!(rt.find("unsaved").is_none());
+}

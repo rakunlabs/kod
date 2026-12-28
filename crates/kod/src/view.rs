@@ -9,9 +9,7 @@ use rune::{
     TextHighlight, Tx, col, el, row, text,
 };
 use rune_kit::code_editor::IndentStyle as EditorIndent;
-use rune_kit::shell::{
-    SplitView, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabStrip, TabWords,
-};
+use rune_kit::shell::{SplitView, TabItem, TabOrientation, TabOverflow, TabStrip};
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, ControlSize, Dialog, FileNode, FindBar, HoverCard,
     IconButton, IconButtonVariant, Kit, Markdown, Menubar, Placement, PopupItem, PopupList,
@@ -22,6 +20,7 @@ use crate::app::{App, CARET_KEY, Doc, Prompt, editor_key};
 use crate::menu;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::status;
+use crate::theme;
 
 pub const TITLE_BAR_HEIGHT: f32 = 36.0;
 const TAB_BAR_HEIGHT: f32 = 32.0;
@@ -32,7 +31,7 @@ const PICKER_HEIGHT: f32 = 420.0;
 const MAX_MARKED: usize = 2000;
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
-    let k = Kit::neutral(true);
+    let k = theme::kit();
     cx.zoom(app.zoom.factor());
     cx.titlebar_height(TITLE_BAR_HEIGHT * app.zoom.factor());
     let mut layer = Vec::new();
@@ -94,7 +93,7 @@ fn title_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .pr(insets.trailing.max(6.0))
         .gap(8.0)
         .center_y()
-        .fill(k.c.bg_base)
+        .fill(k.c.bg_deep)
         .window_drag();
     let title = row().grow(1.0).min_w(0.0).justify_center().child(
         text(title)
@@ -154,12 +153,18 @@ fn folder_name(path: &Path) -> String {
 fn tabs(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
     let line = k.c.border_base;
     let items = app.docs.iter().map(|doc| {
+        let dirty = doc.dirty;
         let item = TabItem::new(doc.id.to_string(), doc.name())
             .icon(file_icon(&doc.name()))
-            .status(doc.dirty.then_some(TabItemStatus::Unread))
+            .description(if doc.dirty { "Not saved" } else { "" })
             .decorate(move |tab, _| {
                 let edge = el().pin(None, Some(0.0), Some(0.0), Some(0.0));
-                tab.child(edge.w(1.0).fill(line).key("edge"))
+                let tab = tab.child(edge.w(1.0).fill(line).key("edge"));
+                if !dirty {
+                    return tab;
+                }
+                let mark = el().pin(Some(0.0), None, Some(0.0), Some(0.0));
+                tab.child(mark.h(2.0).fill(theme::unsaved()).key("unsaved"))
             });
         match &doc.path {
             Some(path) => item.help(path.display().to_string()),
@@ -184,11 +189,7 @@ fn tabs(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .row_height(TAB_BAR_HEIGHT)
         .tab_radius(0.0)
         .gap(0.0)
-        .words(TabWords {
-            unread: "Not saved",
-            ..TabWords::default()
-        })
-        .fill(k.c.bg_base)
+        .fill(k.c.bg_deep)
         .on_select(|app: &mut App, id, tx| {
             if let Ok(id) = id.parse() {
                 app.select(id, tx);
@@ -206,7 +207,7 @@ fn tabs(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
     row()
         .w_full()
         .h(TAB_BAR_HEIGHT)
-        .fill(k.c.bg_base)
+        .fill(k.c.bg_deep)
         .child(bottom.h(1.0).fill(line).key("tab-line"))
         .child(strip)
 }
@@ -215,6 +216,9 @@ fn editor(app: &App, doc: &Doc, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) 
     let id = doc.id;
     let height = cx.layout_size("editor-area").map_or(600.0, |size| size[1]);
     let indent = doc.indent();
+    // The line numbers are on the same ground as the text.
+    let mut look = k.clone();
+    look.c.layer_01 = k.c.page;
     let editor = CodeEditor::new(&doc.edit)
         .key(editor_key(id))
         .label(doc.name())
@@ -223,6 +227,7 @@ fn editor(app: &App, doc: &Doc, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) 
                 .as_ref()
                 .and_then(|language| language.highlight.clone()),
         )
+        .syntax_theme(theme::syntax(k))
         .plain()
         .height(height)
         .scroll_bar(true)
@@ -248,7 +253,7 @@ fn editor(app: &App, doc: &Doc, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) 
         })
         .on_hover_offset(move |app: &mut App, byte, _| app.hovered(id, byte))
         .on_change(move |app: &mut App, _| app.edited(id))
-        .build(k);
+        .build(&look);
     completion_menu(app, doc, k, layer);
     hover_card(app, doc, k, layer);
     let area = col()
@@ -637,7 +642,7 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .px(12.0)
         .center_y()
         .justify_between()
-        .fill(k.c.bg_base)
+        .fill(k.c.bg_deep)
         .child(left)
         .child(right)
 }

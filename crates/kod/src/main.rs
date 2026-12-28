@@ -11,6 +11,7 @@ mod picker;
 mod status;
 #[cfg(test)]
 mod tests;
+mod theme;
 mod view;
 
 use std::env;

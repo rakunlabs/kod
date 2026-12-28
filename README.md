@@ -120,3 +120,5 @@ To release, set the version in `Cargo.toml`, commit it with `Cargo.lock`, and pu
 ## License
 
 [MIT](LICENSE)
+
+The colors are from the dark theme of [OpenCode](https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode.

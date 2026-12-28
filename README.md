@@ -8,7 +8,7 @@ A code editor written in Rust, drawn on the GPU with [Rune](https://github.com/a
 
 ![The file tree next to a Rust file](docs/editor.png)
 
-kod is at an early stage. It edits files with syntax highlighting and multiple cursors, searches files and folders, and uses language servers for completions, problems and definitions. Git and a terminal are still to come.
+kod is at an early stage. It edits files with syntax highlighting and multiple cursors, searches files and folders, and uses language servers for completions, problems and definitions. It marks what changed since the last git commit. A terminal is still to come.
 
 ## Install
 
@@ -70,13 +70,23 @@ The tree and the searches leave out what `.gitignore` excludes. Searches ignore 
 `Ctrl+,` opens the settings file, `~/.config/kod/settings.toml`, or `%APPDATA%\kod\settings.toml` on Windows. Changes apply when you save it.
 
 ```toml
+theme = "Tokyonight"
+appearance = "system"  # or "dark", "light"
 font = "JetBrains Mono"
 font_size = 14
 line_height = 1.6
 ligatures = false
+minimap = false
+auto_save = "delay"    # or "focus", "off"
 ```
 
+`Choose Theme` in the View menu lists the themes and shows each one as you go through the list. With `auto_save`, kod saves a file a second after you stop typing (`"delay"`) or when you go to another window (`"focus"`). It never saves the settings file or a new file without a name by itself.
+
 The font can be one that is installed on the system. Or put its `.ttf` or `.otf` files in the `fonts` folder next to the settings file, then save the settings. The default is [OpenMono](https://openmono.com), which comes with kod.
+
+### Git
+
+In a git repository, bars next to the line numbers and in the minimap show which lines were added (green), changed (blue) or removed (red) since the last commit, or since you last staged the file. The tree colors changed files and shows a letter: `M` modified, `A` added, `U` new to git, `R` renamed, `!` conflict. The status bar shows the branch. This needs the `git` command, and for files in WSL, git inside WSL.
 
 ### WSL
 
@@ -135,4 +145,4 @@ To release, set the version in `Cargo.toml`, commit it with `Cargo.lock`, and pu
 
 [MIT](LICENSE)
 
-The colors are from the dark theme of [OpenCode](https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode. The font [OpenMono](https://github.com/anomalyco/openmono) is under the [SIL Open Font License](assets/fonts/OpenMono-OFL.txt).
+The themes are from [OpenCode](https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode. The font [OpenMono](https://github.com/anomalyco/openmono) is under the [SIL Open Font License](assets/fonts/OpenMono-OFL.txt).

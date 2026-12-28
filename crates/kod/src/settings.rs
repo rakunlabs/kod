@@ -8,28 +8,55 @@ use rune::{Family, TextStyle, Tx};
 use serde::Deserialize;
 
 use crate::app::{App, Message};
+use crate::theme;
 
 const DEFAULT_FONT: &str = "OpenMono";
 const DEFAULT_FONT_FILE: &[u8] = include_bytes!("../../../assets/fonts/OpenMono-Regular.ttf");
 /// What a new settings file contains.
 const TEMPLATE: &str = include_str!("settings.toml");
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoSave {
+    Off,
+    /// A moment after the last change.
+    Delay,
+    /// When the window loses the focus.
+    Focus,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    pub theme: String,
+    pub appearance: Appearance,
     pub font: String,
     pub font_size: f32,
     pub line_height: f32,
     pub ligatures: bool,
+    pub minimap: bool,
+    pub auto_save: AutoSave,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            theme: theme::DEFAULT.into(),
+            appearance: Appearance::Dark,
             font: DEFAULT_FONT.into(),
             font_size: 13.0,
             line_height: 1.5,
             ligatures: true,
+            minimap: true,
+            auto_save: AutoSave::Off,
         }
     }
 }
@@ -46,6 +73,9 @@ impl Settings {
                 let (from, to) = range.into_inner();
                 return Err(format!("{name} has to be from {from} to {to}"));
             }
+        }
+        if theme::find(&settings.theme).is_none() {
+            return Err(format!("there is no theme called {}", settings.theme));
         }
         Ok(settings)
     }
@@ -70,6 +100,11 @@ impl Settings {
 /// The settings in use, and where they come from.
 pub struct Config {
     pub style: TextStyle,
+    /// The index in [`theme::all`].
+    pub theme: usize,
+    pub appearance: Appearance,
+    pub minimap: bool,
+    pub auto_save: AutoSave,
     dir: Option<PathBuf>,
     /// The fonts that don't have to be installed.
     fonts: Vec<String>,
@@ -77,8 +112,13 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
+        let settings = Settings::default();
         Self {
-            style: Settings::default().style(),
+            style: settings.style(),
+            theme: 0,
+            appearance: settings.appearance,
+            minimap: settings.minimap,
+            auto_save: settings.auto_save,
             dir: None,
             fonts: rune::text::add_static_font(DEFAULT_FONT_FILE),
         }
@@ -122,6 +162,10 @@ impl App {
             }
         };
         self.config.style = settings.style();
+        self.config.theme = theme::find(&settings.theme).unwrap_or_default();
+        self.config.appearance = settings.appearance;
+        self.config.minimap = settings.minimap;
+        self.config.auto_save = settings.auto_save;
         let font = settings.font;
         let known = |name: &String| name.eq_ignore_ascii_case(&font);
         if !self.config.fonts.iter().any(known) {
@@ -152,6 +196,54 @@ impl App {
             None => self.open_file(file, None),
         }
     }
+}
+
+impl App {
+    /// Changes one setting in the file, and leaves the rest of the file as it is.
+    pub fn change_setting(&mut self, name: &str, value: impl Into<toml::Value>) {
+        let Some(file) = self.config.file() else {
+            self.notice = Some("There is no home folder to keep the settings in".into());
+            return;
+        };
+        let open = self
+            .docs
+            .iter()
+            .find(|doc| doc.path.as_ref() == Some(&file));
+        let open = open.map(|doc| (doc.id, doc.dirty));
+        if let Some((_, true)) = open {
+            self.notice = Some("Save the settings file first".into());
+            return;
+        }
+        let line = format!("{name} = {}", value.into());
+        let changed = create(&file).and_then(|()| {
+            let text = fs::read_to_string(&file)?;
+            fs::write(&file, with_setting(&text, name, &line))
+        });
+        if let Err(e) = changed {
+            self.notice = Some(format!("Could not change {}: {e}", file.display()));
+            return;
+        }
+        if let Some((id, _)) = open {
+            self.reload(id);
+        }
+        self.reload_settings();
+    }
+}
+
+/// Puts `line` where the setting is, or where the template mentions it.
+fn with_setting(text: &str, name: &str, line: &str) -> String {
+    let names = |line: &str| {
+        let rest = line.trim_start().strip_prefix(name);
+        rest.is_some_and(|rest| rest.trim_start().starts_with('='))
+    };
+    let mut lines: Vec<_> = text.lines().collect();
+    let commented = |line: &&str| line.strip_prefix('#').is_some_and(names);
+    let at = lines.iter().position(|line| names(line));
+    match at.or_else(|| lines.iter().position(commented)) {
+        Some(at) => lines[at] = line,
+        None => lines.push(line),
+    }
+    lines.join("\n") + "\n"
 }
 
 fn create(file: &Path) -> io::Result<()> {
@@ -192,11 +284,20 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 4);
+        assert_eq!(shown.len(), 8);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()
         );
+    }
+
+    #[test]
+    fn changes_one_setting_in_place() {
+        let of = |text, name| with_setting(text, name, "X");
+        assert_eq!(of("# a\n# font = 1\nb = 2\n", "font"), "# a\nX\nb = 2\n");
+        assert_eq!(of("# font = 1\nfont = 2\n", "font"), "# font = 1\nX\n");
+        assert_eq!(of("font_size = 2", "font"), "font_size = 2\nX\n");
+        assert_eq!(of("", "font"), "X\n");
     }
 
     #[test]
@@ -206,6 +307,7 @@ mod tests {
             "font_size = nan",
             "line_height = 9",
             "fnt = 1",
+            "theme = 'x'",
         ] {
             assert!(Settings::parse(text).is_err(), "{text}");
         }

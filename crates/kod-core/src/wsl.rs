@@ -17,6 +17,16 @@ pub fn distro(path: &Path) -> Option<&str> {
     parts.next().filter(|name| !name.is_empty())
 }
 
+/// The distribution a Windows path is in, and the path as Linux sees it.
+pub fn linux_path(path: &Path) -> Option<(&str, String)> {
+    let distro = distro(path)?;
+    let text = path.to_str()?.replace('\\', "/");
+    // What follows `//wsl.localhost/<distro>`.
+    let rest = &text[text.find(distro)? + distro.len()..];
+    let rest = if rest.is_empty() { "/" } else { rest };
+    Some((distro, rest.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -35,5 +45,7 @@ mod tests {
         assert_eq!(distro(r"\\wsl.localhost\"), None);
         assert_eq!(distro(r"C:\Users"), None);
         assert_eq!(distro("/home/ray"), None);
+        let path = Path::new(r"\\wsl.localhost\Ubuntu\home\ray");
+        assert_eq!(linux_path(path), Some(("Ubuntu", "/home/ray".into())));
     }
 }

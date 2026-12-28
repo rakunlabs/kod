@@ -5,8 +5,10 @@
 mod app;
 mod background;
 mod find;
+mod git;
 mod lsp;
 mod menu;
+mod minimap;
 mod picker;
 mod settings;
 mod status;
@@ -73,6 +75,7 @@ fn build(state: App) -> rune::App<App> {
     }
     .with_state(state)
     .on_key_capture(|app, event, tx| app.on_key(event, tx))
+    .on_focus(|app, focused, _| app.focus_changed(focused))
     .on_close_request(|app, _| app.on_close_request())
     .on_quit_request(|app, _| app.on_quit_request())
     .titlebar(Titlebar::new(view::TITLE_BAR_HEIGHT).own_frame(true));

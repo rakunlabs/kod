@@ -684,3 +684,87 @@ fn settings_apply_when_saved() {
     wait(&mut rt, "the check", |app| app.notice.is_some());
     assert!(rt.state.notice.take().unwrap().contains("No Such Font"));
 }
+
+fn run_git(folder: &Path, args: &[&str]) {
+    let who = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+    let mut git = std::process::Command::new("git");
+    let output = git.current_dir(folder).args(who).args(args).output();
+    assert!(output.unwrap().status.success());
+}
+
+#[test]
+fn marks_what_differs_from_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "one\ntwo\n").unwrap();
+    run_git(dir.path(), &["init", "-q", "-b", "work"]);
+    run_git(dir.path(), &["add", "."]);
+    run_git(dir.path(), &["commit", "-qm", "x"]);
+    let mut rt = open(&[dir.path(), &path]);
+    wait(&mut rt, "the file and the branch", |app| {
+        app.active.is_some() && app.git.head == "work"
+    });
+    assert!(rt.state.git.files.is_empty());
+    type_text(&mut rt, "x");
+    wait(&mut rt, "the change", |app| !app.docs[0].changes.is_empty());
+    assert_eq!(rt.state.docs[0].changes[0].lines, 0..1);
+    command(&mut rt, 's');
+    wait(&mut rt, "the status", |app| {
+        app.git.files.contains_key("a.txt")
+    });
+    run_git(dir.path(), &["commit", "-qam", "y"]);
+    rt.state.focus_changed(true);
+    wait(&mut rt, "the commit", |app| {
+        app.git.files.is_empty() && app.docs[0].changes.is_empty()
+    });
+}
+
+#[test]
+fn chooses_a_theme() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = open(&[]);
+    rt.state.load_settings(dir.path().to_path_buf());
+    rt.update(|app, tx| app.run(kod_core::command::Command::ChooseTheme, tx));
+    rt.frame(1.0 / 60.0);
+    type_text(&mut rt, "dracula");
+    let dracula = crate::theme::find("Dracula").unwrap();
+    assert_eq!(rt.state.theme(), dracula);
+    press(&mut rt, Key::Enter, Mods::NONE);
+    assert_eq!(rt.state.config.theme, dracula);
+    let file = fs::read_to_string(dir.path().join("settings.toml")).unwrap();
+    assert!(file.contains("\ntheme = \"Dracula\"\n"), "{file}");
+    assert_eq!(rt.state.notice, None);
+}
+
+#[test]
+fn saves_by_itself() {
+    let (_dir, path, mut rt) = open_file("a");
+    type_text(&mut rt, "b");
+    rt.state.focus_changed(false);
+    assert!(rt.state.docs[0].dirty);
+    rt.state.config.auto_save = crate::settings::AutoSave::Focus;
+    rt.state.focus_changed(false);
+    wait(&mut rt, "the save", |app| !app.docs[0].dirty);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "ba");
+
+    rt.state.config.auto_save = crate::settings::AutoSave::Delay;
+    type_text(&mut rt, "c");
+    wait(&mut rt, "the save", |app| !app.docs[0].dirty);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "bca");
+}
+
+#[test]
+fn the_minimap_scrolls_the_text() {
+    let (_dir, _path, mut rt) = open_file(&"some text\n".repeat(1000));
+    let offset = |rt: &Runtime<App>| rt.state.docs[0].layout.scroll_offset()[1];
+    assert_eq!(offset(&rt), 0.0);
+    let (x, _) = rt.find("minimap").unwrap();
+    rt.pointer_down(x, 600.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x, 600.0);
+    rt.frame(1.0 / 60.0);
+    let scrolled = offset(&rt);
+    assert!(scrolled > 1000.0, "{scrolled}");
+    rt.state.config.minimap = false;
+    rt.settle_all();
+}

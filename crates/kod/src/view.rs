@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::rc::Rc;
 
 use kod_core::command::Command;
 use kod_core::wsl;
@@ -8,8 +9,10 @@ use rune::{
     Align, Color, Cx, El, Keybind, MultiCaretClick, ScrollSpec, Side, TextDecoration,
     TextHighlight, Tx, col, el, row, text,
 };
+use rune_kit::code_editor::GutterLineFill;
 use rune_kit::code_editor::IndentStyle as EditorIndent;
 use rune_kit::shell::{SplitView, TabItem, TabOrientation, TabOverflow, TabStrip};
+use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, ControlSize, Dialog, FileNode, FindBar, HoverCard,
     IconButton, IconButtonVariant, Kit, Markdown, Menubar, Placement, PopupItem, PopupList,
@@ -17,30 +20,46 @@ use rune_kit::{
 };
 
 use crate::app::{App, CARET_KEY, Doc, Prompt, editor_key};
+use crate::git;
 use crate::menu;
+use crate::minimap;
 use crate::picker::{Choice, Picker, PickerKind};
+use crate::settings::Appearance;
 use crate::status;
 use crate::theme;
 
 pub const TITLE_BAR_HEIGHT: f32 = 36.0;
 const TAB_BAR_HEIGHT: f32 = 32.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
+/// The minimap needs an editor at least this wide.
+const MINIMAP_FROM: f32 = 400.0;
 const CARD_HEIGHT: f32 = 320.0;
 const PICKER_HEIGHT: f32 = 420.0;
 /// Only this many matches around the current one are marked in the text.
 const MAX_MARKED: usize = 2000;
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
-    let k = theme::kit(app.config.style);
+    let dark = match app.config.appearance {
+        Appearance::Dark => true,
+        Appearance::Light => false,
+        Appearance::System => cx.system_dark(),
+    };
+    let theme = &theme::all()[app.theme()];
+    let k = theme.kit(dark, app.config.style);
     cx.zoom(app.zoom.factor());
     cx.titlebar_height(TITLE_BAR_HEIGHT * app.zoom.factor());
     let mut layer = Vec::new();
 
     let mut main = col().key("main").w_full().h_full().fill(k.c.page);
     main = match app.active_doc() {
-        Some(doc) => main
-            .child(tabs(app, cx, &k, &mut layer))
-            .child(editor(app, doc, cx, &k, &mut layer)),
+        Some(doc) => main.child(tabs(app, cx, &k, &mut layer)).child(editor(
+            app,
+            doc,
+            theme.syntax(dark, &k),
+            cx,
+            &k,
+            &mut layer,
+        )),
         None => main.child(welcome(&k)),
     };
 
@@ -78,7 +97,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
 }
 
 fn title_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
-    // The window's own buttons would follow the system's theme, but kod is always dark.
+    // The window's own buttons would follow the system instead of the theme.
     cx.caption_color(k.c.text_base);
     let insets = cx.chrome_insets();
     let title = app
@@ -114,13 +133,28 @@ fn title_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
 
 fn sidebar(app: &App, k: &Kit) -> El {
     let name = app.root.as_deref().map(folder_name).unwrap_or_default();
+    let (files, kit) = (Rc::clone(&app.git.files), k.clone());
     let tree = Tree::new(
         |app: &App| &app.files,
         |app: &mut App| &mut app.files,
         FileNode::label,
     )
     .name("Files")
-    .row(TreeItem::file)
+    .row(move |node, row| {
+        let item = TreeItem::file(node, row);
+        match files.get(&node.path) {
+            Some(&state) => {
+                let (letter, color) = git::badge(state, &kit);
+                let item = item.label_color(color);
+                if node.dir {
+                    item.dot(color)
+                } else {
+                    item.trailing(text(letter).font(kit.ty.small_medium).color(color))
+                }
+            }
+            None => item,
+        }
+    })
     .on_open(|app: &mut App, id, tx| app.open_entry(id, None, tx))
     .open_on_click(true)
     .scroll_bar(true)
@@ -151,7 +185,7 @@ fn folder_name(path: &Path) -> String {
 }
 
 fn tabs(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
-    let line = k.c.border_base;
+    let (line, unsaved) = (k.c.border_base, k.c.danger.fg);
     let items = app.docs.iter().map(|doc| {
         let dirty = doc.dirty;
         let item = TabItem::new(doc.id.to_string(), doc.name())
@@ -164,7 +198,7 @@ fn tabs(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
                     return tab;
                 }
                 let mark = el().pin(Some(0.0), None, Some(0.0), Some(0.0));
-                tab.child(mark.h(2.0).fill(theme::unsaved()).key("unsaved"))
+                tab.child(mark.h(2.0).fill(unsaved).key("unsaved"))
             });
         match &doc.path {
             Some(path) => item.help(path.display().to_string()),
@@ -214,9 +248,16 @@ fn tabs(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(strip)
 }
 
-fn editor(app: &App, doc: &Doc, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
+fn editor(
+    app: &App,
+    doc: &Doc,
+    syntax: SyntaxTheme,
+    cx: &mut Cx<App>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
     let id = doc.id;
-    let height = cx.layout_size("editor-area").map_or(600.0, |size| size[1]);
+    let [width, height] = cx.layout_size("editor-area").unwrap_or([0.0, 600.0]);
     let indent = doc.indent();
     // The line numbers are on the same ground as the text.
     let mut look = k.clone();
@@ -229,7 +270,7 @@ fn editor(app: &App, doc: &Doc, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) 
                 .as_ref()
                 .and_then(|language| language.highlight.clone()),
         )
-        .syntax_theme(theme::syntax(k))
+        .syntax_theme(syntax)
         .plain()
         .height(height)
         .scroll_bar(true)
@@ -245,6 +286,7 @@ fn editor(app: &App, doc: &Doc, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) 
         .text_highlight(TextHighlight::caret(doc.edit.focus, Color::TRANSPARENT).key(CARET_KEY))
         .on_edit_opt(move |app: &mut App| app.doc_mut(id).map(|doc| &mut doc.edit))
         .text_decorations(problem_lines(doc, k))
+        .gutter_line_fills(change_marks(doc, k))
         .multi_caret_click(MultiCaretClick::Alt)
         .on_input_press(move |app: &mut App, press, _| {
             let follow = press.mods().primary() && press.clicks() == 1;
@@ -258,17 +300,32 @@ fn editor(app: &App, doc: &Doc, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) 
         .build(&look);
     completion_menu(app, doc, k, layer);
     hover_card(app, doc, k, layer);
-    let area = col()
+    let mut code = col().h_full().grow(1.0).min_w(0.0).child(editor);
+    if app.find.open {
+        code = code.child(find_bar(app, k));
+    }
+    let area = row()
         .key("editor-area")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(editor);
-    if app.find.open {
-        area.child(find_bar(app, k))
+        .child(code);
+    if app.config.minimap && width >= MINIMAP_FROM {
+        area.child(minimap::view(app, doc, height, syntax, cx, k))
     } else {
         area
     }
+}
+
+/// Colors the line numbers of what differs from git.
+fn change_marks(doc: &Doc, k: &Kit) -> Vec<GutterLineFill> {
+    let last = doc.edit.line_of_byte(doc.edit.text.len());
+    let marks = doc.changes.iter().map(|change| {
+        let first = change.lines.start.min(last);
+        let end = change.lines.end.saturating_sub(1).clamp(first, last);
+        GutterLineFill::new(first, end).left_bar(3.0, minimap::change_color(change.kind, k))
+    });
+    marks.collect()
 }
 
 fn severity_color(severity: Severity, k: &Kit) -> Color {
@@ -421,6 +478,7 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::Commands => ("Commands", "Command"),
         PickerKind::Line => ("Go to Line", "Line, or line:column"),
         PickerKind::Search => ("Search in Folder", "Text"),
+        PickerKind::Themes => ("Choose Theme", "Theme"),
     };
     let needs_folder =
         matches!(picker.kind, PickerKind::Files | PickerKind::Search) && app.root.is_none();
@@ -499,6 +557,7 @@ fn picker_row(index: usize, choice: &Choice, k: &Kit) -> PopupItem {
             PopupItem::new(id, command.title()).trailing(detail(shortcut(*command)))
         }
         Choice::Line(line, _) => PopupItem::new(id, format!("Go to line {}", line + 1)),
+        Choice::Theme(index) => PopupItem::new(id, theme::all()[*index].name.clone()),
         Choice::Match(found) => {
             let name = found.path.rsplit('/').next().unwrap_or_default();
             PopupItem::new(id, found.preview.clone())
@@ -589,6 +648,9 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .or(doc.and_then(|doc| doc.path.as_deref()));
     if let Some(distro) = place.and_then(wsl::distro) {
         left = left.child(label(format!("WSL: {distro}")).color(k.c.text_accent));
+    }
+    if !app.git.head.is_empty() {
+        left = left.child(label(app.git.head.clone()).key("branch").help("Git branch"));
     }
     if let Some(doc) = doc {
         for server in app

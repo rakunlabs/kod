@@ -1,161 +1,250 @@
-//! The colors, from OpenCode's dark theme: `packages/ui/src/theme/themes/oc-2.json` in
+//! The color themes. They are OpenCode's, from `packages/ui/src/theme` in
 //! github.com/anomalyco/opencode, MIT License, Copyright (c) 2025 opencode.
+//! `assets/themes.json` has the colors its code gives for each of them.
+
+use std::sync::OnceLock;
 
 use rune::{Color, Shadow, TextStyle};
 use rune_kit::syntax::{Syntax, SyntaxTheme};
 use rune_kit::{Kit, StateColors};
+use serde::{Deserialize, Deserializer, de};
 
-const GREY_50: u32 = 0xffffff;
-const GREY_100: u32 = 0xfafafa;
-const GREY_400: u32 = 0xdbdbdb;
-const GREY_500: u32 = 0xaeaeae;
-const GREY_600: u32 = 0x808080;
-const GREY_700: u32 = 0x5c5c5c;
-const GREY_800: u32 = 0x3a3a3a;
-const GREY_900: u32 = 0x2e2e2e;
-const GREY_1000: u32 = 0x242424;
-const GREY_1100: u32 = 0x161616;
-const GREY_1200: u32 = 0x080808;
-const BLUE_400: u32 = 0xa2bcff;
-const BLUE_600: u32 = 0x3b5cf6;
-const RED_600: u32 = 0xf1484f;
+pub const DEFAULT: &str = "OpenCode";
+const THEMES: &str = include_str!("../../../assets/themes.json");
 
-fn rgb(hex: u32) -> Color {
-    let [_, r, g, b] = hex.to_be_bytes();
-    Color::srgb_u8(r, g, b)
+#[derive(Deserialize)]
+pub struct Theme {
+    id: String,
+    pub name: String,
+    dark: Colors,
+    light: Colors,
 }
 
-fn state(bg: u32, fg: u32, border: u32) -> StateColors {
-    StateColors {
-        bg: rgb(bg),
-        fg: rgb(fg),
-        border: rgb(border),
-        icon: rgb(fg),
+#[derive(Deserialize)]
+struct Colors {
+    base: Rgb,
+    deep: Rgb,
+    layer_01: Rgb,
+    layer_02: Rgb,
+    layer_03: Rgb,
+    layer_04: Rgb,
+    inverse: Rgb,
+    contrast: Rgb,
+    button: Rgb,
+    accent: Rgb,
+    text: Rgb,
+    text_muted: Rgb,
+    text_faint: Rgb,
+    text_inverse: Rgb,
+    text_contrast: Rgb,
+    text_accent: Rgb,
+    icon: Rgb,
+    icon_muted: Rgb,
+    icon_faint: Rgb,
+    border_muted: Rgb,
+    border: Rgb,
+    border_strong: Rgb,
+    focus: Rgb,
+    hover: Rgb,
+    pressed: Rgb,
+    scrim: Rgb,
+    comment: Rgb,
+    keyword: Rgb,
+    string: Rgb,
+    regex: Rgb,
+    function: Rgb,
+    property: Rgb,
+    attribute: Rgb,
+    #[serde(rename = "type")]
+    type_: Rgb,
+    constant: Rgb,
+    operator: Rgb,
+    punctuation: Rgb,
+    link: Rgb,
+    /// Background, foreground and border.
+    success: [Rgb; 3],
+    warning: [Rgb; 3],
+    danger: [Rgb; 3],
+    info: [Rgb; 3],
+}
+
+#[derive(Clone, Copy)]
+struct Rgb(Color);
+
+impl<'de> Deserialize<'de> for Rgb {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <&str>::deserialize(deserializer)?;
+        rune::hex(text)
+            .map(Self)
+            .ok_or_else(|| de::Error::custom("not a color"))
     }
 }
 
-/// Marks a tab with changes that are not saved.
-pub fn unsaved() -> Color {
-    rgb(RED_600)
+pub fn all() -> &'static [Theme] {
+    static ALL: OnceLock<Vec<Theme>> = OnceLock::new();
+    ALL.get_or_init(|| match serde_json::from_str(THEMES) {
+        Ok(themes) => themes,
+        Err(e) => panic!("built-in themes: {e}"),
+    })
 }
 
-/// The window's frame is `bg_deep`, the editor `bg_base`, and what floats over them `layer_01`.
-/// `code` is how code is drawn.
-pub fn kit(code: TextStyle) -> Kit {
-    let mut k = Kit::neutral(true);
-    k.ty.mono = code;
-    let light = |alpha| Color::WHITE.alpha(alpha);
-    let c = &mut k.c;
+/// The index in [`all`] of the theme with this name or id.
+pub fn find(name: &str) -> Option<usize> {
+    let name = name.trim();
+    all()
+        .iter()
+        .position(|theme| theme.name.eq_ignore_ascii_case(name) || theme.id == name)
+}
 
-    c.page = rgb(GREY_1100);
-    c.bg_base = rgb(GREY_1100);
-    c.bg_deep = rgb(GREY_1200);
-    c.layer_01 = rgb(GREY_1000);
-    c.layer_02 = rgb(GREY_900);
-    c.layer_03 = rgb(GREY_800);
-    c.layer_04 = rgb(GREY_700);
-    c.bg_inverse = rgb(GREY_50);
-    c.bg_contrast = rgb(GREY_700);
-    c.bg_button_neutral = light(0.06);
-    c.bg_icon_button_contrast = rgb(GREY_400);
-    c.bg_accent = rgb(BLUE_600);
+fn state([bg, fg, border]: [Rgb; 3]) -> StateColors {
+    StateColors {
+        bg: bg.0,
+        fg: fg.0,
+        border: border.0,
+        icon: fg.0,
+    }
+}
 
-    c.text_base = rgb(GREY_100);
-    c.text_muted = rgb(GREY_500);
-    c.text_faint = rgb(GREY_600);
-    c.text_inverse = rgb(GREY_1100);
-    c.text_contrast = rgb(GREY_50);
-    c.text_accent = rgb(BLUE_400);
-    c.text_strong = rgb(GREY_100);
-    c.text_weak = rgb(GREY_500);
-    c.text_invert_strong = rgb(GREY_1100);
-    c.std_text = rgb(GREY_100);
+impl Theme {
+    fn colors(&self, dark: bool) -> &Colors {
+        if dark { &self.dark } else { &self.light }
+    }
 
-    c.icon_base = rgb(GREY_400);
-    c.icon_muted = rgb(GREY_600);
-    c.icon_faint = rgb(GREY_700);
-    c.icon_inverse = rgb(GREY_1100);
-    c.icon_contrast = rgb(GREY_100);
-    c.icon_accent = rgb(BLUE_400);
-    c.icon_weaker = rgb(GREY_600);
-    c.std_icon = rgb(GREY_600);
-    c.std_icon_invert = rgb(GREY_1100);
-    c.std_icon_strong = rgb(GREY_100);
+    /// The window's frame is `bg_deep`, the editor `bg_base`, and what floats over them
+    /// `layer_01`. `code` is how code is drawn.
+    pub fn kit(&self, dark: bool, code: TextStyle) -> Kit {
+        let from = self.colors(dark);
+        let mut k = Kit::neutral(dark);
+        k.ty.mono = code;
+        // Rows and other things to pick from have square corners.
+        k.radius.xs = 0.0;
+        k.radius.sm = 0.0;
+        k.radius.md = 0.0;
+        let c = &mut k.c;
 
-    c.border_muted = light(0.08);
-    c.border_base = light(0.1);
-    c.border_strong = light(0.2);
-    c.border_focus = rgb(BLUE_400);
-    c.border_weak = light(0.08);
-    c.border_hover = light(0.2);
-    c.border_active = rgb(BLUE_400);
-    c.border_disabled = light(0.08);
-    c.std_border = light(0.16);
+        c.page = from.base.0;
+        c.bg_base = from.base.0;
+        c.bg_deep = from.deep.0;
+        c.layer_01 = from.layer_01.0;
+        c.layer_02 = from.layer_02.0;
+        c.layer_03 = from.layer_03.0;
+        c.layer_04 = from.layer_04.0;
+        c.bg_inverse = from.inverse.0;
+        c.bg_contrast = from.contrast.0;
+        c.bg_button_neutral = from.button.0;
+        c.bg_icon_button_contrast = from.icon.0;
+        c.bg_accent = from.accent.0;
 
-    c.hover = light(0.06);
-    c.pressed = light(0.1);
-    c.scrim = Color::BLACK.alpha(0.6);
+        c.text_base = from.text.0;
+        c.text_muted = from.text_muted.0;
+        c.text_faint = from.text_faint.0;
+        c.text_inverse = from.text_inverse.0;
+        c.text_contrast = from.text_contrast.0;
+        c.text_accent = from.text_accent.0;
+        c.text_strong = from.text.0;
+        c.text_weak = from.text_muted.0;
+        c.text_invert_strong = from.text_inverse.0;
+        c.std_text = from.text.0;
 
-    c.surface_base = rgb(GREY_1000);
-    c.surface_weak = rgb(GREY_1000);
-    c.surface_hover = light(0.06);
-    c.surface_raised = rgb(GREY_1000);
-    c.surface_raised_base = rgb(GREY_1000);
-    c.surface_raised_hover = rgb(GREY_900);
-    c.surface_float = rgb(GREY_900);
-    c.surface_disabled = rgb(GREY_1000);
+        c.icon_base = from.icon.0;
+        c.icon_muted = from.icon_muted.0;
+        c.icon_faint = from.icon_faint.0;
+        c.icon_inverse = from.text_inverse.0;
+        c.icon_contrast = from.text_contrast.0;
+        c.icon_accent = from.text_accent.0;
+        c.icon_weaker = from.icon_muted.0;
+        c.std_icon = from.icon_muted.0;
+        c.std_icon_invert = from.text_inverse.0;
+        c.std_icon_strong = from.text.0;
 
-    c.success = state(0x14361d, 0x6bd586, 0x1d783c);
-    c.warning = state(0x4b4025, 0xf2cf76, 0xac8833);
-    c.danger = state(0x461516, 0xf17471, 0x97252b);
-    c.info = state(0x021945, 0x7698fd, 0x2c47c8);
+        c.border_muted = from.border_muted.0;
+        c.border_base = from.border.0;
+        c.border_strong = from.border_strong.0;
+        c.border_focus = from.focus.0;
+        c.border_weak = from.border_muted.0;
+        c.border_hover = from.border_strong.0;
+        c.border_active = from.focus.0;
+        c.border_disabled = from.border_muted.0;
+        c.std_border = from.border_strong.0;
 
-    let ring = Shadow {
-        spread: 0.5,
-        color: light(0.16),
-        ..Shadow::default()
-    };
-    let raised = |y: f32| {
-        let drop = |y: f32| Shadow {
-            y,
-            blur: y * 2.0,
-            color: Color::BLACK.alpha(0.3),
+        c.hover = from.hover.0;
+        c.pressed = from.pressed.0;
+        c.scrim = from.scrim.0;
+
+        c.surface_base = from.layer_01.0;
+        c.surface_weak = from.layer_01.0;
+        c.surface_hover = from.hover.0;
+        c.surface_raised = from.layer_01.0;
+        c.surface_raised_base = from.layer_01.0;
+        c.surface_raised_hover = from.layer_02.0;
+        c.surface_float = from.layer_02.0;
+        c.surface_disabled = from.layer_01.0;
+
+        c.success = state(from.success);
+        c.warning = state(from.warning);
+        c.danger = state(from.danger);
+        c.info = state(from.info);
+
+        let ring = Shadow {
+            spread: 0.5,
+            color: from.border_strong.0,
             ..Shadow::default()
         };
-        vec![drop(y), drop(y * 2.0), ring]
-    };
-    k.elevation.raised = raised(1.0);
-    k.elevation.floating = raised(4.0);
-    k.elevation.overlay = raised(8.0);
-    k
+        let depth = if dark { 0.3 } else { 0.08 };
+        let raised = |y: f32| {
+            let drop = |y: f32| Shadow {
+                y,
+                blur: y * 2.0,
+                color: Color::BLACK.alpha(depth),
+                ..Shadow::default()
+            };
+            vec![drop(y), drop(y * 2.0), ring]
+        };
+        k.elevation.raised = raised(1.0);
+        k.elevation.floating = raised(4.0);
+        k.elevation.overlay = raised(8.0);
+        k
+    }
+
+    pub fn syntax(&self, dark: bool, k: &Kit) -> SyntaxTheme {
+        let from = self.colors(dark);
+        let colors = [
+            (Syntax::Keyword, from.keyword),
+            (Syntax::Function, from.function),
+            (Syntax::Heading, from.keyword),
+            (Syntax::String, from.string),
+            (Syntax::Regex, from.regex),
+            (Syntax::Type, from.type_),
+            (Syntax::Number, from.constant),
+            (Syntax::Attribute, from.attribute),
+            (Syntax::Link, from.link),
+            (Syntax::Property, from.property),
+            (Syntax::Variable, from.property),
+            (Syntax::Parameter, from.text),
+            (Syntax::Comment, from.comment),
+            (Syntax::Punctuation, from.punctuation),
+            (Syntax::Operator, from.operator),
+            (Syntax::Inserted, from.success[1]),
+            (Syntax::Deleted, from.danger[1]),
+        ];
+        colors
+            .into_iter()
+            .fold(SyntaxTheme::from_kit(k), |theme, (kind, color)| {
+                theme.with(kind, color.0)
+            })
+    }
 }
 
-/// The kinds of token get the colors OpenCode gives them in its `highlight-theme.tsx`.
-pub fn syntax(k: &Kit) -> SyntaxTheme {
-    let (pink, green, orange) = (rgb(0xf799c6), rgb(0x96e3a6), rgb(0xffc1a4));
-    let (purple, cyan, blue) = (rgb(0x9e99f7), rgb(0x93e9f6), rgb(BLUE_400));
-    let colors = [
-        (Syntax::Keyword, pink),
-        (Syntax::Function, pink),
-        (Syntax::Heading, pink),
-        (Syntax::String, green),
-        (Syntax::Regex, green),
-        (Syntax::Type, purple),
-        (Syntax::Number, cyan),
-        (Syntax::Attribute, orange),
-        (Syntax::Link, blue),
-        (Syntax::Property, k.c.text_base),
-        (Syntax::Variable, k.c.text_base),
-        (Syntax::Parameter, k.c.text_base),
-        (Syntax::Comment, k.c.text_muted),
-        (Syntax::Punctuation, k.c.text_muted),
-        (Syntax::Operator, k.c.text_muted),
-        (Syntax::Inserted, k.c.success.fg),
-        (Syntax::Deleted, k.c.danger.fg),
-    ];
-    colors
-        .into_iter()
-        .fold(SyntaxTheme::from_kit(k), |theme, (kind, color)| {
-            theme.with(kind, color)
-        })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_themes_by_name_and_id() {
+        assert_eq!(find(DEFAULT), Some(0));
+        assert_eq!(find("tokyonight"), find("Tokyonight"));
+        assert_eq!(find("rosepine"), find("rose pine"));
+        assert_eq!(find("no such theme"), None);
+        assert!(all().len() > 40);
+    }
 }

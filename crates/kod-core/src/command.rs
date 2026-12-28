@@ -76,6 +76,9 @@ commands! {
     ToggleComment, "edit.toggle_comment", "Toggle Comment", ["mod+/"];
     ToggleSidebar, "view.toggle_sidebar", "Toggle Sidebar", ["mod+b"];
     RefreshFiles, "workspace.refresh", "Refresh File Tree", ["f5"];
+    ChooseTheme, "view.theme", "Choose Theme", [];
+    SwitchAppearance, "view.appearance", "Switch Light and Dark", [];
+    ToggleMinimap, "view.toggle_minimap", "Toggle Minimap", [];
     ZoomIn, "view.zoom_in", "Zoom In", ["mod+=", "mod+plus"];
     ZoomOut, "view.zoom_out", "Zoom Out", ["mod+-"];
     ResetZoom, "view.reset_zoom", "Reset Zoom", ["mod+0"];

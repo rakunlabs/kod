@@ -1,5 +1,6 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -7,6 +8,7 @@ use std::time::Duration;
 
 use kod_core::command::Command;
 use kod_core::file::{self, Format, LoadError, Loaded, SaveError, Stamp};
+use kod_core::git::{Change, Status};
 use kod_core::search::Matches;
 use kod_core::text::toggle_comment;
 use kod_core::workspace::{self, Listing};
@@ -20,12 +22,16 @@ use rune_kit::shell::{PaneState, TabDragState, TabReorder};
 use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 
 use crate::find::Find;
+use crate::git::{Base, Git};
 use crate::lsp::{Lsp, Mark, ServerId};
-use crate::picker::{Picker, PickerKind};
-use crate::settings::Config;
+use crate::minimap::Minimap;
+use crate::picker::{Choice, Picker, PickerKind};
+use crate::settings::{Appearance, AutoSave, Config};
 use crate::status::{StatusMenus, Zoom};
 
 pub type DocId = u64;
+
+const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
 
 /// A place in a file that may not be open yet.
 pub struct Place {
@@ -68,6 +74,12 @@ pub struct Doc {
     pub project: Option<PathBuf>,
     /// Problems in the text, by position.
     pub marks: Vec<Mark>,
+    /// Where the text differs from the version in git.
+    pub changes: Rc<[Change]>,
+    pub base: Base,
+    pub minimap: Minimap,
+    /// The text that is going to be saved by itself.
+    auto_saving: Option<(u64, Format)>,
     /// The length of the text when [`Self::changed`] last ran.
     len: usize,
     /// The text on disk, as last read or written.
@@ -145,6 +157,19 @@ pub enum Message {
         server: ServerId,
         event: kod_lsp::Event,
     },
+    GitStatus {
+        root: PathBuf,
+        status: Option<Status>,
+    },
+    GitBase {
+        id: DocId,
+        path: PathBuf,
+        text: Option<String>,
+    },
+    AutoSave {
+        id: DocId,
+        version: (u64, Format),
+    },
     FontChecked {
         font: String,
         installed: bool,
@@ -172,6 +197,7 @@ pub struct App {
     pub find: Find,
     pub picker: Option<Picker>,
     pub lsp: Lsp,
+    pub git: Git,
     /// Counts folder searches, so that an outdated one can tell and stop.
     pub search_generation: Arc<AtomicU64>,
     languages: Registry,
@@ -221,6 +247,7 @@ impl App {
             find: Find::default(),
             picker: None,
             lsp: Lsp::default(),
+            git: Git::default(),
             search_generation: Arc::default(),
             languages,
             keys: keys.collect(),
@@ -314,6 +341,9 @@ impl App {
                 } => self.saved(id, path, project, (text, format), result, tx),
                 Message::Searched { generation, result } => self.searched(generation, result),
                 Message::Server { server, event } => self.on_server(server, event, tx),
+                Message::GitStatus { root, status } => self.git_status(root, status),
+                Message::GitBase { id, path, text } => self.git_base(id, path, text),
+                Message::AutoSave { id, version } => self.auto_save(id, version, tx),
                 Message::FontChecked { font, installed } => {
                     if !installed {
                         self.notice = Some(format!("The font {font} is not installed"));
@@ -325,6 +355,8 @@ impl App {
         self.sync_servers();
         changed |= self.check_menu();
         changed |= self.sync_find();
+        changed |= self.sync_changes();
+        self.schedule_auto_save();
         changed
     }
 
@@ -484,6 +516,15 @@ impl App {
             Command::ToggleComment => self.toggle_comment(),
             Command::ToggleSidebar => self.sidebar.toggle(),
             Command::RefreshFiles => self.refresh_files(),
+            Command::ChooseTheme => self.open_picker(PickerKind::Themes, tx),
+            Command::SwitchAppearance => {
+                let next = match self.config.appearance {
+                    Appearance::Light => "dark",
+                    Appearance::Dark | Appearance::System => "light",
+                };
+                self.change_setting("appearance", next);
+            }
+            Command::ToggleMinimap => self.change_setting("minimap", !self.config.minimap),
             Command::ZoomIn => self.step_zoom(1),
             Command::ZoomOut => self.step_zoom(-1),
             Command::ResetZoom => self.set_zoom(100),
@@ -504,6 +545,8 @@ impl App {
         self.files = TreeModel::new();
         self.paths.clear();
         self.root = Some(root);
+        self.git.files = Rc::default();
+        self.git.head.clear();
         self.stop_idle_servers();
         self.refresh_files();
     }
@@ -514,6 +557,7 @@ impl App {
                 listing: workspace::list(&root),
                 root,
             });
+            self.refresh_git();
         }
     }
 
@@ -609,6 +653,7 @@ impl App {
             Ok(loaded) => {
                 let id = self.add_doc(Some(path), Some(project), loaded);
                 self.show(id, place, tx);
+                self.load_base(id);
             }
             Err(e) => self.notice = Some(format!("Could not open {}: {e}", path.display())),
         }
@@ -636,6 +681,10 @@ impl App {
             layout: CodeLayoutHandle::new(),
             project,
             marks: Vec::new(),
+            changes: Rc::new([]),
+            base: Base::default(),
+            minimap: Minimap::default(),
+            auto_saving: None,
             len: loaded.text.len(),
             saved: loaded.text,
             saved_format: loaded.format,
@@ -651,7 +700,7 @@ impl App {
         self.languages.for_path(path?).cloned()
     }
 
-    fn reload(&mut self, id: DocId) {
+    pub fn reload(&mut self, id: DocId) {
         if let Some(path) = self.doc(id).and_then(|doc| doc.path.clone()) {
             self.spawn(move || Message::Reloaded {
                 id,
@@ -682,12 +731,7 @@ impl App {
     pub fn select(&mut self, id: DocId, tx: &mut Tx) {
         let Some(doc) = self.doc(id) else { return };
         let [x, y] = doc.layout.scroll_offset();
-        // The path CodeEditor gives its viewport when it draws a scroll bar.
-        tx.scroll_to_instant(
-            format!("{}/scroll-scroll-area/scroll", editor_key(id)),
-            x,
-            y,
-        );
+        tx.scroll_to_instant(scroll_key(id), x, y);
         self.active = Some(id);
         self.focus_editor(tx);
     }
@@ -920,9 +964,68 @@ impl App {
         }
         if is_new {
             self.refresh_files();
+        } else {
+            self.refresh_git();
         }
         if self.quitting {
             self.continue_quit(tx);
+        }
+    }
+
+    pub fn focus_changed(&mut self, focused: bool) {
+        if focused {
+            // Another program may have used git in the meantime.
+            self.refresh_git();
+        } else if self.config.auto_save == AutoSave::Focus {
+            let unsaved = self.docs.iter().filter(|doc| self.can_auto_save(doc));
+            let unsaved: Vec<_> = unsaved.map(|doc| doc.id).collect();
+            for id in unsaved {
+                self.write_again(id);
+            }
+        }
+    }
+
+    fn can_auto_save(&self, doc: &Doc) -> bool {
+        // Half a setting would only give errors.
+        doc.dirty && doc.path.is_some() && doc.path != self.config.file()
+    }
+
+    fn write_again(&mut self, id: DocId) {
+        if let Some(path) = self.doc(id).and_then(|doc| doc.path.clone()) {
+            self.write(id, path, false);
+        }
+    }
+
+    fn schedule_auto_save(&mut self) {
+        if self.config.auto_save != AutoSave::Delay {
+            return;
+        }
+        let unsaved = self.docs.iter().filter(|doc| self.can_auto_save(doc));
+        let unsaved = unsaved.map(|doc| (doc.id, (doc.edit.content_revision(), doc.format)));
+        for (id, version) in unsaved.collect::<Vec<_>>() {
+            let Some(doc) = self.doc_mut(id) else {
+                continue;
+            };
+            if doc.auto_saving.replace(version) != Some(version) {
+                self.spawn_after(AUTO_SAVE_DELAY, move || Message::AutoSave { id, version });
+            }
+        }
+    }
+
+    fn auto_save(&mut self, id: DocId, version: (u64, Format), tx: &mut Tx) {
+        let Some(doc) = self.doc(id) else { return };
+        let same = (doc.edit.content_revision(), doc.format) == version;
+        if same && self.can_auto_save(doc) && self.prompt.is_none() {
+            self.save(id, tx);
+        }
+    }
+
+    /// The theme to draw with: while choosing one, the one that is pointed at.
+    pub fn theme(&self) -> usize {
+        let choice = self.picker.as_ref();
+        match choice.and_then(|picker| picker.choices.get(picker.active)) {
+            Some(Choice::Theme(index)) => *index,
+            _ => self.config.theme,
         }
     }
 
@@ -1042,4 +1145,9 @@ fn line_bounds(edit: &TextEdit, line: usize) -> Range<usize> {
 
 pub fn editor_key(id: DocId) -> String {
     format!("editor-{id}")
+}
+
+/// The path CodeEditor gives its viewport when it draws a scroll bar.
+pub fn scroll_key(id: DocId) -> String {
+    format!("{}/scroll-scroll-area/scroll", editor_key(id))
 }

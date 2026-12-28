@@ -1,6 +1,12 @@
 # kod's settings. They apply as soon as you save this file.
 # Remove the # in front of a setting to change it.
 
+# The colors. "Choose Theme" in the View menu shows them all.
+# theme = "OpenCode"
+
+# "dark", "light", or "system" to follow the system.
+# appearance = "dark"
+
 # The font of the text. It can be one that is installed on the system,
 # or one whose .ttf or .otf file is in the "fonts" folder next to this file.
 # font = "OpenMono"
@@ -13,3 +19,10 @@
 
 # Draw signs such as -> and != as one.
 # ligatures = true
+
+# Show the small picture of the text at the right.
+# minimap = true
+
+# Save files by themselves: "off", "delay" for a second after you stop typing,
+# or "focus" when you go to another window.
+# auto_save = "off"

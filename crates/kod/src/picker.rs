@@ -10,6 +10,7 @@ use kod_core::search::{self, Match, Matches, Query};
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use crate::app::{App, Message, Place};
+use crate::theme;
 
 const MAX_FILES: usize = 200;
 /// How long typing has to pause before a folder search starts.
@@ -22,6 +23,7 @@ pub enum PickerKind {
     Commands,
     Line,
     Search,
+    Themes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +33,8 @@ pub enum Choice {
     /// A line, and a column in characters. Both count from 0.
     Line(usize, usize),
     Match(Match),
+    /// An index in [`theme::all`].
+    Theme(usize),
 }
 
 pub struct Picker {
@@ -92,12 +96,20 @@ impl App {
                     .map(|index| Choice::Command(*commands[index]))
                     .collect()
             }
+            PickerKind::Themes => {
+                let names: Vec<_> = theme::all().iter().map(|theme| &theme.name).collect();
+                let found = search::fuzzy(&names, &query, names.len());
+                found.into_iter().map(Choice::Theme).collect()
+            }
             PickerKind::Line => parse_line(&query).into_iter().collect(),
             PickerKind::Search => return self.search_folder(&query),
         };
         if let Some(picker) = &mut self.picker {
             picker.choices = choices;
-            picker.active = 0;
+            // The list of themes starts at the one in use, as it shows the active one.
+            let used = Choice::Theme(self.config.theme);
+            let at = picker.choices.iter().position(|choice| *choice == used);
+            picker.active = at.filter(|_| query.is_empty()).unwrap_or(0);
         }
     }
 
@@ -187,6 +199,9 @@ impl App {
             Choice::File(path) => self.open_entry(&path, None, tx),
             Choice::Command(command) => self.run(command, tx),
             Choice::Line(line, column) => self.go_to_line(line, column, tx),
+            Choice::Theme(index) => {
+                self.change_setting("theme", theme::all()[index].name.as_str());
+            }
             Choice::Match(found) => {
                 self.open_entry(&found.path, Some(Place::new(found.line, found.columns)), tx);
             }

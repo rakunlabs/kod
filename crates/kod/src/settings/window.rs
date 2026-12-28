@@ -1,22 +1,30 @@
-//! The window that shows the settings. It keeps none of them: it reads the ones in use, and
+//! The tab that shows the settings. It keeps none of them: it reads the ones in use, and
 //! writes changes to the settings file.
 
 use std::collections::HashMap;
 
 use kod_core::command::Command;
-use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune::{Color, El, Icon, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, Kit, NumberField, NumberFieldState,
-    SegmentedControl, Switch, TextInput,
+    Button, ButtonVariant, ControlSize, Kit, NumberField, NumberFieldState, SegmentedControl,
+    Switch, TextInput,
 };
 use toml::{Table, Value};
 
-use super::Settings;
+use super::{Settings, about};
 use crate::app::App;
-use crate::view::notice_bar;
+use crate::viewer::Viewer;
 
-const WIDTH: f32 = 720.0;
-const HEIGHT: f32 = 620.0;
+/// The page is not wider than this.
+const WIDTH: f32 = 760.0;
+const MENU_WIDTH: f32 = 180.0;
+const ABOUT: &str = "About";
+
+pub static ICON: Icon = Icon {
+    name: "kod-settings",
+    view: 16.0,
+    body: r#"<path d="M2 4.5H9M12 4.5H14M9.5 3H11.5V6H9.5ZM2 11.5H4M7 11.5H14M4.5 10H6.5V13H4.5Z" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,
+};
 /// What an empty font is called.
 pub const SAME_FONT: &str = "Same as the text";
 const QUERY_KEY: &str = "settings-query";
@@ -95,6 +103,13 @@ pub const ENTRIES: &[Entry] = &[
         },
     },
     Entry {
+        name: "keys",
+        group: "Text",
+        title: "Keys",
+        help: "Edit as in most editors, or with the modes of Vim or Helix.",
+        control: Control::Choice(&[("standard", "Standard"), ("vim", "Vim"), ("helix", "Helix")]),
+    },
+    Entry {
         name: "ligatures",
         group: "Text",
         title: "Ligatures",
@@ -156,44 +171,63 @@ pub const ENTRIES: &[Entry] = &[
     },
 ];
 
-pub struct SettingsWindow {
+pub struct SettingsPage {
     query: TextEdit,
     /// What is being typed in the number fields, by the setting's name.
     numbers: HashMap<&'static str, NumberFieldState>,
+    section: &'static str,
 }
 
-impl App {
-    pub fn open_settings(&mut self, tx: &mut Tx) {
+impl Default for SettingsPage {
+    fn default() -> Self {
         let is_number = |entry: &&Entry| matches!(entry.control, Control::Number { .. });
         let numbers = ENTRIES.iter().filter(is_number);
-        self.settings_window = Some(SettingsWindow {
+        Self {
             query: TextEdit::new(""),
             numbers: numbers
                 .map(|entry| (entry.name, NumberFieldState::empty()))
                 .collect(),
-        });
-        self.focus_settings(tx);
+            section: ENTRIES[0].group,
+        }
+    }
+}
+
+/// The names of the sections, in order.
+fn sections() -> Vec<&'static str> {
+    let mut all: Vec<_> = ENTRIES.iter().map(|entry| entry.group).collect();
+    all.dedup();
+    all.push(ABOUT);
+    all
+}
+
+impl App {
+    pub fn open_settings(&mut self, tx: &mut Tx) {
+        let open = self.docs.iter().find(|doc| doc.is_settings());
+        let id = match open.map(|doc| doc.id) {
+            Some(id) => id,
+            None => {
+                self.settings_page = SettingsPage::default();
+                self.add_page(Viewer::Settings)
+            }
+        };
+        self.select(id, tx);
     }
 
-    pub fn close_settings(&mut self, tx: &mut Tx) {
-        self.settings_window = None;
-        self.focus_editor(tx);
+    pub fn open_about(&mut self, tx: &mut Tx) {
+        self.open_settings(tx);
+        self.show_section(ABOUT);
+    }
+
+    fn show_section(&mut self, section: &'static str) {
+        self.settings_page.section = section;
+        self.settings_page.query = TextEdit::new("");
     }
 
     pub fn focus_settings(&self, tx: &mut Tx) {
         tx.focus_when_shown(QUERY_KEY, false);
-    }
-
-    /// Handles the shortcuts while the window is open. Most act on what is behind it.
-    pub fn settings_key(&mut self, command: Option<Command>, tx: &mut Tx) -> bool {
-        use Command::*;
-        match command {
-            None => return false,
-            Some(OpenSettings | CloseTab) => self.close_settings(tx),
-            Some(command @ (ZoomIn | ZoomOut | ResetZoom)) => self.run(command, tx),
-            Some(_) => {}
+        if let Some(id) = self.active {
+            tx.scroll_into_view_in("tabs-scroll", format!("t-{id}"));
         }
-        true
     }
 }
 
@@ -205,72 +239,97 @@ impl Entry {
     }
 }
 
-pub fn dialog(app: &App, k: &Kit, layer: &mut Vec<El>) {
-    let Some(window) = &app.settings_window else {
-        return;
-    };
-    let used = app.config.settings.table();
-    let defaults = Settings::default().table();
-    let query = window.query.text.to_lowercase();
-    let mut list = col().w_full().px(20.0).pb(16.0);
-    let mut group = "";
-    for entry in ENTRIES.iter().filter(|entry| entry.matches(&query)) {
-        if entry.group != group {
-            group = entry.group;
-            let title = text(group).font(k.ty.small_medium).color(k.c.text_accent);
-            list = list.child(title.pt(18.0).pb(4.0).key(format!("group-{group}")));
-        }
-        list = list.child(setting(entry, window, &used, &defaults, k));
-    }
-    if group.is_empty() {
-        let none = text("No settings match").font(k.ty.small);
-        list = list.child(none.color(k.c.text_faint).pt(18.0));
-    }
-    let input = TextInput::new(&window.query)
+pub fn page(app: &App, height: f32, k: &Kit) -> El {
+    let page = &app.settings_page;
+    let query = page.query.text.trim().to_lowercase();
+    let menu = sections().into_iter().map(|section| {
+        let on = query.is_empty() && page.section == section;
+        let ink = if on { k.c.text_base } else { k.c.text_muted };
+        row()
+            .key(format!("section-{section}"))
+            .role("button")
+            .label(section)
+            .w_full()
+            .h(28.0)
+            .px(10.0)
+            .center_y()
+            .fill(if on { k.c.pressed } else { Color::TRANSPARENT })
+            .hover(k.c.hover)
+            .on_press(move |app: &mut App| app.show_section(section))
+            .child(text(section).font(k.ty.small).color(ink))
+    });
+    let input = TextInput::new(&page.query)
         .label("Search settings")
-        .placeholder("Search settings")
+        .placeholder("Search")
         .leading_icon(k.glyph.search)
         .width(None)
-        .autofocus()
-        .on_edit_opt(|app: &mut App| app.settings_window.as_mut().map(|w| &mut w.query))
+        .on_edit(|app: &mut App| &mut app.settings_page.query)
         .build(k)
         .key(QUERY_KEY);
-    let list = col()
-        .key("settings-list")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(list);
     let file = Button::new("Open settings.toml")
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
         .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::OpenSettingsFile, tx))
         .build(k)
         .key("settings-file");
-    let body = col()
-        .w_full()
+    let menu = col()
+        .key("settings-menu")
+        .w(MENU_WIDTH)
         .h_full()
-        .child(row().w_full().px(20.0).py(4.0).child(input))
-        .child(list)
-        .children(app.notice.as_ref().map(|notice| notice_bar(notice, k)));
-    Dialog::new("settings", "Settings")
-        .header_action(file)
-        .body_padded(false)
-        .body_scrollable(false)
-        .width(WIDTH)
-        .height(HEIGHT)
-        .open(true)
-        .on_close_tx(|app: &mut App, tx| app.close_settings(tx))
-        .child(body)
-        .build(k, layer);
+        .px(8.0)
+        .py(12.0)
+        .gap(2.0)
+        .fill(k.c.bg_deep)
+        .child(row().w_full().pb(8.0).child(input))
+        .children(menu)
+        .child(el().grow(1.0))
+        .child(file);
+
+    let used = app.config.settings.table();
+    let defaults = Settings::default().table();
+    let mut list = col().w_full().max_w(WIDTH).px(24.0).pb(24.0);
+    let mut group = "";
+    let shown = |entry: &&Entry| {
+        if query.is_empty() {
+            entry.group == page.section
+        } else {
+            entry.matches(&query)
+        }
+    };
+    for entry in ENTRIES.iter().filter(shown) {
+        if entry.group != group {
+            group = entry.group;
+            let title = text(group).font(k.ty.body_medium).color(k.c.text_base);
+            list = list.child(title.pt(18.0).pb(4.0).key(format!("group-{group}")));
+        }
+        list = list.child(setting(entry, page, &used, &defaults, k));
+    }
+    if query.is_empty() && page.section == ABOUT {
+        list = list.child(about::view(k));
+    } else if group.is_empty() {
+        let none = text("No settings match").font(k.ty.small);
+        list = list.child(none.color(k.c.text_faint).pt(18.0));
+    }
+    let list = col()
+        .key("settings-list")
+        .w_full()
+        .h(height)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(list);
+    row()
+        .key("settings")
+        .w_full()
+        .h(height)
+        .child(menu)
+        .child(el().w(1.0).h_full().fill(k.c.border_base))
+        .child(col().grow(1.0).min_w(0.0).child(k.scroll_bar(list)))
 }
 
 fn setting(
     entry: &'static Entry,
-    window: &SettingsWindow,
+    page: &SettingsPage,
     used: &Table,
     defaults: &Table,
     k: &Kit,
@@ -303,11 +362,11 @@ fn setting(
         .center_y()
         .child(about)
         .children(changed.then_some(reset))
-        .child(control(entry, window, used.get(name), k).key(format!("setting-{name}")))
+        .child(control(entry, page, used.get(name), k).key(format!("setting-{name}")))
         .child(line.h(1.0).w_full().fill(k.c.border_muted).key("line"))
 }
 
-fn control(entry: &'static Entry, window: &SettingsWindow, value: Option<&Value>, k: &Kit) -> El {
+fn control(entry: &'static Entry, page: &SettingsPage, value: Option<&Value>, k: &Kit) -> El {
     let name = entry.name;
     match &entry.control {
         Control::Switch => {
@@ -326,7 +385,13 @@ fn control(entry: &'static Entry, window: &SettingsWindow, value: Option<&Value>
             let current = value.and_then(Value::as_str);
             let at = choices.iter().position(|(id, _)| Some(*id) == current);
             let labels: Vec<_> = choices.iter().map(|(_, label)| *label).collect();
-            SegmentedControl::new(&labels, at)
+            let control = SegmentedControl::new(&labels, at);
+            // Its own fill is the color of the page.
+            let control = match at {
+                Some(at) => control.segment_active_fill(at, k.c.layer_04),
+                None => control,
+            };
+            control
                 .label(entry.title)
                 .fit()
                 .flat()
@@ -335,7 +400,7 @@ fn control(entry: &'static Entry, window: &SettingsWindow, value: Option<&Value>
         }
         &Control::Number { from, to, step } => {
             let number = value.and_then(Value::as_float).map(rounded);
-            let Some(state) = window.numbers.get(name) else {
+            let Some(state) = page.numbers.get(name) else {
                 return el();
             };
             NumberField::new(state)
@@ -348,9 +413,7 @@ fn control(entry: &'static Entry, window: &SettingsWindow, value: Option<&Value>
                 .controlled_value(number)
                 .stepper(true)
                 .width(Some(120.0))
-                .on_edit_opt(move |app: &mut App| {
-                    app.settings_window.as_mut()?.numbers.get_mut(name)
-                })
+                .on_edit_opt(move |app: &mut App| app.settings_page.numbers.get_mut(name))
                 .on_commit(move |app: &mut App, new| {
                     // Leaving the field also commits.
                     if let Some(new) = new.map(rounded).filter(|_| new != number) {

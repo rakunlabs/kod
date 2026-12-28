@@ -110,7 +110,7 @@ While you type in the terminal, most shortcuts go to the program in it. `Ctrl+Sh
 
 ### Settings
 
-`Ctrl+,` opens the settings. What you change there goes to the settings file, `~/.config/kod/settings.toml`, or `%APPDATA%\kod\settings.toml` on Windows. `Reset` puts the default back. You can also edit the file, with `Open settings.toml` in the same window. Changes apply when you save it.
+`Ctrl+,` opens the settings in a tab. What you change there goes to the settings file, `~/.config/kod/settings.toml`, or `%APPDATA%\kod\settings.toml` on Windows. `Reset` puts the default back. You can also edit the file, with `Open settings.toml` in the same tab. Changes apply when you save it.
 
 ```toml
 theme = "Tokyonight"
@@ -118,6 +118,7 @@ appearance = "system"  # or "dark", "light"
 font = "JetBrains Mono"
 font_size = 14
 line_height = 1.6
+keys = "vim"           # or "helix", "standard"
 ligatures = false
 terminal_font = "FiraCode Nerd Font Mono"
 terminal_font_size = 12
@@ -146,6 +147,16 @@ Replacing in the folder has the same options. kod first says how many matches in
 ### Files
 
 Right click the tree to create, rename, cut, copy, paste or delete files and folders. A name with `/` in it also creates the folders. `Ctrl` or `Shift` and a click select several. Drag files to move them, or hold `Ctrl` as you drop them to copy. You can also drop files from other programs. While the tree has the focus, `F2`, `Delete`, `Ctrl+X`, `Ctrl+C` and `Ctrl+V` work on files. Nothing replaces a file that exists. Deleted files go to the trash. Files in WSL have none on Windows, so kod asks before it deletes them for good.
+
+### Vim and Helix
+
+`keys` in the settings turns on the modes of Vim or Helix. The status bar shows the mode. Outside of insert mode, keys such as `Ctrl+D`, `Ctrl+F`, `Ctrl+R` and `Ctrl+V` do what they do there. Other shortcuts, and all but `Ctrl+W` in insert mode, stay those of kod.
+
+- Vim: moves, counts, operators, text objects, registers, `.`, visual, line and block mode, `/`, `*`, and `gd`, `K`, `grn`, `gra`, `grr` for the language server.
+- Helix: moves that select, `x`, `s`, `S`, `C`, `mi`, `ma`, `ms`, `mr`, `md`, `Space` and `g` menus.
+- `:` takes `w`, `q`, `wq`, `qa`, `e file`, a line number, and `%s/old/new/g`. Patterns are regular expressions as in the rest of kod.
+
+Macros, marks and `:set` are missing.
 
 ### Tabs
 

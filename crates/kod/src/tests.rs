@@ -671,7 +671,9 @@ fn settings_apply_when_saved() {
     let before = rt.state.config.style;
     command(&mut rt, ',');
     click(&mut rt, "settings-file");
-    wait(&mut rt, "the settings", |app| app.active.is_some());
+    wait(&mut rt, "the settings", |app| app.docs.len() == 2);
+    rt.update(|app, tx| app.remove(app.docs[0].id, tx));
+    rt.settle_all();
     assert!(config.join("fonts").is_dir());
 
     let save = |rt: &mut Runtime<App>, text: &str| {
@@ -1347,7 +1349,7 @@ fn goes_back_and_forward_through_files() {
 }
 
 #[test]
-fn the_settings_window_writes_the_file() {
+fn the_settings_tab_writes_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let mut rt = open(&[]);
     rt.state.load_settings(dir.path().to_path_buf());
@@ -1360,26 +1362,34 @@ fn the_settings_window_writes_the_file() {
     assert!(rt.state.config.settings.minimap);
     assert!(file().contains("\n# minimap = true\n"), "{}", file());
 
+    click(&mut rt, "section-Text");
     click(&mut rt, "setting-font_size");
     press(&mut rt, Key::Up, Mods::NONE);
     assert_eq!(rt.state.config.settings.font_size, 14.0);
     assert!(file().contains("\nfont_size = 14\n"), "{}", file());
 
-    // The list of themes goes over the window, and back to it.
+    // The search looks in all sections.
+    click(&mut rt, "settings-query");
+    type_text(&mut rt, "colors of the window");
     click(&mut rt, "setting-theme");
     type_text(&mut rt, "dracula");
     press(&mut rt, Key::Enter, Mods::NONE);
     assert_eq!(rt.state.config.settings.theme, "Dracula");
-    assert!(rt.state.settings_window.is_some());
+    assert!(rt.state.active_doc().unwrap().is_settings());
+    click(&mut rt, "section-Text");
     click(&mut rt, "setting-font");
     wait(&mut rt, "the fonts", |app| {
         app.picker.as_ref().is_some_and(|p| !p.choices.is_empty())
     });
     press(&mut rt, Key::Escape, Mods::NONE);
-    assert!(rt.state.picker.is_none() && rt.state.settings_window.is_some());
+    assert!(rt.state.picker.is_none());
+    rt.update(|app, tx| app.run(kod_core::command::Command::About, tx));
+    rt.frame(1.0 / 60.0);
     rt.settle_all();
-    press(&mut rt, Key::Escape, Mods::NONE);
-    assert!(rt.state.settings_window.is_none());
+    assert!(rt.find("about-link").is_some());
+    assert_eq!(rt.state.docs.len(), 1);
+    command(&mut rt, 'w');
+    assert!(rt.state.docs.is_empty());
     assert_eq!(rt.state.notice, None);
 }
 
@@ -1656,4 +1666,55 @@ fn shows_the_columns_of_a_csv_file() {
     let cells = rt.elements();
     let shows = |label: &str| cells.iter().any(|e| e.text.as_deref() == Some(label));
     assert!(shows("x;y") && shows("Ada, Countess"));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn edits_with_the_keys_of_vim() {
+    let (_dir, path, mut rt) = open_file("one two\nthree one\n");
+    rt.state.modes.set_style(kod_core::modal::Style::Vim);
+    let text = |rt: &Runtime<App>| rt.state.docs[0].edit.text.clone();
+    let mode = |rt: &Runtime<App>| rt.state.modes.status().unwrap().0;
+    assert_eq!(mode(&rt), "NORMAL");
+    type_text(&mut rt, "wcwx y");
+    assert_eq!(mode(&rt), "INSERT");
+    press(&mut rt, Key::Escape, Mods::NONE);
+    assert_eq!(
+        (mode(&rt), text(&rt)),
+        ("NORMAL", "one x y\nthree one\n".into())
+    );
+    // The word that was deleted and all that was typed are one step.
+    type_text(&mut rt, "u");
+    assert_eq!(text(&rt), "one two\nthree one\n");
+    press(&mut rt, Key::Command('r'), Mods::CMD);
+    assert_eq!(text(&rt), "one x y\nthree one\n");
+
+    type_text(&mut rt, "gg/one");
+    rt.settle_all();
+    press(&mut rt, Key::Enter, Mods::NONE);
+    rt.settle_all();
+    assert!(!rt.state.find.open);
+    assert_eq!((selected(&rt), mode(&rt)), ((14, 14), "NORMAL"));
+    type_text(&mut rt, "n");
+    assert_eq!(selected(&rt), (0, 0));
+
+    type_text(&mut rt, "yyjp");
+    let request = rt.take_clipboard_read_requests().pop().unwrap();
+    let content = rune::ClipboardContent::new("one x y\n");
+    assert!(rt.complete_clipboard_read(request.id, content));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(text(&rt), "one x y\nthree one\none x y\n");
+
+    type_text(&mut rt, ":");
+    rt.settle_all();
+    type_text(&mut rt, "%s/one/1/");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    assert_eq!(text(&rt), "1 x y\nthree 1\n1 x y\n");
+    rt.settle_all();
+    type_text(&mut rt, "ZZ");
+    wait(&mut rt, "the tab to close", |app| app.docs.is_empty());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "1 x y\nthree 1\n1 x y\n"
+    );
 }

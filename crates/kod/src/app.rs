@@ -31,9 +31,10 @@ use crate::lines::Steps;
 use crate::lint::{Linters, Report};
 use crate::lsp::{Lsp, Mark, Reference, ServerId, Stops};
 use crate::minimap::Minimap;
+use crate::modes::Modes;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::places::Places;
-use crate::settings::{Appearance, AutoSave, Config, SettingsWindow};
+use crate::settings::{Appearance, AutoSave, Config, SettingsPage};
 use crate::status::{StatusMenus, Zoom};
 use crate::tabs::ContextMenu;
 use crate::terminal::{TerminalId, Terminals};
@@ -93,6 +94,9 @@ pub struct Doc {
     /// The places to fill in after a completion.
     pub stops: Option<Stops>,
     pub steps: Steps,
+    /// The steps to undo that belong to one command of Vim or Helix.
+    pub commands: Vec<Range<usize>>,
+    pub command_start: usize,
     /// Where the text differs from the version in git.
     pub changes: Rc<[Change]>,
     pub base: Base,
@@ -118,7 +122,14 @@ pub struct Doc {
 }
 
 impl Doc {
+    pub fn is_settings(&self) -> bool {
+        matches!(self.viewer, Some(Viewer::Settings))
+    }
+
     pub fn name(&self) -> String {
+        if self.is_settings() {
+            return "Settings".into();
+        }
         match self.path.as_deref().and_then(Path::file_name) {
             Some(name) => name.to_string_lossy().into_owned(),
             None => "Untitled".into(),
@@ -316,7 +327,8 @@ pub struct App {
     /// The line that was last copied without selecting it.
     pub copied_line: Option<String>,
     pub picker: Option<Picker>,
-    pub settings_window: Option<SettingsWindow>,
+    pub settings_page: SettingsPage,
+    pub modes: Modes,
     pub lsp: Lsp,
     pub linters: Linters,
     pub git: Git,
@@ -379,7 +391,8 @@ impl App {
             places: Places::default(),
             copied_line: None,
             picker: None,
-            settings_window: None,
+            settings_page: SettingsPage::default(),
+            modes: Modes::default(),
             lsp: Lsp::default(),
             linters: Linters::default(),
             git: Git::default(),
@@ -515,6 +528,7 @@ impl App {
                 }
             }
         }
+        self.sync_modes();
         self.sync_files();
         self.sync_places();
         self.sync_font(tx);
@@ -559,14 +573,14 @@ impl App {
                 None => self.picker_key(event, tx),
             };
         }
-        if self.settings_window.is_some() {
-            return self.settings_key(command, tx);
-        }
         let menus = self.menu.is_open() || self.status_menus.is_open() || self.context.is_some();
         if self.terminals.focused && !menus {
             return self.terminal_key(event, command, tx);
         }
         if !menus && self.files_key(event, tx) {
+            return true;
+        }
+        if !menus && self.modes_key(event, tx) {
             return true;
         }
         let text_focused = self.active_doc().is_some_and(|doc| doc.edit.focused);
@@ -783,8 +797,8 @@ impl App {
             Command::ZoomOut => self.step_zoom(-1),
             Command::ResetZoom => self.set_zoom(100),
             Command::OpenSettings => self.open_settings(tx),
+            Command::About => self.open_about(tx),
             Command::OpenSettingsFile => {
-                self.settings_window = None;
                 self.open_settings_file(tx);
             }
             Command::Quit => tx.request_quit(),
@@ -982,6 +996,8 @@ impl App {
             marks: Vec::new(),
             stops: None,
             steps: Steps::default(),
+            commands: Vec::new(),
+            command_start: 0,
             changes: Rc::new([]),
             base: Base::default(),
             minimap: Minimap::default(),
@@ -1004,6 +1020,20 @@ impl App {
     pub fn take_id(&mut self) -> DocId {
         self.next_id += 1;
         self.next_id - 1
+    }
+
+    /// Adds a tab that is not for a file.
+    pub fn add_page(&mut self, viewer: Viewer) -> DocId {
+        let empty = Loaded {
+            text: String::new(),
+            format: Format::default(),
+            stamp: None,
+        };
+        let id = self.add_doc(None, None, empty);
+        if let Some(doc) = self.doc_mut(id) {
+            doc.viewer = Some(viewer);
+        }
+        id
     }
 
     pub fn add_viewer(&mut self, id: DocId, path: PathBuf, viewer: Viewer) {
@@ -1109,11 +1139,11 @@ impl App {
 
     /// Whether something is over the window that waits for the user.
     pub fn has_dialog(&self) -> bool {
-        self.picker.is_some() || self.prompt.is_some() || self.settings_window.is_some()
+        self.picker.is_some() || self.prompt.is_some()
     }
 
     pub fn focus_editor(&self, tx: &mut Tx) {
-        if self.settings_window.is_some() {
+        if self.active_doc().is_some_and(Doc::is_settings) {
             return self.focus_settings(tx);
         }
         let clicked = self.file_ops.clicked.take();
@@ -1225,6 +1255,20 @@ impl App {
         if formatting.is_none() {
             self.write_again(id);
         }
+    }
+
+    pub fn save_and_close(&mut self, id: DocId, tx: &mut Tx) {
+        let Some(doc) = self.doc_mut(id) else { return };
+        if !doc.dirty {
+            return self.close(id, tx);
+        }
+        doc.close_after_save = true;
+        self.save(id, tx);
+    }
+
+    pub fn save_and_quit(&mut self, tx: &mut Tx) {
+        self.quitting = true;
+        self.continue_quit(tx);
     }
 
     /// Saves a document that was waiting for its formatting.
@@ -1489,10 +1533,7 @@ impl App {
                 self.save(id, tx);
             }
             Some(Prompt::CloseTabs) => self.continue_closing(tx),
-            Some(Prompt::Quit) => {
-                self.quitting = true;
-                self.continue_quit(tx);
-            }
+            Some(Prompt::Quit) => self.save_and_quit(tx),
             Some(Prompt::Delete { permanent }) => self.delete_asked(permanent, tx),
             Some(Prompt::Move) => self.move_asked(),
             Some(Prompt::Replace) => self.replace_planned_files(tx),

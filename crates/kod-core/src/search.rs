@@ -20,6 +20,11 @@ pub const MAX_MATCHES: usize = 1000;
 /// How much of a long line a [`Match`] keeps.
 const MAX_LINE_CHARS: usize = 200;
 
+/// A pattern that only matches `text`.
+pub fn escape(text: &str) -> String {
+    regex::escape(text)
+}
+
 /// How to understand the text to search for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {

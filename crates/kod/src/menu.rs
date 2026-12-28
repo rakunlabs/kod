@@ -22,6 +22,7 @@ const FILE: Entries = &[
     None,
     Some(Command::OpenSettings),
     Some(Command::OpenSettingsFile),
+    Some(Command::About),
 ];
 
 /// What macOS already has in its own menus.

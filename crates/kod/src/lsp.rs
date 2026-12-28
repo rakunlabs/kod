@@ -559,6 +559,13 @@ impl App {
         }
     }
 
+    /// Shows what is known about a place, without waiting for the pointer.
+    pub fn hover_at(&mut self, id: DocId, byte: usize) {
+        self.lsp.hover_target = Some((id, byte));
+        self.lsp.hover_generation += 1;
+        self.hover_rested(self.lsp.hover_generation);
+    }
+
     fn hover_later(&mut self, target: Option<(DocId, usize)>) {
         self.lsp.hover_target = target;
         self.lsp.hover_generation += 1;

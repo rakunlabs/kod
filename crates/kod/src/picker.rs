@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use kod_core::command::Command;
+use kod_core::modal::ex::Ex;
 use kod_core::search::{self, Match, Matches, Query};
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
@@ -33,6 +34,12 @@ pub enum PickerKind {
     Actions,
     /// When a breakpoint stops.
     Condition,
+    /// A command after a colon, as in Vim.
+    Ex,
+    /// What to select, as in Helix.
+    Pattern {
+        split: bool,
+    },
 }
 
 /// What a picker needs besides its query.
@@ -65,6 +72,8 @@ pub enum Choice {
     /// An index in [`Source::Offers`].
     Action(usize),
     Condition(String),
+    Ex(Ex),
+    Pattern(String),
 }
 
 pub struct Picker {
@@ -172,6 +181,11 @@ impl App {
                 new.into_iter().collect()
             }
             PickerKind::Condition => vec![Choice::Condition(query.trim().into())].into(),
+            PickerKind::Ex => Ex::parse(&query).map(Choice::Ex).into_iter().collect(),
+            PickerKind::Pattern { .. } => {
+                let typed = (!query.is_empty()).then_some(query.clone());
+                typed.map(Choice::Pattern).into_iter().collect()
+            }
             PickerKind::Line => parse_line(&query).into_iter().collect(),
             PickerKind::Search => return self.search_folder(&query),
         };
@@ -329,6 +343,11 @@ impl App {
                 }
             }
             Choice::Rename(name) => self.rename(name),
+            Choice::Ex(command) => self.run_ex(command, tx),
+            Choice::Pattern(pattern) => {
+                let split = kind == PickerKind::Pattern { split: true };
+                self.select_pattern(&pattern, split, tx);
+            }
             Choice::Condition(condition) => self.set_condition(condition),
             Choice::Action(index) => {
                 if let Source::Offers(offers) = source {

@@ -7,6 +7,7 @@ pub mod files;
 pub mod git;
 pub mod lines;
 pub mod lint;
+pub mod modal;
 pub mod search;
 pub mod text;
 pub mod workspace;

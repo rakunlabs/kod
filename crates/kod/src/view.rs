@@ -27,6 +27,7 @@ use crate::find;
 use crate::git;
 use crate::menu;
 use crate::minimap;
+use crate::modes;
 use crate::picker::{Choice, Picker, PickerKind, Source};
 use crate::settings::{self, Appearance};
 use crate::status;
@@ -108,15 +109,12 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         .fill(k.c.page)
         .child(title_bar(app, cx, &k, &mut layer))
         .child(col().w_full().grow(1.0).min_h(0.0).child(body.build(&k)));
-    let notice = app.notice.as_ref();
-    // The settings show it themselves, as they are over this.
-    if let Some(notice) = notice.filter(|_| app.settings_window.is_none()) {
+    if let Some(notice) = &app.notice {
         window = window.child(notice_bar(notice, &k));
     }
     window = window.child(status_bar(app, &k, &mut layer));
 
     tabs::context_menu(app, &k, &mut layer);
-    settings::dialog(app, &k, &mut layer);
     if let Some(picker) = &app.picker {
         picker_dialog(app, picker, &k, &mut layer);
     }
@@ -154,10 +152,6 @@ fn title_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
     // The window's own buttons would follow the system instead of the theme.
     cx.caption_color(k.c.text_base);
     let insets = cx.chrome_insets();
-    let title = app
-        .root
-        .as_deref()
-        .map_or_else(|| "kod".into(), folder_name);
     let bar = row()
         .key("title-bar")
         .w_full()
@@ -168,21 +162,16 @@ fn title_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .center_y()
         .fill(k.c.bg_deep)
         .window_drag();
-    let title = row().grow(1.0).min_w(0.0).justify_center().child(
-        text(title)
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .truncate(),
-    );
+    let space = el().grow(1.0);
     if cfg!(target_os = "macos") {
-        return bar.child(title);
+        return bar.child(space);
     }
     let items = menu::items(|command| app.can_run(command));
     let menus = Menubar::from_menu_items("menu", &items, &app.menu, |app: &mut App| &mut app.menu)
         .label("Menu")
         .control_size(ControlSize::Small)
         .build(k, layer);
-    let bar = bar.child(menus).child(title);
+    let bar = bar.child(menus).child(space);
     // Without a height, the system draws a title bar of its own.
     if OWN_WINDOW_BUTTONS && insets.height > 0.0 {
         bar.pr(0.0).child(window_buttons(cx.is_maximized(), k))
@@ -313,7 +302,11 @@ fn tab_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         let (id, dirty) = (doc.id, doc.dirty);
         let slanted = doc.temporary.then(|| doc.name());
         let item = TabItem::new(doc.id.to_string(), doc.name())
-            .icon(file_icon(&doc.name()))
+            .icon(if doc.is_settings() {
+                &settings::ICON
+            } else {
+                file_icon(&doc.name())
+            })
             .description(if doc.dirty { "Not saved" } else { "" })
             .on_secondary_press(move |app: &mut App, at, _| {
                 let on = Target::Tab(id);
@@ -399,8 +392,9 @@ fn editor(
     let [width, height] = cx.layout_size("editor-area").unwrap_or([0.0, 600.0]);
     if let Some(viewer) = &doc.viewer {
         let area = col().key("editor-area").w_full().grow(1.0).min_h(0.0);
-        return area.child(viewer::view(doc, viewer, [width, height], k));
+        return area.child(viewer::view(app, doc, viewer, [width, height], k));
     }
+    app.modes.height.set(height);
     let indent = doc.indent();
     // The line numbers are on the same ground as the text.
     let mut look = k.clone();
@@ -422,6 +416,7 @@ fn editor(
                 .bg(color.alpha(0.18))
                 .radius(0.0)
         });
+    let char_width = rune::text::advance("0", app.config.style);
     let mut editor = CodeEditor::new(&doc.edit)
         .key(editor_key(id))
         .label(doc.name())
@@ -445,6 +440,7 @@ fn editor(
         .text_highlights(stop_highlights(doc, k))
         .text_highlight(TextHighlight::caret(doc.edit.focus, Color::TRANSPARENT).key(CARET_KEY))
         .text_highlight(TextHighlight::caret(doc.edit.range().0, Color::TRANSPARENT).key(START_KEY))
+        .text_highlights(app.modes.blocks(doc, char_width, k))
         .on_edit_opt(move |app: &mut App| app.doc_mut(id).map(|doc| &mut doc.edit))
         .text_decorations(problem_lines(doc, k))
         .gutter_line_fills(change_marks(doc, k))
@@ -469,6 +465,9 @@ fn editor(
         editor = editor
             .highlight_spans(move |text| columns::spans(text, separator, &syntax))
             .highlight_key((separator, syntax));
+    }
+    if app.modes.has_blocks() {
+        editor = editor.caret_color(modes::HIDDEN);
     }
     if debugs {
         editor = editor
@@ -760,6 +759,9 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::References => ("References", "File or text"),
         PickerKind::Rename => ("Rename", "New name"),
         PickerKind::Actions => ("Fix or Change", "Change"),
+        PickerKind::Ex => ("Command", "Such as w, q, 12 or %s/old/new/g"),
+        PickerKind::Pattern { split: false } => ("Select Matches", "Pattern"),
+        PickerKind::Pattern { split: true } => ("Split Selection", "Pattern"),
         PickerKind::Condition => ("Breakpoint Condition", "Such as x > 10"),
     };
     let needs_folder =
@@ -768,6 +770,9 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         _ if needs_folder => "Open a folder first",
         PickerKind::Line => "Type a line number, such as 12 or 12:5",
         PickerKind::Rename => "Type the new name",
+        PickerKind::Ex if picker.query.text.trim().is_empty() => "Type a command",
+        PickerKind::Ex => "Not a command",
+        PickerKind::Pattern { .. } => "Type a regular expression",
         PickerKind::Search if picker.query.text.is_empty() => "Type the text to find",
         PickerKind::Search if picker.mistake => "Not a valid pattern",
         PickerKind::Search | PickerKind::Fonts | PickerKind::TerminalFonts if picker.searching => {
@@ -873,6 +878,8 @@ fn picker_row(index: usize, choice: &Choice, source: &Source, k: &Kit) -> PopupI
             PopupItem::new(id, "Always stop here")
         }
         Choice::Condition(condition) => PopupItem::new(id, format!("Stop when {condition}")),
+        Choice::Ex(command) => PopupItem::new(id, command.title()),
+        Choice::Pattern(pattern) => PopupItem::new(id, format!("Use {pattern}")),
         Choice::Rename(name) => PopupItem::new(id, format!("Rename to {name}")),
         Choice::Action(at) => {
             let Source::Offers(offers) = source else {
@@ -946,7 +953,7 @@ fn welcome(k: &Kit) -> El {
     )
 }
 
-pub fn notice_bar(notice: &str, k: &Kit) -> El {
+fn notice_bar(notice: &str, k: &Kit) -> El {
     let close = IconButton::new(k.glyph.close)
         .variant(IconButtonVariant::GhostMuted)
         .label("Dismiss")
@@ -977,6 +984,13 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut left = row().gap(16.0).center_y();
     let mut right = row().gap(16.0).center_y();
 
+    if let Some((mode, pending)) = app.modes.status() {
+        let mode = text(mode).font(k.ty.small_medium).color(k.c.text_accent);
+        left = left.child(mode.key("mode"));
+        if !pending.is_empty() {
+            left = left.child(label(pending).key("pending"));
+        }
+    }
     let doc = app.active_doc();
     let place = app
         .root

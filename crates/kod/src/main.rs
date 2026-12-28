@@ -14,6 +14,7 @@ mod lint;
 mod lsp;
 mod menu;
 mod minimap;
+mod modes;
 mod picker;
 mod places;
 mod settings;
@@ -100,7 +101,7 @@ fn build(state: App) -> rune::App<App> {
     .with_state(state)
     .on_key_capture(|app, event, tx| app.on_key(event, tx))
     .on_focus(|app, focused, _| app.focus_changed(focused))
-    .on_ime(|app, event, _| app.on_ime(event))
+    .on_ime(|app, event, tx| app.on_ime(event) || app.modes_ime(event, tx))
     .on_close_request(|app, _| app.on_close_request())
     .on_quit_request(|app, _| app.on_quit_request())
     .titlebar(

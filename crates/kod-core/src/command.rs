@@ -188,6 +188,7 @@ commands! {
     ZoomOut, "view.zoom_out", "Zoom Out", ["mod+-"];
     ResetZoom, "view.reset_zoom", "Reset Zoom", ["mod+0"];
     OpenSettings, "app.settings", "Settings", ["mod+,"];
+    About, "app.about", "About kod", [];
     OpenSettingsFile, "app.settings_file", "Open Settings File", [];
     Quit, "app.quit", "Exit", [];
 }

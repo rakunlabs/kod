@@ -13,6 +13,7 @@ use rune_kit::{
 };
 
 use crate::app::{App, Doc, DocId, Message, Prompt, START_KEY, editor_key};
+use crate::modes::Search;
 use crate::view::shortcut;
 
 /// The key of what holds the find bar.
@@ -52,6 +53,10 @@ pub struct Find {
     pub options: Options,
     pub replacing: bool,
     pub replacement: TextEdit,
+    /// Set while searching with `/` in Vim or Helix.
+    pub search: Option<Search>,
+    /// The direction of the last such search.
+    pub backward: bool,
     /// What replacing in the folder would do, while kod asks about it.
     pub plan: Vec<Replacement>,
     /// The query is not a regular expression.
@@ -71,6 +76,10 @@ impl App {
         }
         let end = self.find.query.text.len();
         self.find.query.set_selection(0, end);
+        self.show_find(tx);
+    }
+
+    pub fn show_find(&mut self, tx: &mut Tx) {
         self.find.open = true;
         tx.focus_when_shown(FIND_KEY, false);
     }
@@ -212,6 +221,9 @@ impl App {
     }
 
     pub fn close_find(&mut self, tx: &mut Tx) {
+        if self.find.search.is_some() {
+            return self.end_search(false, tx);
+        }
         self.find.open = false;
         self.focus_editor(tx);
     }
@@ -380,6 +392,10 @@ pub fn bar(app: &App, k: &Kit) -> El {
         .on_change(|app: &mut App, tx| app.find_typed(tx))
         .on_step(|app: &mut App, forward, tx| app.step_find(forward, tx))
         .on_key(|app: &mut App, event: &KeyEvent, tx| {
+            if app.find.search.is_some() && event.key == Key::Enter {
+                app.end_search(true, tx);
+                return true;
+            }
             let to_replacement =
                 app.find.replacing && event.key == Key::Tab && event.mods == Mods::NONE;
             if to_replacement {

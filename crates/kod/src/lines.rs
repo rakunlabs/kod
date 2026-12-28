@@ -21,7 +21,7 @@ pub struct Steps {
 
 impl Doc {
     /// All selections, the main one first.
-    fn selections(&self) -> Vec<Selection> {
+    pub fn selections(&self) -> Vec<Selection> {
         let carets = self.edit.carets().into_iter();
         carets
             .map(|caret| Selection {
@@ -31,7 +31,7 @@ impl Doc {
             .collect()
     }
 
-    fn select(&mut self, selections: &[Selection]) {
+    pub fn select(&mut self, selections: &[Selection]) {
         let mut carets = selections
             .iter()
             .map(|s| Caret::selection(s.anchor, s.focus));
@@ -121,7 +121,7 @@ impl Doc {
     }
 
     /// Makes a change as one undo step.
-    fn change(&mut self, change: Change) {
+    pub fn change(&mut self, change: Change) {
         if !change.edits.is_empty() {
             self.edit.undo_group(|edit| {
                 for (range, text) in change.edits.into_iter().rev() {

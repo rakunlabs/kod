@@ -1,5 +1,6 @@
 //! The user's settings, from `settings.toml` in kod's configuration folder.
 
+mod about;
 mod window;
 
 use std::collections::HashSet;
@@ -7,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use kod_core::modal::Style;
 use rune::{Family, TextStyle, Tx};
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +17,7 @@ use crate::lsp::Origin;
 use crate::theme;
 
 use window::{Control, ENTRIES};
-pub use window::{SAME_FONT, SettingsWindow, dialog};
+pub use window::{ICON, SAME_FONT, SettingsPage, page};
 
 /// The font of everything but code. It comes with Rune.
 pub const SANS: &str = "Inter";
@@ -45,6 +47,14 @@ pub enum AutoSave {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+pub enum Keys {
+    Standard,
+    Vim,
+    Helix,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub enum TerminalColors {
     /// Those most terminals have.
     Standard,
@@ -59,6 +69,7 @@ pub struct Settings {
     pub font: String,
     pub font_size: f32,
     pub line_height: f32,
+    pub keys: Keys,
     pub ligatures: bool,
     /// Empty for the font of the text.
     pub terminal_font: String,
@@ -79,6 +90,7 @@ impl Default for Settings {
             font: DEFAULT_FONT.into(),
             font_size: 13.0,
             line_height: 1.5,
+            keys: Keys::Standard,
             ligatures: true,
             terminal_font: String::new(),
             terminal_font_size: 13.0,
@@ -251,6 +263,11 @@ impl App {
         self.config.theme = theme::find(&settings.theme).unwrap_or_default();
         let font = settings.font.clone();
         let old = std::mem::replace(&mut self.config.settings, settings);
+        self.modes.set_style(match self.config.settings.keys {
+            Keys::Standard => Style::Standard,
+            Keys::Vim => Style::Vim,
+            Keys::Helix => Style::Helix,
+        });
         if old.lint != self.config.settings.lint {
             self.restart_linters();
             for doc in &mut self.docs {
@@ -455,7 +472,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 14);
+        assert_eq!(shown.len(), 15);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()

@@ -17,6 +17,9 @@
 # The height of a line, as a multiple of the font size, from 1 to 3.
 # line_height = 1.5
 
+# Edit as in most editors ("standard"), or with the modes of "vim" or "helix".
+# keys = "standard"
+
 # Draw signs such as -> and != as one.
 # ligatures = true
 

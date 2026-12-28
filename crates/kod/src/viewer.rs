@@ -22,6 +22,7 @@ use rune_kit::{Kit, Markdown, TableState};
 
 use crate::app::{App, Doc, DocId, Message};
 use crate::columns;
+use crate::settings;
 
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// Pages are drawn at this many pixels for each point.
@@ -35,8 +36,13 @@ const SVG_SIZE: f32 = 1024.0;
 
 /// A file that is not text.
 pub enum Viewer {
-    Image { image: Image, size: [f32; 2] },
+    Image {
+        image: Image,
+        size: [f32; 2],
+    },
     Pdf(Pages),
+    /// Not a file at all.
+    Settings,
 }
 
 pub struct Pages {
@@ -180,7 +186,7 @@ impl App {
     fn pages(&mut self, id: DocId) -> Option<&mut Pages> {
         match self.doc_mut(id)?.viewer.as_mut()? {
             Viewer::Pdf(pages) => Some(pages),
-            Viewer::Image { .. } => None,
+            Viewer::Image { .. } | Viewer::Settings => None,
         }
     }
 
@@ -348,14 +354,16 @@ impl Viewer {
     pub fn details(&self) -> String {
         match self {
             Self::Image { size: [w, h], .. } => format!("{w} × {h}"),
+            Self::Settings => String::new(),
             Self::Pdf(pages) => format!("Page {} of {}", pages.current + 1, pages.sizes.len()),
         }
     }
 }
 
-pub fn view(doc: &Doc, viewer: &Viewer, [width, height]: [f32; 2], k: &Kit) -> El {
+pub fn view(app: &App, doc: &Doc, viewer: &Viewer, [width, height]: [f32; 2], k: &Kit) -> El {
     let id = doc.id;
     match viewer {
+        Viewer::Settings => settings::page(app, height, k),
         Viewer::Image { image, size } => {
             let room = [(width - 32.0).max(1.0), (height - 32.0).max(1.0)];
             let scale = (room[0] / size[0]).min(room[1] / size[1]).min(1.0);

@@ -155,9 +155,9 @@ impl App {
                 let before = found.iter().rposition(|c| c.range.start < caret);
                 self.show_conflict(before.unwrap_or(last), tx);
             }
-            Command::TakeCurrent => self.take_version(here, Take::Current, tx),
-            Command::TakeIncoming => self.take_version(here, Take::Incoming, tx),
-            Command::TakeBoth => self.take_version(here, Take::Both, tx),
+            Command::TakeCurrent => self.take_version(here, Take::Current, None, tx),
+            Command::TakeIncoming => self.take_version(here, Take::Incoming, None, tx),
+            Command::TakeBoth => self.take_version(here, Take::Both, None, tx),
             Command::ToggleVersions => {
                 self.change_setting("merge_versions", !self.config.settings.merge_versions);
             }
@@ -180,10 +180,15 @@ impl App {
         self.show_bytes(doc.id, start..start, tx);
     }
 
-    fn take_version(&mut self, index: usize, take: Take, tx: &mut Tx) {
+    /// `revision` is the text that the button was for. In another one, the conflict with the same
+    /// index can be the next.
+    fn take_version(&mut self, index: usize, take: Take, revision: Option<u64>, tx: &mut Tx) {
         let Some(doc) = self.active.and_then(|id| self.doc_mut(id)) else {
             return;
         };
+        if revision.is_some_and(|revision| revision != doc.edit.content_revision()) {
+            return;
+        }
         let found = conflict::find(&doc.edit.text);
         let Some(conflict) = found.get(index) else {
             return;
@@ -249,7 +254,7 @@ pub fn buttons(app: &App, doc: &Doc, lines: Range<usize>, k: &Kit) -> Vec<El> {
     if doc.conflicts.revision != Some(doc.edit.content_revision()) {
         return Vec::new();
     }
-    let style = app.config.style;
+    let (style, revision) = (app.config.style, doc.conflicts.revision);
     let found = doc.conflicts.found.iter().enumerate();
     let buttons = found.filter_map(|(index, conflict)| {
         let start = conflict.range.start;
@@ -269,7 +274,9 @@ pub fn buttons(app: &App, doc: &Doc, lines: Range<usize>, k: &Kit) -> Vec<El> {
                 .center_y()
                 .cursor(rune::Cursor::Pointer)
                 .hover(k.c.hover)
-                .on_press(move |app: &mut App, tx: &mut Tx| app.take_version(index, take, tx))
+                .on_press(move |app: &mut App, tx: &mut Tx| {
+                    app.take_version(index, take, revision, tx)
+                })
                 .child(text(label).font(k.ty.small).color(k.c.text_base).nowrap())
         };
         Some(
@@ -376,7 +383,13 @@ fn list(app: &App, id: DocId, shown: &Rc<Shown>, height: f32, syntax: SyntaxThem
             style.line_height,
             |_: &App, at| format!("version-{at}").into(),
             move |_: &App, at| match &own.versions.rows[at] {
-                Row::Title(index) => title(*index, names.get(*index), style.line_height, &kit),
+                Row::Title(index) => title(
+                    *index,
+                    names.get(*index),
+                    own.revision,
+                    style.line_height,
+                    &kit,
+                ),
                 Row::Lines { conflict, sides } => {
                     let half = |side: usize| {
                         let line = sides[side].as_ref();
@@ -409,7 +422,7 @@ fn edge(k: &Kit) -> El {
     el().w(1.0).h_full().fill(k.c.border_base).a11y_hidden()
 }
 
-fn title(index: usize, names: Option<&[String; 2]>, height: f32, k: &Kit) -> El {
+fn title(index: usize, names: Option<&[String; 2]>, revision: u64, height: f32, k: &Kit) -> El {
     let half = |side: usize, what: &str, ink: rune::Color| {
         let name = names.map_or("", |names| &names[side]);
         let label = text(format!("{what}: {name}")).font(k.ty.small).color(ink);
@@ -432,7 +445,9 @@ fn title(index: usize, names: Option<&[String; 2]>, height: f32, k: &Kit) -> El 
             .px(8.0)
             .center_y()
             .hover(k.c.hover)
-            .on_press(move |app: &mut App, tx: &mut Tx| app.take_version(index, take, tx))
+            .on_press(move |app: &mut App, tx: &mut Tx| {
+                app.take_version(index, take, Some(revision), tx)
+            })
             .child(text(label).font(k.ty.small).color(k.c.text_base).nowrap())
     };
     row()

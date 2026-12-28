@@ -71,9 +71,17 @@ pub fn discard(top: &Path, entries: &[Entry]) -> Done {
     on_paths(top, &["checkout", "-q"], &paths)
 }
 
-/// `all` also takes what is not staged. `amend` replaces the last commit.
+fn has_conflicts(top: &Path) -> bool {
+    ask(top, &["ls-files", "--unmerged"]).is_some_and(|left| !left.is_empty())
+}
+
+/// `all` takes everything if nothing is staged. `amend` replaces the last commit.
 pub fn commit(top: &Path, message: &str, all: bool, amend: bool) -> Done {
-    if all {
+    if has_conflicts(top) {
+        return Err("Resolve the conflicts and stage them first".into());
+    }
+    let staged = || try_run(top, &["diff", "--cached", "--quiet", "--no-ext-diff"], None).is_err();
+    if all && !staged() {
         try_run(top, &["add", "-A"], None)?;
     }
     let mut args = vec!["commit", "-q", "-F", "-"];
@@ -190,8 +198,7 @@ pub(super) fn or_conflicts(top: &Path, args: &[&str], input: Option<&str>) -> Do
 
 fn or_left(top: &Path, result: Result<Vec<u8>, String>) -> Done {
     result.map(drop).map_err(|e| {
-        let left = ask(top, &["ls-files", "--unmerged"]);
-        if left.is_some_and(|left| !left.is_empty()) {
+        if has_conflicts(top) {
             "Some files have conflicts. Resolve and stage them first.".into()
         } else {
             e
@@ -536,6 +543,7 @@ mod tests {
             let dir = diverged();
             let top = dir.path();
             assert!(start(top).unwrap_err().contains("conflicts"));
+            assert!(commit(top, "x", true, false).is_err());
             let now = status(top).unwrap();
             assert_eq!(now.operation, Some(operation));
             let conflicts = now.changes.conflicts;
@@ -596,7 +604,9 @@ mod tests {
         fs::write(&file, "\u{feff}one\r\ntwo\r\nthree\r\n").unwrap();
         fs::write(top.join("new"), "text").unwrap();
         run(top, &["add", "a"]).unwrap();
-        commit(top, "First", false, false).unwrap();
+        // As something is staged, the other file stays out.
+        commit(top, "First", true, false).unwrap();
+        assert_eq!(status(top).unwrap().changes.untracked.len(), 1);
         assert_eq!(super::super::base(&file).unwrap(), "one\ntwo\nthree\n");
         let now = "ONE\ntwo\nTHREE\n";
         stage_change(&file, now, 0).unwrap();

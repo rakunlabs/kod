@@ -2411,6 +2411,7 @@ fn merges_and_resolves_conflicts() {
     });
     assert!(rt.state.notice.take().unwrap().contains("conflicts"));
     assert!(!rt.state.can_run(Command::GoOn));
+    assert!(!rt.state.can_run(Command::Stash));
     // Both the text and the versions above it can choose.
     rt.settle_all();
     assert!(rt.find("take-Incoming-0").is_some());
@@ -2437,6 +2438,10 @@ fn merges_and_resolves_conflicts() {
     click(&mut rt, "prompt-accept");
     wait(&mut rt, "the rebase", |app| operation(app).is_some());
     rt.state.notice = None;
+    // Both lose something, so both ask.
+    click(&mut rt, "git.skip");
+    assert_eq!(rt.state.prompt, Some(Prompt::Skip));
+    click(&mut rt, "prompt-cancel");
     click(&mut rt, "git.abort");
     click(&mut rt, "prompt-accept");
     wait(&mut rt, "the end", |app| operation(app).is_none());
@@ -2724,4 +2729,34 @@ fn marks_the_file_in_view() {
     rt.wheel_event(rune::WheelEvent::new(0.0, 900.0).at(x - 100.0, y + 60.0));
     draw(&mut rt);
     assert!(rt.state.marked_file() < "59.txt");
+}
+
+#[test]
+fn git_answers_for_the_folder_that_is_open() {
+    use kod_core::command::Command;
+    let first = repository(&[("a.txt", "a\n")]);
+    let second = repository(&[("b.txt", "b\n")]);
+    fs::write(second.path().join("b.txt"), "changed\n").unwrap();
+    let mut rt = open(&[first.path()]);
+    wait(&mut rt, "git", |app| app.git.head == "work");
+    // The answer comes when the other folder is open.
+    rt.update(|app, tx| {
+        app.run(Command::SwitchBranch, tx);
+        app.run(Command::GitFetch, tx);
+        app.open_folder(second.path().into());
+    });
+    wait(&mut rt, "git", |app| app.can_run(Command::Stash));
+    std::thread::sleep(Duration::from_millis(100));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.picker.is_none() && !rt.state.is_git_running());
+
+    // What is typed while a commit runs stays.
+    rt.state.scm.message = rune::TextEdit::new("One");
+    rt.update(|app, tx| app.commit(tx));
+    rt.state.scm.message = rune::TextEdit::new("Two");
+    wait(&mut rt, "the commit", |app| {
+        !app.is_git_running() && !app.can_run(Command::Stash)
+    });
+    assert_eq!(rt.state.scm.message.text, "Two");
+    assert_eq!(rt.state.notice, None);
 }

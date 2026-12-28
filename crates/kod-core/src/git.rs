@@ -37,6 +37,8 @@ pub enum FileState {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
+    /// The id of the current commit.
+    pub commit: String,
     /// The branch, or the start of the commit's id when there is none.
     pub head: String,
     /// The changed files, and the folders they are in, relative to the folder asked about.
@@ -651,6 +653,7 @@ fn parse_status(output: &str, prefix: &str) -> Status {
             }
         }
     }
+    status.commit = commit.to_owned();
     if status.head == "(detached)" {
         status.head = commit.chars().take(7).collect();
     }

@@ -1,5 +1,6 @@
 //! The side of the window for git: what has changed, what the next commit has, and commits.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -17,7 +18,7 @@ use rune_kit::{
 };
 
 use crate::app::{App, Doc, DocId, Message, Prompt};
-use crate::git;
+use crate::git::{self, Repo};
 use crate::history::Start;
 use crate::picker::{PickerKind, Source};
 
@@ -105,6 +106,12 @@ pub struct Scm {
     open_stash: Option<(String, Vec<(String, Touched)>)>,
     /// They run one after the other, as git locks the repository.
     jobs: VecDeque<Job>,
+    /// The message of the last commit that was asked for.
+    committing: String,
+    /// What the list shows, once it is known.
+    rows: RefCell<Option<Rc<[Row]>>>,
+    /// Counts the changes of `rows`.
+    rows_version: u64,
     /// The label, `files` and `then` of the job that runs.
     running: Option<(&'static str, bool, Then)>,
 }
@@ -121,8 +128,28 @@ impl Default for Scm {
             resolving: None,
             open_stash: None,
             jobs: VecDeque::new(),
+            committing: String::new(),
+            rows: RefCell::default(),
+            rows_version: 0,
             running: None,
         }
+    }
+}
+
+impl Scm {
+    /// For another repository.
+    pub fn reset(&mut self) {
+        *self = Self {
+            side: self.side,
+            rows_version: self.rows_version + 1,
+            ..Self::default()
+        };
+    }
+
+    /// What the list shows is something else now.
+    pub fn forget_rows(&mut self) {
+        self.rows.take();
+        self.rows_version += 1;
     }
 }
 
@@ -174,7 +201,9 @@ impl App {
             }
             Command::Stash => {
                 let lists = [&changes.staged, &changes.changed, &changes.untracked];
-                changes.conflicts.is_empty() && lists.iter().any(|list| !list.is_empty())
+                // During a merge, it would make git forget the merge.
+                let free = repo.operation.is_none() && changes.conflicts.is_empty();
+                free && lists.iter().any(|list| !list.is_empty())
             }
             Command::ApplyStash | Command::PopStash => !repo.stashes.is_empty(),
             Command::ForcePush => repo.upstream.is_some(),
@@ -190,8 +219,10 @@ impl App {
 
     /// Git says that the file has conflicts.
     pub fn git_waits_for(&self, doc: &Doc) -> bool {
-        let mut entries = self.entries_of(doc, false).into_iter();
-        entries.any(|entry| entry.state == FileState::Conflict)
+        // This is asked all the time, and mostly there are none.
+        let conflicts = self.entries(Group::Conflicts);
+        let path = self.git_path(doc).filter(|_| !conflicts.is_empty());
+        path.is_some_and(|path| conflicts.iter().any(|entry| entry.path == path))
     }
 
     pub fn stage_doc(&mut self, id: DocId) {
@@ -199,8 +230,16 @@ impl App {
         self.stage(entries.unwrap_or_default());
     }
 
+    /// The path of a document as git names it.
+    fn git_path(&self, doc: &Doc) -> Option<String> {
+        let top = &self.git.repo.as_ref()?.top;
+        let path = doc.path.as_deref()?.strip_prefix(top).ok()?;
+        let parts = path.iter().map(|part| part.to_str());
+        Some(parts.collect::<Option<Vec<_>>>()?.join("/"))
+    }
+
     fn entries_of(&self, doc: &Doc, staged: bool) -> Vec<Entry> {
-        let (Some(path), Some(repo)) = (doc.path.as_deref(), &self.git.repo) else {
+        let (Some(path), Some(repo)) = (self.git_path(doc), &self.git.repo) else {
             return Vec::new();
         };
         let changes = &repo.changes;
@@ -210,9 +249,7 @@ impl App {
             &[&changes.conflicts, &changes.changed, &changes.untracked]
         };
         let own = lists.iter().copied().flatten();
-        own.filter(|entry| full_path(&repo.top, &entry.path) == path)
-            .cloned()
-            .collect()
+        own.filter(|entry| entry.path == path).cloned().collect()
     }
 
     pub fn run_scm(&mut self, command: Command, tx: &mut Tx) {
@@ -235,15 +272,8 @@ impl App {
                 self.plan_rebase(from);
             }
             Command::Abort => self.prompt = Some(Prompt::Abort),
-            Command::GoOn | Command::SkipCommit => {
-                let operation = self.git.repo.as_ref().and_then(|repo| repo.operation);
-                if let Some(operation) = operation {
-                    self.git_do("Going on", true, move |top| match command {
-                        Command::SkipCommit => operation.skip(top),
-                        _ => operation.go_on(top),
-                    });
-                }
-            }
+            Command::GoOn => self.go_on(false),
+            Command::SkipCommit => self.prompt = Some(Prompt::Skip),
             Command::Stash => self.open_picker(PickerKind::Stash, tx),
             Command::ApplyStash | Command::PopStash => {
                 let newest = self.git.repo.as_ref().and_then(|repo| repo.stashes.first());
@@ -253,6 +283,19 @@ impl App {
             }
             Command::NewBranch => self.open_picker(PickerKind::NewBranch, tx),
             _ => {}
+        }
+    }
+
+    /// Goes on with a rebase or something like it, with or without the commit it is at.
+    pub fn go_on(&mut self, skip: bool) {
+        if let Some(operation) = self.git.repo.as_ref().and_then(|repo| repo.operation) {
+            self.git_do("Going on", true, move |top| {
+                if skip {
+                    operation.skip(top)
+                } else {
+                    operation.go_on(top)
+                }
+            });
         }
     }
 
@@ -311,7 +354,7 @@ impl App {
         }
         if let Some(job) = self.scm.jobs.pop_front() {
             self.scm.running = Some((job.label, job.files, job.then));
-            self.spawn(move || Message::GitDone((job.work)(&top)));
+            self.spawn_here(move || Message::GitDone((job.work)(&top)));
         }
     }
 
@@ -323,7 +366,10 @@ impl App {
             Ok(()) => match then {
                 Then::Nothing => {}
                 Then::ClearMessage => {
-                    self.scm.message = TextEdit::new("");
+                    // Another one may have been typed since.
+                    if self.scm.message.text.trim() == self.scm.committing {
+                        self.scm.message = TextEdit::new("");
+                    }
                     self.scm.amend = false;
                 }
                 Then::CloseRebase => self.close_rebase(tx),
@@ -336,8 +382,9 @@ impl App {
         }
         if files {
             self.reread_files();
+        } else {
+            self.refresh_git();
         }
-        self.refresh_git();
         self.next_job();
     }
 
@@ -423,7 +470,9 @@ impl App {
             return;
         }
         let amend = self.scm.amend;
-        let all = self.commits_all();
+        // This is asked again when it is its turn, as staging may still run.
+        let all = !amend;
+        self.scm.committing.clone_from(&message);
         self.add_job("Committing", false, Then::ClearMessage, move |top| {
             repo::commit(top, &message, all, amend)
         });
@@ -439,7 +488,7 @@ impl App {
         let repo = self.git.repo.as_ref().filter(|_| self.scm.amend);
         if let Some(repo) = repo.filter(|_| self.scm.message.text.trim().is_empty()) {
             let top = repo.top.clone();
-            self.spawn(move || Message::LastCommit(repo::last_message(&top)));
+            self.spawn_here(move || Message::LastCommit(repo::last_message(&top)));
         }
     }
 
@@ -452,7 +501,7 @@ impl App {
     fn ask_branch(&mut self, kind: PickerKind) {
         if let Some(repo) = &self.git.repo {
             let top = repo.top.clone();
-            self.spawn(move || {
+            self.spawn_here(move || {
                 let mut branches = repo::branches(&top, kind != PickerKind::Branches);
                 branches.retain(|branch| !branch.current || kind == PickerKind::Branches);
                 Message::Branches(kind, branches)
@@ -525,6 +574,7 @@ impl App {
 
     /// Shows the files of a stash in the list, or hides them.
     fn toggle_stash(&mut self, stash: Stash) {
+        self.scm.forget_rows();
         let open = self.scm.open_stash.take();
         let Some(repo) = &self.git.repo else { return };
         if open.is_some_and(|(id, _)| id == stash.id) {
@@ -532,7 +582,7 @@ impl App {
         }
         let top = repo.top.clone();
         self.scm.open_stash = Some((stash.id.clone(), Vec::new()));
-        self.spawn(move || Message::StashFiles {
+        self.spawn_here(move || Message::StashFiles {
             files: stash.files(&top),
             id: stash.id,
         });
@@ -543,6 +593,7 @@ impl App {
             && open == id
         {
             *known = files;
+            self.scm.forget_rows();
         }
     }
 
@@ -580,7 +631,7 @@ impl App {
         }
         if self.scm.running.is_none() {
             self.scm.running = Some(("Initializing", false, Then::Nothing));
-            self.spawn(move || Message::GitDone(repo::init(&root)));
+            self.spawn_here(move || Message::GitDone(repo::init(&root)));
         }
     }
 
@@ -621,6 +672,42 @@ impl App {
             Group::Staged => self.open_diff(path, Start::Staged, tx),
             Group::Changed => self.open_diff(path, Start::Unstaged, tx),
         }
+    }
+}
+
+impl App {
+    /// The rows of the list. They are kept, as there can be many thousands.
+    fn rows(&self, repo: &Repo) -> Rc<[Row]> {
+        let mut known = self.scm.rows.borrow_mut();
+        let rows = known.get_or_insert_with(|| {
+            let mut rows = Vec::new();
+            for group in [
+                Group::Conflicts,
+                Group::Staged,
+                Group::Changed,
+                Group::Untracked,
+            ] {
+                let entries = self.entries(group);
+                if !entries.is_empty() {
+                    rows.push(Row::Title(group, entries.len()));
+                    rows.extend(entries.iter().map(|entry| Row::File(group, entry.clone())));
+                }
+            }
+            if !repo.stashes.is_empty() {
+                rows.push(Row::Stashes(repo.stashes.len()));
+            }
+            for stash in &repo.stashes {
+                rows.push(Row::Stash(stash.clone()));
+                let open = self.scm.open_stash.as_ref();
+                let files = open.filter(|(id, _)| *id == stash.id);
+                let files = files.into_iter().flat_map(|(_, files)| files);
+                rows.extend(
+                    files.map(|(id, file)| Row::Stashed(stash.clone(), id.clone(), file.clone())),
+                );
+            }
+            rows.into()
+        });
+        Rc::clone(rows)
     }
 }
 
@@ -846,50 +933,38 @@ pub fn panel(app: &App, k: &Kit) -> El {
         )
         .children(unsaved.map(|note| faint(&note).color(k.c.warning.fg)));
 
-    let mut rows = Vec::new();
-    for group in [
-        Group::Conflicts,
-        Group::Staged,
-        Group::Changed,
-        Group::Untracked,
-    ] {
-        let entries = app.entries(group);
-        if !entries.is_empty() {
-            rows.push(Row::Title(group, entries.len()));
-            rows.extend(entries.iter().map(|entry| Row::File(group, entry.clone())));
-        }
-    }
-    let nothing = rows.is_empty();
-    if !repo.stashes.is_empty() {
-        rows.push(Row::Stashes(repo.stashes.len()));
-    }
-    for stash in &repo.stashes {
-        rows.push(Row::Stash(stash.clone()));
-        let open = app.scm.open_stash.as_ref();
-        let files = open.filter(|(id, _)| *id == stash.id);
-        let files = files.into_iter().flat_map(|(_, files)| files);
-        rows.extend(files.map(|(id, file)| Row::Stashed(stash.clone(), id.clone(), file.clone())));
-    }
-    let rows: Rc<[Row]> = rows.into();
+    let rows = app.rows(repo);
+    let changes = &repo.changes;
+    let nothing = [
+        &changes.conflicts,
+        &changes.staged,
+        &changes.changed,
+        &changes.untracked,
+    ];
+    let nothing = nothing.iter().all(|list| list.is_empty());
     let (keys, kit) = (Rc::clone(&rows), k.clone());
-    let list = col().key("scm-rows").w_full().virtual_rows(
-        rows.len(),
-        ROW,
-        move |_: &App, at| match &keys[at] {
-            Row::Title(group, _) => format!("scm-{group:?}").into(),
-            Row::File(group, entry) => format!("scm-{group:?}-{}", entry.path).into(),
-            Row::Stashes(_) => "stashes".into(),
-            Row::Stash(stash) => format!("stash-{}", stash.id).into(),
-            Row::Stashed(_, id, file) => format!("stashed-{id}-{}", file.path).into(),
-        },
-        move |_: &App, at| match &rows[at] {
-            Row::Title(group, count) => title_row(*group, *count, &kit),
-            Row::File(group, entry) => file_row(*group, entry, &kit),
-            Row::Stashes(count) => list_title("Stashes", *count, &kit),
-            Row::Stash(stash) => stash_row(stash, &kit),
-            Row::Stashed(stash, id, file) => stashed_row(stash, id, file, &kit),
-        },
-    );
+    let list = col()
+        .key("scm-rows")
+        .w_full()
+        .virtual_rows_version(app.scm.rows_version)
+        .virtual_rows(
+            rows.len(),
+            ROW,
+            move |_: &App, at| match &keys[at] {
+                Row::Title(group, _) => format!("scm-{group:?}").into(),
+                Row::File(group, entry) => format!("scm-{group:?}-{}", entry.path).into(),
+                Row::Stashes(_) => "stashes".into(),
+                Row::Stash(stash) => format!("stash-{}", stash.id).into(),
+                Row::Stashed(_, id, file) => format!("stashed-{id}-{}", file.path).into(),
+            },
+            move |_: &App, at| match &rows[at] {
+                Row::Title(group, count) => title_row(*group, *count, &kit),
+                Row::File(group, entry) => file_row(*group, entry, &kit),
+                Row::Stashes(count) => list_title("Stashes", *count, &kit),
+                Row::Stash(stash) => stash_row(stash, &kit),
+                Row::Stashed(stash, id, file) => stashed_row(stash, id, file, &kit),
+            },
+        );
     let list = col()
         .key("scm-list")
         .w_full()

@@ -1363,6 +1363,14 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
             "",
             "Abort",
         ),
+        Prompt::Skip => (
+            "Leave this commit out?".into(),
+            "Its changes, and what you have changed or resolved since then, will be lost. This \
+             can't be undone."
+                .into(),
+            "",
+            "Skip",
+        ),
         Prompt::Rebase => {
             let onto = app.scm.onto.as_deref().unwrap_or_default();
             let is_id = onto.len() >= 40 && onto.bytes().all(|b| b.is_ascii_hexdigit());

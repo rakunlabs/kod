@@ -241,6 +241,8 @@ pub enum Prompt {
     Discard,
     /// Whether to lose what was done since a merge or rebase began.
     Abort,
+    /// Whether to lose the commit that a rebase is at, and what was done since.
+    Skip,
     /// Whether to put the current branch on [`Scm::onto`].
     Rebase,
     /// Whether to replace the branch on the remote.
@@ -254,6 +256,11 @@ pub enum Prompt {
 }
 
 pub enum Message {
+    /// One that is only good while the same folder is open.
+    OfFolder {
+        folder: u64,
+        message: Box<Message>,
+    },
     Listed {
         root: PathBuf,
         listing: Listing,
@@ -420,6 +427,8 @@ pub enum Message {
 
 pub struct App {
     pub root: Option<PathBuf>,
+    /// Counts the folders that were opened.
+    folder: u64,
     pub files: TreeModel<FileNode<()>>,
     /// Every file in the folder, relative to the root.
     pub paths: Vec<String>,
@@ -496,6 +505,7 @@ impl App {
         let (sender, messages) = channel();
         Self {
             root: None,
+            folder: 0,
             files: TreeModel::new().multi_select(true),
             file_ops: Files::default(),
             paths: Vec::new(),
@@ -594,6 +604,15 @@ impl App {
         }
     }
 
+    /// As [`Self::spawn`], for an answer that means nothing once another folder is open.
+    pub fn spawn_here(&mut self, work: impl FnOnce() -> Message + Send + 'static) {
+        let folder = self.folder;
+        self.spawn(move || Message::OfFolder {
+            folder,
+            message: Box::new(work()),
+        });
+    }
+
     /// Sends messages to [`Self::poll`] from any thread.
     pub fn deliver(&self) -> impl Fn(Message) + Send + 'static {
         let sender = self.sender.clone();
@@ -611,7 +630,13 @@ impl App {
         let mut changed = false;
         while let Ok(message) = self.messages.try_recv() {
             changed = true;
+            let message = match message {
+                Message::OfFolder { folder, message } if folder == self.folder => *message,
+                Message::OfFolder { .. } => continue,
+                message => message,
+            };
             match message {
+                Message::OfFolder { .. } => {}
                 Message::Listed { root, listing } => self.listed(root, listing, tx),
                 Message::Loaded {
                     path,
@@ -1085,9 +1110,9 @@ impl App {
         self.git.head.clear();
         self.git.repo = None;
         self.git.known = false;
-        let side = self.scm.side;
-        self.scm = Scm::default();
-        self.scm.side = side;
+        self.folder += 1;
+        self.git.commit.clear();
+        self.scm.reset();
         self.graph.reset();
         self.rebase = None;
         self.stop_idle_servers();
@@ -1903,6 +1928,7 @@ impl App {
             Some(Prompt::Replace) => self.replace_planned_files(tx),
             Some(Prompt::Discard) => self.discard_asked(),
             Some(Prompt::Abort) => self.abort_operation(),
+            Some(Prompt::Skip) => self.go_on(true),
             Some(Prompt::Rebase) => self.rebase_asked(),
             Some(Prompt::ForcePush) => self.force_push(),
             Some(Prompt::DeleteStash) => self.delete_asked_stash(),
@@ -1932,6 +1958,7 @@ impl App {
                 | Prompt::Replace
                 | Prompt::Discard
                 | Prompt::Abort
+                | Prompt::Skip
                 | Prompt::Rebase
                 | Prompt::ForcePush
                 | Prompt::DeleteStash,

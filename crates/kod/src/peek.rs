@@ -1,6 +1,7 @@
 //! A panel under a line of the text that shows places in other files without going there.
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -30,6 +31,8 @@ pub struct Peek {
     caret: usize,
     what: What,
     places: Rc<[Reference]>,
+    /// Where each of the places is in its line of the list.
+    marks: Vec<Option<Range<usize>>>,
     pub active: usize,
 }
 
@@ -68,6 +71,7 @@ impl App {
             doc: id,
             caret,
             what,
+            marks: places.iter().take(MAX_ROWS).map(mark_in).collect(),
             places: places.into(),
             active,
         });
@@ -274,7 +278,7 @@ pub fn panel(
             .truncate()
             .grow(1.0)
             .min_w(0.0);
-        if let Some(mark) = mark_in(place) {
+        if let Some(mark) = &peek.marks[index] {
             let color = k.c.warning.icon.alpha(0.35);
             line = line
                 .spans(vec![Span::new(mark.start, mark.end).bg(color, 0.0)])

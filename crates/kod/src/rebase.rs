@@ -118,7 +118,7 @@ impl App {
     pub fn plan_rebase(&mut self, from: Option<String>) {
         if let Some(repo) = &self.git.repo {
             let top = repo.top.clone();
-            self.spawn(move || Message::RebasePlanned(plan::plan(&top, from.as_deref())));
+            self.spawn_here(move || Message::RebasePlanned(plan::plan(&top, from.as_deref())));
         }
     }
 

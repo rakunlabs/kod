@@ -16,6 +16,8 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Default)]
 pub struct Git {
     pub head: String,
+    /// The id of the current commit.
+    pub commit: String,
     pub files: Rc<HashMap<String, FileState>>,
     /// `None` when the folder is in no repository.
     pub repo: Option<Repo>,
@@ -54,17 +56,16 @@ impl Base {
 impl App {
     /// Asks git about the folder and the open files again.
     pub fn refresh_git(&mut self) {
+        let root = self.root.clone().filter(|root| self.is_trusted(root));
+        if root.is_some() && self.git.running {
+            self.git.again = true;
+            return;
+        }
         let ids: Vec<_> = self.docs.iter().map(|doc| doc.id).collect();
         for id in ids {
             self.load_base(id);
         }
-        let Some(root) = self.root.clone().filter(|root| self.is_trusted(root)) else {
-            return;
-        };
-        if self.git.running {
-            self.git.again = true;
-            return;
-        }
+        let Some(root) = root else { return };
         self.git.running = true;
         self.spawn(move || Message::GitStatus {
             status: git::status(&root),
@@ -91,6 +92,14 @@ impl App {
                 stashes: status.stashes.clone(),
             });
             let status = status.unwrap_or_default();
+            let moved = self.git.commit != status.commit;
+            self.git.commit = status.commit;
+            if moved {
+                for doc in &mut self.docs {
+                    doc.authors.forget();
+                }
+            }
+            self.scm.forget_rows();
             self.git.head = status.head;
             self.git.files = Rc::new(status.files);
             if self
@@ -101,7 +110,7 @@ impl App {
             {
                 self.close_rebase(tx);
             }
-            self.reload_diffs();
+            self.reload_diffs(moved);
             self.load_graph();
         }
     }

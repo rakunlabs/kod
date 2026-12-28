@@ -82,6 +82,8 @@ struct Diff {
     at: At,
     /// The commits that changed the file, once they are known.
     history: Option<Arc<[Commit]>>,
+    /// There may be new commits, so the next answer has to have the history too.
+    outdated: bool,
     /// Compares a commit with the file as it is now, not with the version before.
     with_current: bool,
     state: DiffState,
@@ -132,6 +134,11 @@ pub struct Authors {
 }
 
 impl Authors {
+    /// Has git asked again.
+    pub fn forget(&mut self) {
+        self.asked = None;
+    }
+
     pub fn of(&self, line: usize) -> Option<&Author> {
         self.lines.get(line).map(|author| &**author)
     }
@@ -223,6 +230,7 @@ impl App {
             path,
             at: At::Unstaged,
             history: None,
+            outdated: false,
             with_current: false,
             state: DiffState::new(Vec::new()),
             texts: Default::default(),
@@ -242,6 +250,7 @@ impl App {
         };
         diff.asked += 1;
         let (asked, path, known) = (diff.asked, diff.path.clone(), diff.history.clone());
+        let known = known.filter(|_| !diff.outdated);
         let with_current = diff.with_current;
         let mut docs = self.docs.iter();
         let open = docs.find(|doc| doc.path.as_ref() == Some(&path) && doc.viewer.is_none());
@@ -340,6 +349,7 @@ impl App {
             At::Commit(index) => found.history[index].id.chars().take(8).collect(),
         };
         diff.history = Some(found.history);
+        diff.outdated = false;
         let name = diff.path.file_name().unwrap_or_default().to_string_lossy();
         let new = format!("{name} ({which})");
         if let Some(Viewer::Changes { title, .. }) =
@@ -349,8 +359,9 @@ impl App {
         }
     }
 
-    /// Reads the changes again that are not committed.
-    pub fn reload_diffs(&mut self) {
+    /// Reads the changes again that may be others now. `moved` is whether another commit is the
+    /// current one.
+    pub fn reload_diffs(&mut self, moved: bool) {
         let open = self.diffs.open.iter_mut();
         let stale = open.filter_map(|(id, diff)| {
             // There may be new commits, and what is shown can be in another place then.
@@ -361,8 +372,10 @@ impl App {
                 _ => return None,
             };
             // The first answer has not come yet.
-            diff.history.take()?;
-            Some((*id, start))
+            diff.history.as_ref()?;
+            diff.outdated |= moved;
+            let same = matches!(diff.at, At::Commit(_)) && !diff.with_current;
+            (moved || !same).then_some((*id, start))
         });
         for (id, start) in stale.collect::<Vec<_>>() {
             self.load_diff(id, start);

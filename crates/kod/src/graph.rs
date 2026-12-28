@@ -50,7 +50,7 @@ pub struct Graph {
     /// What the commit has changed.
     diff: DiffState,
     /// How many lines each file of `diff` gained and lost.
-    counts: Vec<[usize; 2]>,
+    counts: Rc<HashMap<String, [usize; 2]>>,
     /// The file of `diff` that is marked in the list.
     marked: usize,
     /// The list has to show the marked file.
@@ -125,7 +125,7 @@ impl App {
             return;
         };
         let count = self.graph.count;
-        self.spawn(move || Message::Graph {
+        self.spawn_here(move || Message::Graph {
             count,
             nodes: graph::graph(&root, count),
         });
@@ -196,7 +196,7 @@ impl App {
         self.graph.selected = Some(id.clone());
         self.graph.details = None;
         self.graph.diff = DiffState::new(Vec::new());
-        self.graph.counts.clear();
+        self.graph.counts = Rc::default();
         self.graph.diff_known = None;
         if let Some(tab) = self.active {
             self.scrolls.forget(tab, "commit-");
@@ -205,11 +205,11 @@ impl App {
             tx.scroll_to_instant(list, 0.0, 0.0);
         }
         let (folder, own) = (root.clone(), id.clone());
-        self.spawn(move || Message::CommitDetails {
+        self.spawn_here(move || Message::CommitDetails {
             details: graph::details(&folder, &own),
             id: own,
         });
-        self.spawn(move || {
+        self.spawn_here(move || {
             let (patch, whole) = graph::patch(&root, &id);
             Message::CommitDiff {
                 files: diff::parse(&patch),
@@ -229,8 +229,8 @@ impl App {
         if self.graph.selected.as_deref() == Some(id) {
             let counts = files
                 .iter()
-                .map(|file| [file.additions(), file.deletions()]);
-            self.graph.counts = counts.collect();
+                .map(|file| (file.path().to_owned(), [file.additions(), file.deletions()]));
+            self.graph.counts = Rc::new(counts.collect());
             self.graph.diff = DiffState::new(files);
             self.graph.marked = 0;
             self.graph.clicked.set(None);
@@ -705,82 +705,103 @@ fn changes(app: &App, id: DocId, node: &Node, k: &Kit) -> El {
     .child(view.build(app, k))
 }
 
+fn counted([added, deleted]: [usize; 2], k: &Kit) -> impl Iterator<Item = El> {
+    let part = |sign, count: usize, ink| {
+        let label = text(format!("{sign}{count}")).font(k.ty.small).color(ink);
+        (count > 0).then(|| label.nowrap())
+    };
+    let parts = [
+        part("+", added, k.c.success.fg),
+        part("−", deleted, k.c.danger.fg),
+    ];
+    parts.into_iter().flatten()
+}
+
+fn touched_row(file: &Touched, count: [usize; 2], is_marked: bool, k: &Kit) -> El {
+    let small = |label: String| text(label).font(k.ty.small);
+    let (letter, ink) = git::badge(file.state, k);
+    let (folder, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
+    let (path, own) = (file.path.clone(), file.path.clone());
+    let full = match &file.from {
+        Some(from) => format!("{from} → {}", file.path),
+        None => file.path.clone(),
+    };
+    let row = row()
+        .key(format!("touched-{}", file.path))
+        .role("button")
+        .label(full.clone())
+        .w_full()
+        .h(FILE_ROW)
+        .shrink_by(0.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .hover(k.c.hover)
+        .on_press(move |app: &mut App, tx: &mut Tx| app.show_touched(&path, tx))
+        .on_double_press(move |app: &mut App, tx: &mut Tx| app.open_shown(&own, tx))
+        .child(text(letter).font(k.ty.small_medium).color(ink).w(12.0))
+        .child(rune::icon(file_icon(name), 14.0))
+        .child(
+            small(name.to_owned())
+                .color(if is_marked {
+                    k.c.text_accent
+                } else {
+                    k.c.text_base
+                })
+                .truncate()
+                .min_w(0.0)
+                .help(full),
+        )
+        .child(
+            small(folder.to_owned())
+                .color(k.c.text_faint)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .children(counted(count, k));
+    if is_marked {
+        row.fill(k.c.pressed)
+    } else {
+        row
+    }
+}
+
 /// A click on a file shows its changes, and a double click opens them in a tab.
 fn files(app: &App, id: DocId, width: f32, k: &Kit) -> El {
     let small = |label: String| text(label).font(k.ty.small);
-    let counted = |[added, deleted]: [usize; 2]| {
-        let part = |sign, count: usize, ink| {
-            (count > 0).then(|| small(format!("{sign}{count}")).color(ink).nowrap())
-        };
-        [
-            part("+", added, k.c.success.fg),
-            part("−", deleted, k.c.danger.fg),
-        ]
-        .into_iter()
-        .flatten()
-    };
-    let known = app.graph.details.iter().flat_map(|details| &details.files);
-    let counts = &app.graph.counts;
-    let shown = app.graph.diff.files().iter().zip(counts);
-    let shown: HashMap<_, _> = shown.map(|(file, count)| (file.path(), *count)).collect();
-    let all = counts.iter().fold([0, 0], |[a, b], [c, d]| [a + c, b + d]);
-    let count = known.clone().count();
+    let counts = Rc::clone(&app.graph.counts);
+    let all = counts
+        .values()
+        .fold([0, 0], |[a, b], [c, d]| [a + c, b + d]);
+    let known = app.graph.details.clone();
+    let count = known.as_ref().map_or(0, |details| details.files.len());
     let title = match count {
         1 => "1 file".to_owned(),
         count => format!("{count} files"),
     };
     let marked = app.graph.diff.files().get(app.graph.marked);
-    let marked = marked.map(|file| file.path());
-    let rows = known.map(|file| {
-        let (letter, ink) = git::badge(file.state, k);
-        let (folder, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
-        let (path, own) = (file.path.clone(), file.path.clone());
-        let full = match &file.from {
-            Some(from) => format!("{from} → {}", file.path),
-            None => file.path.clone(),
-        };
-        let count = shown.get(file.path.as_str()).copied().unwrap_or_default();
-        let is_marked = marked == Some(file.path.as_str());
-        let row = row()
-            .key(format!("touched-{}", file.path))
-            .role("button")
-            .label(full.clone())
-            .w_full()
-            .h(FILE_ROW)
-            .shrink_by(0.0)
-            .px(10.0)
-            .gap(6.0)
-            .center_y()
-            .hover(k.c.hover)
-            .on_press(move |app: &mut App, tx: &mut Tx| app.show_touched(&path, tx))
-            .on_double_press(move |app: &mut App, tx: &mut Tx| app.open_shown(&own, tx))
-            .child(text(letter).font(k.ty.small_medium).color(ink).w(12.0))
-            .child(rune::icon(file_icon(name), 14.0))
-            .child(
-                small(name.to_owned())
-                    .color(if is_marked {
-                        k.c.text_accent
-                    } else {
-                        k.c.text_base
-                    })
-                    .truncate()
-                    .min_w(0.0)
-                    .help(full),
-            )
-            .child(
-                small(folder.to_owned())
-                    .color(k.c.text_faint)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .children(counted(count));
-        if is_marked {
-            row.fill(k.c.pressed)
-        } else {
-            row
-        }
-    });
+    let marked = marked.map(|file| file.path().to_owned());
+    let (keys, kit) = (known.clone(), k.clone());
+    let rows = col()
+        .key("commit-file-rows")
+        .w_full()
+        .virtual_rows(
+            count,
+            FILE_ROW,
+            move |_: &App, at| {
+                let file = keys.as_ref().and_then(|details| details.files.get(at));
+                file.map_or("".into(), |file| format!("touched-{}", file.path).into())
+            },
+            move |_: &App, at| {
+                let file = known.as_ref().and_then(|details| details.files.get(at));
+                let Some(file) = file else { return el() };
+                let count = counts.get(&file.path).copied().unwrap_or_default();
+                let is_marked = marked.as_ref() == Some(&file.path);
+                touched_row(file, count, is_marked, &kit)
+            },
+        )
+        .virtual_rows_version(app.graph.selected.clone());
     let part = (app.graph.diff_known == Some(false)).then(|| {
         let note = "The commit is large, so only the changes of the first files are shown";
         small(note.into())
@@ -797,8 +818,7 @@ fn files(app: &App, id: DocId, width: f32, k: &Kit) -> El {
             stick_bottom: false,
         })
         .chain_scroll_offset(app.scrolls.keep(id, "commit-files"))
-        .children(part)
-        .children(rows);
+        .child(rows);
     col()
         .w(width)
         .shrink_by(0.0)
@@ -811,8 +831,9 @@ fn files(app: &App, id: DocId, width: f32, k: &Kit) -> El {
                 .gap(6.0)
                 .center_y()
                 .child(small(title).color(k.c.text_muted).grow(1.0))
-                .children(counted(all)),
+                .children(counted(all, k)),
         )
+        .children(part)
         .child(
             col()
                 .w_full()

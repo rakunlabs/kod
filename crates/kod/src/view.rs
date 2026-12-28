@@ -27,6 +27,7 @@ use crate::picker::{Choice, Picker, PickerKind};
 use crate::settings::Appearance;
 use crate::status;
 use crate::theme;
+use crate::viewer;
 
 pub const TITLE_BAR_HEIGHT: f32 = 36.0;
 const TAB_BAR_HEIGHT: f32 = 32.0;
@@ -258,6 +259,10 @@ fn editor(
 ) -> El {
     let id = doc.id;
     let [width, height] = cx.layout_size("editor-area").unwrap_or([0.0, 600.0]);
+    if let Some(viewer) = &doc.viewer {
+        let area = col().key("editor-area").w_full().grow(1.0).min_h(0.0);
+        return area.child(viewer::view(doc, viewer, [width, height], k));
+    }
     let indent = doc.indent();
     // The line numbers are on the same ground as the text.
     let mut look = k.clone();
@@ -310,7 +315,12 @@ fn editor(
         .grow(1.0)
         .min_h(0.0)
         .child(code);
-    if app.config.minimap && width >= MINIMAP_FROM {
+    if doc.preview.open && viewer::has_preview(doc) {
+        let preview = col().key("preview").h_full().w(width / 2.0);
+        let line = el().w(1.0).h_full().fill(k.c.border_base);
+        area.child(line)
+            .child(preview.child(viewer::preview(app, doc, height, k)))
+    } else if app.config.minimap && width >= MINIMAP_FROM {
         area.child(minimap::view(app, doc, height, syntax, cx, k))
     } else {
         area
@@ -691,12 +701,16 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .unwrap_or(path);
             left = left.child(label(shown.display().to_string()));
         }
-        let (line, column) = caret(doc);
-        right = right
-            .child(label(format!("Ln {line}, Col {column}")).key("caret"))
-            .child(status::indent_menu(app, doc, k, layer))
-            .child(status::ending_menu(app, doc, k, layer))
-            .child(label(language_name(doc.language.as_ref())));
+        if let Some(viewer) = &doc.viewer {
+            right = right.child(label(viewer.details()).key("details"));
+        } else {
+            let (line, column) = caret(doc);
+            right = right
+                .child(label(format!("Ln {line}, Col {column}")).key("caret"))
+                .child(status::indent_menu(app, doc, k, layer))
+                .child(status::ending_menu(app, doc, k, layer))
+                .child(label(language_name(doc.language.as_ref())));
+        }
     }
     right = right.child(status::zoom_menu(app, k, layer));
     row()

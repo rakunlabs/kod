@@ -768,3 +768,89 @@ fn the_minimap_scrolls_the_text() {
     rt.state.config.minimap = false;
     rt.settle_all();
 }
+
+/// A PDF with one red page of 200 by 100 points for each of `pages`.
+fn red_pdf(pages: usize) -> Vec<u8> {
+    let kids: Vec<_> = (0..pages).map(|n| format!("{} 0 R", n + 4)).collect();
+    let paint = "1 0 0 rg 0 0 200 100 re f";
+    let mut objects = vec![
+        "<</Type/Catalog/Pages 2 0 R>>".to_owned(),
+        format!("<</Type/Pages/Count {pages}/Kids[{}]>>", kids.join(" ")),
+        format!("<</Length {}>>stream\n{paint}\nendstream", paint.len()),
+    ];
+    let page = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Contents 3 0 R>>";
+    objects.extend(std::iter::repeat_n(page.to_owned(), pages));
+    let mut pdf = String::from("%PDF-1.4\n");
+    let mut table = String::from("0000000000 65535 f \n");
+    for (n, object) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", pdf.len());
+        pdf += &format!("{} 0 obj\n{object}\nendobj\n", n + 1);
+    }
+    let (start, size) = (pdf.len(), objects.len() + 1);
+    pdf += &format!("xref\n0 {size}\n{table}trailer\n<</Size {size}/Root 1 0 R>>\n");
+    pdf += &format!("startxref\n{start}\n%%EOF");
+    pdf.into_bytes()
+}
+
+#[test]
+fn shows_a_pdf_and_never_writes_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.pdf");
+    let bytes = red_pdf(30);
+    fs::write(&path, &bytes).unwrap();
+    let mut rt = open(&[&path]);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    let details = |app: &App| app.docs[0].viewer.as_ref().unwrap().details();
+    assert_eq!(details(&rt.state), "Page 1 of 30");
+    rt.wheel_event(rune::WheelEvent::new(0.0, -2000.0).at(500.0, 400.0));
+    wait(&mut rt, "the scrolling", |app| {
+        details(app) != "Page 1 of 30"
+    });
+    for key in ['s', 'v', 'a', 'x', '/'] {
+        command(&mut rt, key);
+    }
+    assert!(!rt.state.docs[0].dirty);
+    let id = rt.state.docs[0].id;
+    rt.update(|app, tx| app.save(id, tx));
+    std::thread::sleep(Duration::from_millis(50));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn a_damaged_file_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.pdf", "a.png"] {
+        let path = dir.path().join(name);
+        fs::write(&path, "nothing").unwrap();
+        let mut rt = open(&[&path]);
+        wait(&mut rt, "the notice", |app| app.notice.is_some());
+        assert!(rt.state.docs.is_empty());
+    }
+}
+
+#[test]
+fn previews_markdown_and_shows_images() {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+    let dir = tempfile::tempdir().unwrap();
+    fs::copy(docs.join("editor.png"), dir.path().join("a.png")).unwrap();
+    let path = dir.path().join("a.md");
+    fs::write(&path, "# Title\n\n[picture](a.png)\n\n![x](a.png)\n").unwrap();
+    let mut rt = open(&[&path]);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    press(
+        &mut rt,
+        Key::Text("V".into()),
+        Mods {
+            shift: true,
+            ..Mods::CMD
+        },
+    );
+    assert!(rt.state.docs[0].preview.open, "{:?}", rt.state.notice);
+    assert!(rt.find("markdown").is_some());
+    rt.state.open_file(dir.path().join("a.png"), None);
+    wait(&mut rt, "the image", |app| app.docs.len() == 2);
+    let details = rt.state.active_doc().unwrap().viewer.as_ref().unwrap();
+    assert_eq!(details.details(), "1200 × 800");
+    assert!(rt.find("image").is_some());
+}

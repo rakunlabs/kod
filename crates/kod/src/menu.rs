@@ -51,6 +51,7 @@ const VIEW: Entries = &[
     None,
     Some(Command::ToggleSidebar),
     Some(Command::ToggleMinimap),
+    Some(Command::TogglePreview),
     Some(Command::RefreshFiles),
     None,
     Some(Command::ChooseTheme),

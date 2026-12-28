@@ -59,11 +59,16 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Ctrl+=` `Ctrl+-` `Ctrl+0` | Zoom in, zoom out, reset the zoom |
 | `Ctrl+wheel` | Zoom |
 | `F5` | Refresh the file tree |
+| `Ctrl+Shift+V` | Show or hide the preview of a Markdown or SVG file |
 | `Ctrl+,` | Open the settings |
 
 Click the zoom, the indentation or the line endings in the status bar to change them. The zoom is kept for the next time. The other two are for the open file only: new lines follow the indentation you choose, and converting the lines already there is a separate choice in the same menu.
 
 The tree and the searches leave out what `.gitignore` excludes. Searches ignore case unless you type a capital letter.
+
+### Images, PDF and Markdown
+
+kod shows images (PNG, JPEG, GIF, WebP, BMP, ICO) and PDF files in a tab. `Ctrl+Shift+V` opens a preview next to a Markdown or SVG file, which follows what you type. The Markdown preview shows images from your disk but doesn't download any from the web.
 
 ### Settings
 
@@ -138,6 +143,8 @@ make build-windows # build dist/kod.exe for Windows, from Linux or WSL
 | `kod-core` | Files, folders, search and commands |
 | `kod-lang` | Language files |
 | `kod-lsp` | The language server client |
+
+[docs/plugins.md](docs/plugins.md) says how the code is kept ready for plugins.
 
 To release, set the version in `Cargo.toml`, commit it with `Cargo.lock`, and push a matching tag such as `v0.1.0`. GitHub Actions builds the binaries and publishes the release.
 

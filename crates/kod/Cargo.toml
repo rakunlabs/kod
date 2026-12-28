@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+hayro = { workspace = true }
 kod-core = { workspace = true }
 kod-lang = { workspace = true }
 kod-lsp = { workspace = true }

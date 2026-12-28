@@ -19,6 +19,7 @@ rune = { features = ["native-file-dialog"], git = "https://github.com/anomalyco/
 rune-kit = { features = ["markdown"], git = "https://github.com/anomalyco/rune", rev = "63af42885340d502e1bda622db6621a4238c91de" }
 rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "63af42885340d502e1bda622db6621a4238c91de" }
 
+hayro = "0.10"
 ignore = "0.4"
 imara-diff = "0.2"
 nucleo-matcher = "0.3"

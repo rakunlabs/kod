@@ -79,6 +79,7 @@ commands! {
     ChooseTheme, "view.theme", "Choose Theme", [];
     SwitchAppearance, "view.appearance", "Switch Light and Dark", [];
     ToggleMinimap, "view.toggle_minimap", "Toggle Minimap", [];
+    TogglePreview, "view.toggle_preview", "Toggle Preview", ["mod+shift+v"];
     ZoomIn, "view.zoom_in", "Zoom In", ["mod+=", "mod+plus"];
     ZoomOut, "view.zoom_out", "Zoom Out", ["mod+-"];
     ResetZoom, "view.reset_zoom", "Reset Zoom", ["mod+0"];

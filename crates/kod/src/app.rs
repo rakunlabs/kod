@@ -28,6 +28,7 @@ use crate::minimap::Minimap;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::settings::{Appearance, AutoSave, Config};
 use crate::status::{StatusMenus, Zoom};
+use crate::viewer::{self, Page, Pictures, Preview, Viewer};
 
 pub type DocId = u64;
 
@@ -62,6 +63,9 @@ pub struct Doc {
     /// `None` until a new file is first saved.
     pub path: Option<PathBuf>,
     pub edit: TextEdit,
+    /// Set for a file that is not text. Then `edit` is empty and must not be saved.
+    pub viewer: Option<Viewer>,
+    pub preview: Preview,
     pub language: Option<Language>,
     pub format: Format,
     /// The indentation chosen for this file, in place of its language's.
@@ -157,6 +161,16 @@ pub enum Message {
         server: ServerId,
         event: kod_lsp::Event,
     },
+    Viewed {
+        id: DocId,
+        path: PathBuf,
+        result: Result<Viewer, String>,
+    },
+    PageDrawn {
+        id: DocId,
+        index: usize,
+        page: Page,
+    },
     GitStatus {
         root: PathBuf,
         status: Option<Status>,
@@ -198,6 +212,7 @@ pub struct App {
     pub picker: Option<Picker>,
     pub lsp: Lsp,
     pub git: Git,
+    pub pictures: Option<Rc<Pictures>>,
     /// Counts folder searches, so that an outdated one can tell and stop.
     pub search_generation: Arc<AtomicU64>,
     languages: Registry,
@@ -248,6 +263,7 @@ impl App {
             picker: None,
             lsp: Lsp::default(),
             git: Git::default(),
+            pictures: None,
             search_generation: Arc::default(),
             languages,
             keys: keys.collect(),
@@ -261,6 +277,7 @@ impl App {
     }
 
     pub fn start(&mut self, waker: Waker) {
+        self.pictures = Some(Rc::new(Pictures::new(waker.clone())));
         self.waker = Some(waker);
         for path in std::mem::take(&mut self.startup) {
             if path.is_dir() {
@@ -341,6 +358,8 @@ impl App {
                 } => self.saved(id, path, project, (text, format), result, tx),
                 Message::Searched { generation, result } => self.searched(generation, result),
                 Message::Server { server, event } => self.on_server(server, event, tx),
+                Message::Viewed { id, path, result } => self.viewed(id, path, result, tx),
+                Message::PageDrawn { id, index, page } => self.page_drawn(id, index, page),
                 Message::GitStatus { root, status } => self.git_status(root, status),
                 Message::GitBase { id, path, text } => self.git_base(id, path, text),
                 Message::AutoSave { id, version } => self.auto_save(id, version, tx),
@@ -410,15 +429,21 @@ impl App {
     pub fn can_run(&self, command: Command) -> bool {
         use Command::*;
         match command {
-            Save | SaveAs | CloseTab | NextTab | PreviousTab | Undo | Redo | Cut | Copy | Paste
-            | SelectAll | Find | FindNext | FindPrevious | GoToLine | Complete | Format
-            | GoToDefinition | NextProblem | ToggleComment => self.active.is_some(),
+            CloseTab | NextTab | PreviousTab => self.active.is_some(),
+            TogglePreview => self.active_doc().is_some_and(viewer::has_preview),
+            Save | SaveAs | Undo | Redo | Cut | Copy | Paste | SelectAll | Find | FindNext
+            | FindPrevious | GoToLine | Complete | Format | GoToDefinition | NextProblem
+            | ToggleComment => self.active_doc().is_some_and(|doc| doc.viewer.is_none()),
             GoToFile | SearchFolder | ToggleSidebar | RefreshFiles => self.root.is_some(),
             _ => true,
         }
     }
 
     pub fn run(&mut self, command: Command, tx: &mut Tx) {
+        let viewing = self.active_doc().is_some_and(|doc| doc.viewer.is_some());
+        if viewing && !self.can_run(command) {
+            return;
+        }
         match command {
             Command::NewFile => {
                 let empty = Loaded {
@@ -525,6 +550,7 @@ impl App {
                 self.change_setting("appearance", next);
             }
             Command::ToggleMinimap => self.change_setting("minimap", !self.config.minimap),
+            Command::TogglePreview => self.toggle_preview(),
             Command::ZoomIn => self.step_zoom(1),
             Command::ZoomOut => self.step_zoom(-1),
             Command::ResetZoom => self.set_zoom(100),
@@ -614,6 +640,9 @@ impl App {
     }
 
     pub fn open_file(&mut self, path: PathBuf, place: Option<Place>) {
+        if let Some(kind) = viewer::kind(&path) {
+            return self.open_viewer(path, kind);
+        }
         let project = self.find_project(&path);
         self.spawn(move || Message::Loaded {
             result: file::load(&path),
@@ -665,8 +694,7 @@ impl App {
         project: Option<PathBuf>,
         loaded: Loaded,
     ) -> DocId {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.take_id();
         let mut edit = TextEdit::new(loaded.text.clone());
         edit.set_caret(0);
         self.docs.push(Doc {
@@ -674,6 +702,8 @@ impl App {
             language: self.language_for(path.as_deref()),
             path,
             edit,
+            viewer: None,
+            preview: Preview::default(),
             format: loaded.format,
             chosen_indent: None,
             mixed_endings: loaded.text.contains("\r\n"),
@@ -694,6 +724,24 @@ impl App {
             close_after_save: false,
         });
         id
+    }
+
+    pub fn take_id(&mut self) -> DocId {
+        self.next_id += 1;
+        self.next_id - 1
+    }
+
+    pub fn add_viewer(&mut self, id: DocId, path: PathBuf, viewer: Viewer) {
+        let empty = Loaded {
+            text: String::new(),
+            format: Format::default(),
+            stamp: None,
+        };
+        let added = self.add_doc(Some(path), None, empty);
+        if let Some(doc) = self.doc_mut(added) {
+            doc.id = id;
+            doc.viewer = Some(viewer);
+        }
     }
 
     fn language_for(&self, path: Option<&Path>) -> Option<Language> {
@@ -888,6 +936,9 @@ impl App {
 
     fn write(&mut self, id: DocId, path: PathBuf, force: bool) {
         let Some(doc) = self.doc_mut(id) else { return };
+        if doc.viewer.is_some() {
+            return;
+        }
         if doc.saving {
             doc.save_again = true;
             return;

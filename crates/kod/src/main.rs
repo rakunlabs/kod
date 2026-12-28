@@ -16,6 +16,7 @@ mod status;
 mod tests;
 mod theme;
 mod view;
+mod viewer;
 
 use std::env;
 use std::path::{Path, PathBuf};

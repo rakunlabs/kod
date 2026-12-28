@@ -1,0 +1,15 @@
+# kod's settings. They apply as soon as you save this file.
+# Remove the # in front of a setting to change it.
+
+# The font of the text. It can be one that is installed on the system,
+# or one whose .ttf or .otf file is in the "fonts" folder next to this file.
+# font = "OpenMono"
+
+# In points, from 6 to 72.
+# font_size = 13
+
+# The height of a line, as a multiple of the font size, from 1 to 3.
+# line_height = 1.5
+
+# Draw signs such as -> and != as one.
+# ligatures = true

@@ -200,8 +200,10 @@ dependencies = [
  "rune",
  "rune-highlights",
  "rune-kit",
+ "serde",
  "serde_json",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

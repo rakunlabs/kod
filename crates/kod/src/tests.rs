@@ -653,3 +653,34 @@ fn double_clicking_beside_the_tabs_opens_a_new_file() {
     type_text(&mut rt, "new");
     assert_eq!(rt.state.docs[1].edit.text, "new");
 }
+
+#[test]
+fn settings_apply_when_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("kod");
+    let mut rt = open(&[]);
+    rt.state.load_settings(config.clone());
+    let before = rt.state.config.style;
+    command(&mut rt, ',');
+    wait(&mut rt, "the settings", |app| app.active.is_some());
+    assert!(config.join("fonts").is_dir());
+
+    let save = |rt: &mut Runtime<App>, text: &str| {
+        command(rt, 'a');
+        type_text(rt, text);
+        command(rt, 's');
+        wait(rt, "the save", |app| !app.docs[0].dirty);
+    };
+    save(&mut rt, "font_size = 20");
+    assert_eq!(rt.state.config.style.size, 20.0);
+    assert_eq!(rt.state.config.style.family, before.family);
+    assert_eq!(rt.state.notice, None);
+
+    save(&mut rt, "font_size = 900");
+    assert_eq!(rt.state.config.style.size, 20.0);
+    assert!(rt.state.notice.take().unwrap().contains("font_size"));
+
+    save(&mut rt, "font = 'No Such Font'");
+    wait(&mut rt, "the check", |app| app.notice.is_some());
+    assert!(rt.state.notice.take().unwrap().contains("No Such Font"));
+}

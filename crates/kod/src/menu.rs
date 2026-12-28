@@ -19,6 +19,8 @@ const FILE: Entries = &[
     Some(Command::SaveAs),
     None,
     Some(Command::CloseTab),
+    None,
+    Some(Command::OpenSettings),
 ];
 
 /// What macOS already has in its own menus.

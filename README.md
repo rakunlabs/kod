@@ -59,10 +59,24 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Ctrl+=` `Ctrl+-` `Ctrl+0` | Zoom in, zoom out, reset the zoom |
 | `Ctrl+wheel` | Zoom |
 | `F5` | Refresh the file tree |
+| `Ctrl+,` | Open the settings |
 
 Click the zoom, the indentation or the line endings in the status bar to change them. The zoom is kept for the next time. The other two are for the open file only: new lines follow the indentation you choose, and converting the lines already there is a separate choice in the same menu.
 
 The tree and the searches leave out what `.gitignore` excludes. Searches ignore case unless you type a capital letter.
+
+### Settings
+
+`Ctrl+,` opens the settings file, `~/.config/kod/settings.toml`, or `%APPDATA%\kod\settings.toml` on Windows. Changes apply when you save it.
+
+```toml
+font = "JetBrains Mono"
+font_size = 14
+line_height = 1.6
+ligatures = false
+```
+
+The font can be one that is installed on the system. Or put its `.ttf` or `.otf` files in the `fonts` folder next to the settings file, then save the settings. The default is [OpenMono](https://openmono.com), which comes with kod.
 
 ### WSL
 
@@ -121,4 +135,4 @@ To release, set the version in `Cargo.toml`, commit it with `Cargo.lock`, and pu
 
 [MIT](LICENSE)
 
-The colors are from the dark theme of [OpenCode](https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode.
+The colors are from the dark theme of [OpenCode](https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode. The font [OpenMono](https://github.com/anomalyco/openmono) is under the [SIL Open Font License](assets/fonts/OpenMono-OFL.txt).

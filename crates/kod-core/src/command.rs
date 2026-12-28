@@ -79,6 +79,7 @@ commands! {
     ZoomIn, "view.zoom_in", "Zoom In", ["mod+=", "mod+plus"];
     ZoomOut, "view.zoom_out", "Zoom Out", ["mod+-"];
     ResetZoom, "view.reset_zoom", "Reset Zoom", ["mod+0"];
+    OpenSettings, "app.settings", "Settings", ["mod+,"];
     Quit, "app.quit", "Exit", [];
 }
 

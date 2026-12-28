@@ -8,6 +8,7 @@ mod find;
 mod lsp;
 mod menu;
 mod picker;
+mod settings;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -56,6 +57,7 @@ fn main() {
             let mut app = App::new(paths, languages.as_deref());
             if let Some(dir) = config {
                 app.load_state(dir.join("state.json"));
+                app.load_settings(dir);
             }
             build(app).run();
         }
@@ -83,7 +85,7 @@ fn build(state: App) -> rune::App<App> {
     }
 }
 
-/// Where the user's own language packs are, and what kod remembers.
+/// Where the user's settings, fonts and language packs are, and what kod remembers.
 fn config_dir() -> Option<PathBuf> {
     let var = |name| {
         env::var_os(name)

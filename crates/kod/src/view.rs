@@ -31,7 +31,7 @@ const PICKER_HEIGHT: f32 = 420.0;
 const MAX_MARKED: usize = 2000;
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
-    let k = theme::kit();
+    let k = theme::kit(app.config.style);
     cx.zoom(app.zoom.factor());
     cx.titlebar_height(TITLE_BAR_HEIGHT * app.zoom.factor());
     let mut layer = Vec::new();

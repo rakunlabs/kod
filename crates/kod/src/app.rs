@@ -22,6 +22,7 @@ use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 use crate::find::Find;
 use crate::lsp::{Lsp, Mark, ServerId};
 use crate::picker::{Picker, PickerKind};
+use crate::settings::Config;
 use crate::status::{StatusMenus, Zoom};
 
 pub type DocId = u64;
@@ -144,6 +145,10 @@ pub enum Message {
         server: ServerId,
         event: kod_lsp::Event,
     },
+    FontChecked {
+        font: String,
+        installed: bool,
+    },
     HoverRested {
         generation: u64,
     },
@@ -161,6 +166,7 @@ pub struct App {
     pub menu: MenubarState,
     pub status_menus: StatusMenus,
     pub zoom: Zoom,
+    pub config: Config,
     pub notice: Option<String>,
     pub prompt: Option<Prompt>,
     pub find: Find,
@@ -207,6 +213,7 @@ impl App {
             menu: MenubarState::new(),
             status_menus: StatusMenus::default(),
             zoom: Zoom::default(),
+            config: Config::default(),
             notice: errors
                 .first()
                 .map(|e| format!("Could not load a language pack: {e}")),
@@ -250,7 +257,7 @@ impl App {
     }
 
     /// Does work off the UI thread and delivers what it returns to [`Self::poll`].
-    fn spawn(&mut self, work: impl FnOnce() -> Message + Send + 'static) {
+    pub fn spawn(&mut self, work: impl FnOnce() -> Message + Send + 'static) {
         self.spawn_after(Duration::ZERO, work);
     }
 
@@ -307,6 +314,11 @@ impl App {
                 } => self.saved(id, path, project, (text, format), result, tx),
                 Message::Searched { generation, result } => self.searched(generation, result),
                 Message::Server { server, event } => self.on_server(server, event, tx),
+                Message::FontChecked { font, installed } => {
+                    if !installed {
+                        self.notice = Some(format!("The font {font} is not installed"));
+                    }
+                }
                 Message::HoverRested { generation } => self.hover_rested(generation),
             }
         }
@@ -475,6 +487,7 @@ impl App {
             Command::ZoomIn => self.step_zoom(1),
             Command::ZoomOut => self.step_zoom(-1),
             Command::ResetZoom => self.set_zoom(100),
+            Command::OpenSettings => self.open_settings(tx),
             Command::Quit => tx.request_quit(),
         }
     }
@@ -896,6 +909,10 @@ impl App {
         let save_again = std::mem::take(&mut doc.save_again) && doc.dirty;
         let close = doc.close_after_save && !doc.dirty;
         self.tell_saved(id);
+        let path = self.doc(id).and_then(|doc| doc.path.as_ref());
+        if path.is_some() && path == self.config.file().as_ref() {
+            self.reload_settings();
+        }
         if save_again {
             self.save(id, tx);
         } else if close {

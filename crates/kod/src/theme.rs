@@ -1,7 +1,7 @@
 //! The colors, from OpenCode's dark theme: `packages/ui/src/theme/themes/oc-2.json` in
 //! github.com/anomalyco/opencode, MIT License, Copyright (c) 2025 opencode.
 
-use rune::{Color, Shadow};
+use rune::{Color, Shadow, TextStyle};
 use rune_kit::syntax::{Syntax, SyntaxTheme};
 use rune_kit::{Kit, StateColors};
 
@@ -40,8 +40,10 @@ pub fn unsaved() -> Color {
 }
 
 /// The window's frame is `bg_deep`, the editor `bg_base`, and what floats over them `layer_01`.
-pub fn kit() -> Kit {
+/// `code` is how code is drawn.
+pub fn kit(code: TextStyle) -> Kit {
     let mut k = Kit::neutral(true);
+    k.ty.mono = code;
     let light = |alpha| Color::WHITE.alpha(alpha);
     let c = &mut k.c;
 

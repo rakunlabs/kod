@@ -49,10 +49,10 @@ jobs:
           out="target/$TARGET/release"
           case "$NAME" in
             windows-*)
-              cp "$out/kod.exe" LICENSE README.md dist
-              (cd dist && 7z a "kod-$NAME.zip" kod.exe LICENSE README.md && rm kod.exe LICENSE README.md)
+              cp "$out/kod.exe" LICENSE README.md assets/fonts/OpenMono-OFL.txt dist
+              (cd dist && 7z a "kod-$NAME.zip" kod.exe LICENSE README.md OpenMono-OFL.txt && rm kod.exe LICENSE README.md OpenMono-OFL.txt)
               ;;
-            *) tar -czf "dist/kod-$NAME.tar.gz" -C "$out" kod -C "$PWD" LICENSE README.md ;;
+            *) tar -czf "dist/kod-$NAME.tar.gz" -C "$out" kod -C "$PWD" LICENSE README.md -C assets/fonts OpenMono-OFL.txt ;;
           esac
       - uses: actions/upload-artifact@v4
         with:

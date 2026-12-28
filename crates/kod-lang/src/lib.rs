@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use toml::Table;
 
 const BUILTIN: &[(&str, &str)] = &[
@@ -54,6 +54,62 @@ pub struct Language {
     #[serde(default)]
     pub lsp: Vec<Tool>,
     pub formatter: Option<Tool>,
+    pub debugger: Option<Debugger>,
+}
+
+/// A program that speaks the Debug Adapter Protocol, and how it starts the user's program.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Debugger {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// It prints an address to connect to, instead of using its input and output.
+    #[serde(default)]
+    pub listens: bool,
+    /// It runs the program as soon as it is told to, so breakpoints have to come before that.
+    #[serde(default)]
+    pub breakpoints_first: bool,
+    /// What it takes the text typed in the console for: `repl` or `watch`.
+    #[serde(default = "repl")]
+    pub console: String,
+    /// What to run before.
+    pub build: Option<Build>,
+    /// The debugger's own settings. `${file}`, `${fileDir}`, `${root}` and `${program}` are
+    /// replaced.
+    #[serde(default)]
+    pub launch: Table,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Build {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// It prints cargo's JSON messages, which name the program.
+    #[serde(default)]
+    pub cargo: bool,
+}
+
+fn repl() -> String {
+    "repl".into()
+}
+
+impl Debugger {
+    /// This one, with the settings from a project's own file in place of the same ones.
+    pub fn with(&self, source: &str) -> Result<Self, String> {
+        let error = |e: toml::de::Error| e.to_string();
+        let mut own: Table = source.parse().map_err(error)?;
+        let mut table = Table::try_from(self).map_err(|e| e.to_string())?;
+        if let Some(toml::Value::Table(launch)) = own.remove("launch") {
+            let mut all = self.launch.clone();
+            all.extend(launch);
+            own.insert("launch".into(), all.into());
+        }
+        table.extend(own);
+        table.try_into().map_err(error)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -263,6 +319,18 @@ mod tests {
         assert!(errors[0].path.ends_with("rust.toml"));
         assert_eq!(registry.get("rust").unwrap().name, "Rust");
         assert_eq!(registry.for_path(Path::new("a.zig")).unwrap().name, "Zig");
+    }
+
+    #[test]
+    fn a_project_changes_how_to_debug() {
+        let registry = Registry::builtin();
+        let rust = registry.get("rust").unwrap().debugger.as_ref().unwrap();
+        assert_eq!(rust.with("").unwrap(), *rust);
+        let own = rust.with("launch = { args = [\"x\"] }").unwrap();
+        assert_eq!(own.launch["program"], rust.launch["program"]);
+        assert_eq!(own.launch["args"][0].as_str(), Some("x"));
+        assert_eq!(own.build, rust.build);
+        assert!(rust.with("lunch = 1").is_err());
     }
 
     #[test]

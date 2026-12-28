@@ -2,12 +2,11 @@
 //! [`Event`]s on another thread.
 
 mod client;
-mod paths;
 mod snippet;
 mod types;
 
 pub use client::{Client, Event, Launch, RequestId};
-pub use paths::Paths;
+pub use kod_rpc::Paths;
 pub use snippet::Snippet;
 pub use types::{
     Action, Capabilities, Completion, Completions, Diagnostic, Encoding, FileEdit, Location,

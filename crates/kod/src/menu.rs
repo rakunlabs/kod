@@ -98,6 +98,22 @@ const GO: Entries = &[
     Some(Command::NextProblem),
 ];
 
+const DEBUG: Entries = &[
+    Some(Command::Debug),
+    Some(Command::PauseProgram),
+    Some(Command::StopDebugging),
+    Some(Command::RestartDebugging),
+    None,
+    Some(Command::StepOver),
+    Some(Command::StepInto),
+    Some(Command::StepOut),
+    None,
+    Some(Command::ToggleBreakpoint),
+    Some(Command::BreakpointCondition),
+    None,
+    Some(Command::ToggleDebugPanel),
+];
+
 const TERMINAL: Entries = &[
     Some(Command::NewTerminal),
     Some(Command::ToggleTerminal),
@@ -114,6 +130,7 @@ pub fn items(enabled: impl Fn(Command) -> bool) -> Vec<MenuItem<App>> {
         ("Selection", 's', true, SELECTION),
         ("View", 'v', true, VIEW),
         ("Go", 'g', true, GO),
+        ("Debug", 'd', true, DEBUG),
         ("Terminal", 't', true, TERMINAL),
     ];
     let mut items = Vec::new();

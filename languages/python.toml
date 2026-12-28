@@ -11,3 +11,8 @@ args = ["--stdio"]
 [formatter]
 command = "ruff"
 args = ["format", "-"]
+
+[debugger]
+command = "python3"
+args = ["-m", "debugpy.adapter"]
+launch = { program = "${file}", cwd = "${root}", console = "internalConsole", subProcess = false }

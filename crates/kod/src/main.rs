@@ -4,6 +4,7 @@
 
 mod app;
 mod background;
+mod debug;
 mod find;
 mod git;
 mod lines;

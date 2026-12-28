@@ -97,7 +97,7 @@ fn opens_files_from_the_tree_and_keeps_folders_open_on_refresh() {
     wait(&mut rt, "the tree", |app| app.files.contains("src"));
     rt.state.files.set_expanded("src", true);
     fs::write(dir.path().join("src/new.rs"), "").unwrap();
-    press(&mut rt, Key::Function(5), Mods::NONE);
+    rt.state.refresh_files();
     wait(&mut rt, "the refresh", |app| {
         app.files.contains("src/new.rs")
     });
@@ -1164,4 +1164,93 @@ fn moves_and_deletes_lines_with_the_keys() {
     press(&mut rt, Key::Enter, Mods::CMD);
     press(&mut rt, Key::Down, Mods::ALT);
     assert_eq!(text(&rt), "a\nb\nc\n");
+}
+
+#[test]
+fn breakpoints_follow_their_lines_and_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.go");
+    let state = dir.path().join("state.json");
+    fs::write(&path, "a\nb\nc\n").unwrap();
+    let kept = || {
+        let state = fs::read_to_string(&state).unwrap();
+        let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        let points = &state["breakpoints"][path.to_str().unwrap()];
+        let points = points.as_array().cloned().unwrap_or_default();
+        let lines = points.iter().map(|point| point["line"].as_u64().unwrap());
+        lines.collect::<Vec<_>>()
+    };
+    let mut app = App::new(vec![path.clone()], None);
+    app.trust.folders.push("/".into());
+    app.load_state(state.clone());
+    app.trust.folders.push("/".into());
+    let mut rt = start(app);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    rt.settle_all();
+    press(&mut rt, Key::Down, Mods::NONE);
+    press(&mut rt, Key::Function(9), Mods::NONE);
+    assert_eq!(kept(), [1]);
+    press(&mut rt, Key::Up, Mods::NONE);
+    press(&mut rt, Key::Enter, Mods::NONE);
+    rt.settle_all();
+    press(&mut rt, Key::Function(9), Mods::NONE);
+    assert_eq!(kept(), [1, 2]);
+    press(&mut rt, Key::Function(9), Mods::NONE);
+    assert_eq!(kept(), [2]);
+}
+
+/// Debugs a real program. Needs `dlv` and `rust-gdb`.
+#[test]
+#[ignore]
+fn debugs_real_programs() {
+    let go = "package main\n\nimport \"fmt\"\n\nfunc add(a, b int) int {\n\tsum := a + b\n\treturn sum\n}\n\nfunc main() {\n\tfmt.Println(add(1, 2))\n}\n";
+    let rust = "fn add(a: i32, b: i32) -> i32 {\n    let sum = a + b;\n    println!(\"in\");\n    sum\n}\n\nfn main() {\n    println!(\"{}\", add(1, 2));\n}\n";
+    let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    for (project, about, file, code, line) in [
+        ("go.mod", "module demo\n\ngo 1.22\n", "main.go", go, 6),
+        ("Cargo.toml", manifest, "src/main.rs", rust, 2),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join(project), about).unwrap();
+        let path = dir.path().join(file);
+        fs::write(&path, code).unwrap();
+        let mut rt = open(&[dir.path(), &path]);
+        wait(&mut rt, "the file", |app| app.active.is_some());
+        rt.settle_all();
+        let id = rt.state.docs[0].id;
+        rt.state.toggle_breakpoint(id, line);
+        press(&mut rt, Key::Function(5), Mods::NONE);
+        let shown = |app: &App| {
+            let session = app.debug.session.as_ref();
+            session.and_then(|session| session.line_in(&path))
+        };
+        wait(&mut rt, "the breakpoint", |app| shown(app).is_some());
+        assert_eq!(shown(&rt.state), Some((line, true)), "{file}");
+        let variable = |rt: &mut Runtime<App>, name: &str| {
+            for _ in 0..500 {
+                rt.frame(1.0 / 60.0);
+                std::thread::sleep(Duration::from_millis(10));
+                let elements = rt.elements();
+                let mut found = elements.iter().filter_map(|e| e.key.clone());
+                if found.any(|key| key.starts_with("variable-") && key.ends_with(name)) {
+                    return;
+                }
+            }
+            panic!("{name} is not shown");
+        };
+        variable(&mut rt, "/a");
+        rt.settle_all();
+        click(&mut rt, "debug-input");
+        type_text(&mut rt, "a + 40");
+        press(&mut rt, Key::Enter, Mods::NONE);
+        wait(&mut rt, "the value", |app| app.debug.printed("41"));
+        press(&mut rt, Key::Function(10), Mods::NONE);
+        wait(&mut rt, "the step", |app| {
+            shown(app).is_some_and(|(at, _)| at != line)
+        });
+        press(&mut rt, Key::Function(5), Mods::NONE);
+        wait(&mut rt, "the end", |app| app.debug.session.is_none());
+        assert!(rt.state.debug.printed("3"), "{file}: no output");
+    }
 }

@@ -10,3 +10,11 @@ command = "rust-analyzer"
 [formatter]
 command = "rustfmt"
 args = ["--edition", "2024"]
+
+[debugger]
+command = "rust-gdb"
+args = ["--quiet", "--interpreter=dap"]
+breakpoints_first = true
+console = "watch"
+build = { command = "cargo", args = ["build", "--message-format=json"], cargo = true }
+launch = { program = "${program}", cwd = "${root}" }

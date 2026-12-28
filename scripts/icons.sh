@@ -7,9 +7,10 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 # Drawn here because ImageMagick's own SVG support differs from system to system.
-convert -size 1472x1472 'xc:#ededed' -fill '#252525' +antialias \
-    -draw 'scale 8,8 translate 20.5,32 polygon 12,12 54,12 54,108 12,108 12,94 40,94 40,26 12,26' \
-    -draw 'scale 8,8 translate 20.5,32 polygon 111,12 131,12 82,60 131,108 111,108 62,60' \
+convert -size 1664x1664 xc:none +antialias \
+    -draw 'scale 16,16 translate 0,2 fill #f5f5f5 polygon 80,10 96,10 56,50 96,90 80,90 40,50' \
+    -draw 'scale 16,16 translate 0,2 fill #4b4b4b polygon 64,10 80,10 40,50 80,90 64,90 24,50' \
+    -draw 'scale 16,16 translate 0,2 fill #252525 polygon 48,10 64,10 24,50 64,90 48,90 8,50' \
     "$tmp/big.png"
 sizes=""
 for size in 16 20 24 32 40 48 64 128 256; do

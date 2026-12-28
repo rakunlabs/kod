@@ -284,9 +284,11 @@ impl App {
         let id = self.lsp.next_id;
         self.lsp.next_id += 1;
         let launch = Launch {
-            command: tool.command.clone(),
-            args: tool.args.clone(),
-            root: root.clone(),
+            program: kod_rpc::Launch {
+                command: tool.command.clone(),
+                args: tool.args.clone(),
+                root: root.clone(),
+            },
             settings: json!(tool.settings),
         };
         let deliver = self.deliver();
@@ -475,22 +477,9 @@ impl App {
             }
             Purpose::Command => {}
             Purpose::Hover { byte } => {
-                let Some(text) = kod_lsp::hover_text(&result) else {
-                    return;
-                };
-                if self.lsp.hover_target != Some((pending.doc, byte)) {
-                    return;
+                if let Some(text) = kod_lsp::hover_text(&result) {
+                    self.show_hover(pending.doc, byte, text);
                 }
-                let Some(doc) = self.doc(pending.doc) else {
-                    return;
-                };
-                let range = word_at(&doc.edit.text, byte);
-                let card = self.lsp.card.get_or_insert(Card {
-                    doc: pending.doc,
-                    range,
-                    text: None,
-                });
-                card.text = Some(text);
             }
             Purpose::Definition => {
                 let found = kod_lsp::locations(&result, &server.paths)
@@ -516,7 +505,7 @@ impl App {
     }
 
     /// Shows a place in a file that a server named.
-    fn go_to(&mut self, path: PathBuf, place: Option<Place>, tx: &mut Tx) {
+    pub fn go_to(&mut self, path: PathBuf, place: Option<Place>, tx: &mut Tx) {
         let paths = Paths::for_root(&path);
         let mut docs = self.docs.iter();
         let open = docs.find(|doc| {
@@ -572,6 +561,14 @@ impl App {
             range,
             text: None,
         });
+        // While a program is stopped, its values say more than its types.
+        if !self.ask_value(id, byte) {
+            self.ask_hover(id, byte);
+        }
+    }
+
+    /// Asks a server about what is at a byte.
+    pub fn ask_hover(&mut self, id: DocId, byte: usize) {
         self.ask_at(
             id,
             byte,
@@ -579,6 +576,21 @@ impl App {
             |c| c.hover,
             Purpose::Hover { byte },
         );
+    }
+
+    /// Shows an answer about what is at a byte, if the pointer is still there.
+    pub fn show_hover(&mut self, id: DocId, byte: usize, text: String) {
+        if self.lsp.hover_target != Some((id, byte)) {
+            return;
+        }
+        let Some(doc) = self.doc(id) else { return };
+        let range = word_at(&doc.edit.text, byte);
+        let card = self.lsp.card.get_or_insert(Card {
+            doc: id,
+            range,
+            text: None,
+        });
+        card.text = Some(text);
     }
 
     pub fn close_card(&mut self) {

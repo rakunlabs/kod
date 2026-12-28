@@ -9,3 +9,10 @@ command = "clangd"
 
 [formatter]
 command = "clang-format"
+
+[debugger]
+command = "gdb"
+args = ["--quiet", "--interpreter=dap"]
+breakpoints_first = true
+console = "watch"
+launch = { program = "${program}", cwd = "${root}" }

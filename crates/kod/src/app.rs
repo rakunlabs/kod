@@ -21,6 +21,7 @@ use rune_kit::code_editor::CodeLayoutHandle;
 use rune_kit::shell::{PaneState, TabDragState, TabReorder};
 use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 
+use crate::debug::{Debug, Prepared, SessionId};
 use crate::find::Find;
 use crate::git::{Base, Git};
 use crate::lines::Steps;
@@ -118,6 +119,15 @@ impl Doc {
             .unwrap_or_default()
     }
 
+    pub fn has_debugger(&self) -> bool {
+        let language = self.language.as_ref();
+        self.viewer.is_none() && language.is_some_and(|language| language.debugger.is_some())
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.saving || self.formatting.is_some()
+    }
+
     /// Has to run after every edit. Returns how much longer the text is.
     pub fn changed(&mut self) -> isize {
         self.dirty = self.edit.text != self.saved || self.format != self.saved_format;
@@ -192,6 +202,15 @@ pub enum Message {
         path: PathBuf,
         text: Option<String>,
     },
+    /// The program to debug is built, or there is nothing to build.
+    Prepared {
+        session: SessionId,
+        result: Result<Prepared, String>,
+    },
+    Debugger {
+        session: SessionId,
+        event: kod_dap::Event,
+    },
     Terminal {
         id: TerminalId,
         event: alacritty_terminal::event::Event,
@@ -238,6 +257,7 @@ pub struct App {
     pub state_file: Option<PathBuf>,
     pub trust: Trust,
     pub terminals: Terminals,
+    pub debug: Debug,
     pub config: Config,
     pub notice: Option<String>,
     pub prompt: Option<Prompt>,
@@ -250,7 +270,7 @@ pub struct App {
     pub pictures: Option<Rc<Pictures>>,
     /// Counts folder searches, so that an outdated one can tell and stop.
     pub search_generation: Arc<AtomicU64>,
-    languages: Registry,
+    pub languages: Registry,
     keys: Vec<(Chord, Command)>,
     next_id: DocId,
     /// Quit once every document is saved.
@@ -292,6 +312,7 @@ impl App {
             state_file: None,
             trust: Trust::default(),
             terminals: Terminals::default(),
+            debug: Debug::default(),
             config: Config::default(),
             notice: errors
                 .first()
@@ -401,6 +422,8 @@ impl App {
                 Message::PageDrawn { id, index, page } => self.page_drawn(id, index, page),
                 Message::GitStatus { root, status } => self.git_status(root, status),
                 Message::GitBase { id, path, text } => self.git_base(id, path, text),
+                Message::Prepared { session, result } => self.prepared(session, result, tx),
+                Message::Debugger { session, event } => self.on_debugger(session, event, tx),
                 Message::Terminal { id, event } => self.on_terminal(id, event, tx),
                 Message::CommandRan => self.refresh_files(),
                 Message::AutoSave { id, version } => self.auto_save(id, version),
@@ -430,6 +453,7 @@ impl App {
         self.sync_terminals();
         changed |= self.sync_typing();
         changed |= self.sync_find();
+        changed |= self.sync_debug();
         changed |= self.sync_changes();
         self.schedule_auto_save();
         changed
@@ -494,6 +518,7 @@ impl App {
             command if command.is_for_text() => {
                 self.active_doc().is_some_and(|doc| doc.viewer.is_none())
             }
+            command if command.is_for_debugger() => self.can_debug(command),
             CloseTab | NextTab | PreviousTab => self.active.is_some(),
             CloseTerminal => self.terminals.active().is_some(),
             TrustFolder => self.restricted().is_some(),
@@ -637,6 +662,7 @@ impl App {
             Command::ResetZoom => self.set_zoom(100),
             Command::OpenSettings => self.open_settings(tx),
             Command::Quit => tx.request_quit(),
+            _ if command.is_for_debugger() => self.run_debug(command, tx),
             // The commands for the text itself.
             _ => self.run_lines(command, tx),
         }
@@ -1109,6 +1135,7 @@ impl App {
         let save_again = std::mem::take(&mut doc.save_again) && doc.dirty;
         let close = doc.close_after_save && !doc.dirty;
         self.tell_saved(id);
+        self.keep_breakpoints();
         let path = self.doc(id).and_then(|doc| doc.path.as_ref());
         if path.is_some() && path == self.config.file().as_ref() {
             self.reload_settings();
@@ -1238,11 +1265,7 @@ impl App {
 
     /// Saves unsaved documents one at a time, then quits.
     fn continue_quit(&mut self, tx: &mut Tx) {
-        if self
-            .docs
-            .iter()
-            .any(|doc| doc.saving || doc.formatting.is_some())
-        {
+        if self.docs.iter().any(|doc| doc.is_saving()) {
             return;
         }
         match self.docs.iter().find(|doc| doc.dirty).map(|doc| doc.id) {

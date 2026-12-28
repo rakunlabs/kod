@@ -11,8 +11,10 @@ repository = "https://github.com/rakunlabs/kod"
 
 [workspace.dependencies]
 kod-core = { path = "crates/kod-core" }
+kod-dap = { path = "crates/kod-dap" }
 kod-lang = { path = "crates/kod-lang" }
 kod-lsp = { path = "crates/kod-lsp" }
+kod-rpc = { path = "crates/kod-rpc" }
 
 # Rune is pre-release: every Rune line must share the same `rev`.
 rune = { features = ["native-file-dialog"], git = "https://github.com/anomalyco/rune", rev = "63af42885340d502e1bda622db6621a4238c91de" }

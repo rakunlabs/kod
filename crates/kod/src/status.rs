@@ -11,6 +11,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, MenuStat
 use serde_json::{Map, Value};
 
 use crate::app::{App, Doc, editor_key};
+use crate::debug::Breakpoints;
 use crate::view::shortcut;
 
 const ZOOM_MIN: u16 = 50;
@@ -75,6 +76,9 @@ impl App {
         if let Some(folders) = state.get("trusted").and_then(Value::as_array) {
             let folders = folders.iter().filter_map(Value::as_str);
             self.trust.folders = folders.map(PathBuf::from).collect();
+        }
+        if let Some(breakpoints) = state.get("breakpoints") {
+            self.debug.breakpoints = Breakpoints::from_state(breakpoints);
         }
         self.state_file = Some(file);
     }

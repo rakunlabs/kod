@@ -28,6 +28,8 @@ pub enum PickerKind {
     References,
     Rename,
     Actions,
+    /// When a breakpoint stops.
+    Condition,
 }
 
 /// What a picker needs besides its query.
@@ -56,6 +58,7 @@ pub enum Choice {
     Rename(String),
     /// An index in [`Source::Offers`].
     Action(usize),
+    Condition(String),
 }
 
 pub struct Picker {
@@ -152,6 +155,7 @@ impl App {
                 let new = (!name.is_empty() && !same).then(|| Choice::Rename(name.into()));
                 new.into_iter().collect()
             }
+            PickerKind::Condition => vec![Choice::Condition(query.trim().into())].into(),
             PickerKind::Line => parse_line(&query).into_iter().collect(),
             PickerKind::Search => return self.search_folder(&query),
         };
@@ -251,6 +255,7 @@ impl App {
                 }
             }
             Choice::Rename(name) => self.rename(name),
+            Choice::Condition(condition) => self.set_condition(condition),
             Choice::Action(index) => {
                 if let Source::Offers(offers) = source {
                     self.run_action(&offers, index);

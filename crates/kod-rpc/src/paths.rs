@@ -44,6 +44,25 @@ impl Paths {
         }
     }
 
+    /// `path` as a program there writes it.
+    pub fn to_program(&self, path: &Path) -> String {
+        match self {
+            Self::Local => path.to_string_lossy().into_owned(),
+            Self::Wsl { .. } => self.to_server(path),
+        }
+    }
+
+    /// The file a program there means by `path`.
+    pub fn from_program(&self, path: &str) -> PathBuf {
+        match self {
+            Self::Local => PathBuf::from(path),
+            Self::Wsl { distro } => {
+                let path = path.replace('/', "\\");
+                PathBuf::from(format!(r"\\wsl.localhost\{distro}{path}"))
+            }
+        }
+    }
+
     /// Whether both name the same file to the server.
     pub fn same(&self, a: &Path, b: &Path) -> bool {
         let (a, b) = (self.to_server(a), self.to_server(b));
@@ -79,10 +98,7 @@ impl Paths {
             return None;
         }
         Some(match self {
-            Self::Wsl { distro } => PathBuf::from(format!(
-                r"\\wsl.localhost\{distro}{}",
-                path.replace('/', "\\")
-            )),
+            Self::Wsl { .. } => self.from_program(&path),
             Self::Local if cfg!(windows) => {
                 let path = path[1..].replace('/', "\\");
                 // Servers disagree about the case of the drive letter.
@@ -136,6 +152,8 @@ mod tests {
             }
         );
         assert_eq!(paths.to_uri(path), "file:///home/ray/main.rs");
+        assert_eq!(paths.to_program(path), "/home/ray/main.rs");
+        assert_eq!(paths.from_program("/home/ray/main.rs"), path);
         assert_eq!(
             paths.from_uri("file:///home/ray/main.rs").as_deref(),
             Some(path)

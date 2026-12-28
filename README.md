@@ -8,7 +8,7 @@ A code editor written in Rust, drawn on the GPU with [Rune](https://github.com/a
 
 ![The file tree next to a Rust file](docs/editor.png)
 
-kod is at an early stage. It edits files with syntax highlighting and multiple cursors, searches files and folders, and uses language servers for completions, problems, fixes, renaming and definitions. It marks what changed since the last git commit, and has a terminal.
+kod is at an early stage. It edits files with syntax highlighting and multiple cursors, searches files and folders, and uses language servers for completions, problems, fixes, renaming and definitions. It marks what changed since the last git commit, and has a terminal and a debugger.
 
 ## Install
 
@@ -76,7 +76,11 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Ctrl+B` | Show or hide the sidebar |
 | `Ctrl+=` `Ctrl+-` `Ctrl+0` | Zoom in, zoom out, reset the zoom |
 | `Ctrl+wheel` | Zoom |
-| `F5` | Refresh the file tree |
+| `F5` | Start the program in the debugger, or continue |
+| `F9` `Shift+F9` | Set a breakpoint, set its condition |
+| `F10` `F11` `Shift+F11` | Step over, into, out |
+| `F6` `Shift+F5` `Ctrl+Shift+F5` | Pause, stop, restart |
+| `Ctrl+Shift+D` | Show or hide the debug panel |
 | `Ctrl+Shift+V` | Show or hide the preview of a Markdown or SVG file |
 | `` Ctrl+` `` `Ctrl+J` | Show, go to or hide the terminal |
 | `` Ctrl+Shift+` `` | New terminal |
@@ -166,6 +170,26 @@ For files in WSL, the servers run inside WSL, so install them there.
 
 Some servers run code from the project, such as build scripts. So kod asks whether you trust a folder before it runs servers, git or a terminal there. If you say no, you can still read and edit the files, and `Restricted` in the status bar lets you change your mind. Trusting a folder includes everything in it. To stop trusting one, remove it from `state.json` next to the settings file.
 
+### Debugging
+
+Open a file of the program and press `F5`. Click beside a line number to set a breakpoint. The panel shows the calls, the variables and what the program prints, and evaluates what you type in it. While the program is stopped, point at a name in the text to see its value. A program can't read what you type yet.
+
+| Language | Needs | Runs |
+|---|---|---|
+| Go | [`dlv`](https://github.com/go-delve/delve) | The package of the open file |
+| Rust | `gdb` 14 or newer, on Linux or in WSL | The open file's program, after `cargo build` |
+| C, C++ | `gdb` 14 or newer | A program you choose |
+| Python | `pip install debugpy` | The open file |
+
+The `debugger` section of a language's file says how to start it. A project can change this in `.kod/debug.toml`:
+
+```toml
+build = { command = "make" }
+launch = { program = "${root}/demo", args = ["--verbose"] }
+```
+
+`launch` has the debugger's own settings. In it, `${file}`, `${fileDir}`, `${root}` and `${program}` stand for the open file, its folder, the project, and the program that was built or chosen. Any debugger that speaks the [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/) works.
+
 ## Develop
 
 ```sh
@@ -185,6 +209,8 @@ make install-windows # build and install it, with the command kod for WSL
 | `kod-core` | Files, folders, search and commands |
 | `kod-lang` | Language files |
 | `kod-lsp` | The language server client |
+| `kod-dap` | The debugger client |
+| `kod-rpc` | Running such programs, also in WSL, and their messages |
 
 [docs/plugins.md](docs/plugins.md) says how the code is kept ready for plugins.
 

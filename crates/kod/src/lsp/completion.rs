@@ -279,6 +279,9 @@ impl App {
 
     /// Handles the keys for the menu, the places to fill in and the parameters.
     pub fn typing_key(&mut self, event: &KeyEvent) -> bool {
+        if self.debug.input.focused {
+            return false;
+        }
         self.menu_key(event) || self.stops_key(event) || self.close_call(event)
     }
 

@@ -360,6 +360,14 @@ fn size(area: [f32; 2], style: TextStyle) -> Size {
     }
 }
 
+impl Terminals {
+    /// Hides the panel. What runs in it goes on.
+    pub fn hide(&mut self) {
+        self.open = false;
+        self.focused = false;
+    }
+}
+
 impl App {
     /// Shows the panel, goes to it, or hides it when it has the focus already.
     pub fn toggle_terminal(&mut self, tx: &mut Tx) {
@@ -373,14 +381,14 @@ impl App {
     }
 
     fn hide_terminals(&mut self, tx: &mut Tx) {
-        self.terminals.open = false;
-        self.terminals.focused = false;
+        self.terminals.hide();
         self.focus_editor(tx);
     }
 
     fn show_terminal(&mut self, id: TerminalId, tx: &mut Tx) {
         self.terminals.active = id;
         self.terminals.open = true;
+        self.debug.open = false;
         tx.focus_when_shown(KEY, false);
     }
 

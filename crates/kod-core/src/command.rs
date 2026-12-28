@@ -35,6 +35,11 @@ macro_rules! commands {
                 matches!(self, SelectNext | SkipNext | SelectAllMatches | UndoSelection | AddCaretAbove | AddCaretBelow | CaretsAtLineEnds | SelectLine | GoToBracket | MoveLineUp | MoveLineDown | CopyLineUp | CopyLineDown | DeleteLine | InsertLineBelow | InsertLineAbove | JoinLines | IndentLines | OutdentLines | SortLines | SortLinesDown | RemoveDuplicateLines | TrimLineEnds | UpperCase | LowerCase | TitleCase)
             }
 
+            /// Whether it is about running a program in a debugger.
+            pub fn is_for_debugger(self) -> bool {
+                self.id().starts_with("debug.")
+            }
+
             /// The shortcut to show next to the title.
             pub fn shown_key(self) -> Option<&'static str> {
                 match self {
@@ -113,7 +118,17 @@ commands! {
     TitleCase, "text.title", "Title Case", [];
     ToggleSidebar, "view.toggle_sidebar", "Toggle Sidebar", ["mod+b"];
     TrustFolder, "workspace.trust", "Trust This Folder", [];
-    RefreshFiles, "workspace.refresh", "Refresh File Tree", ["f5"];
+    RefreshFiles, "workspace.refresh", "Refresh File Tree", [];
+    Debug, "debug.start", "Start or Continue", ["f5"];
+    PauseProgram, "debug.pause", "Pause", ["f6"];
+    StopDebugging, "debug.stop", "Stop", ["shift+f5"];
+    RestartDebugging, "debug.restart", "Restart", ["mod+shift+f5"];
+    StepOver, "debug.over", "Step Over", ["f10"];
+    StepInto, "debug.into", "Step Into", ["f11"];
+    StepOut, "debug.out", "Step Out", ["shift+f11"];
+    ToggleBreakpoint, "debug.breakpoint", "Toggle Breakpoint", ["f9"];
+    BreakpointCondition, "debug.condition", "Breakpoint Condition", ["shift+f9"];
+    ToggleDebugPanel, "debug.panel", "Toggle Debug Panel", ["mod+shift+d"];
     ChooseTheme, "view.theme", "Choose Theme", [];
     SwitchAppearance, "view.appearance", "Switch Light and Dark", [];
     ToggleMinimap, "view.toggle_minimap", "Toggle Minimap", [];

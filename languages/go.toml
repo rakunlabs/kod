@@ -10,3 +10,9 @@ command = "gopls"
 
 [formatter]
 command = "gofmt"
+
+[debugger]
+command = "dlv"
+args = ["dap", "--listen=127.0.0.1:0"]
+listens = true
+launch = { mode = "debug", program = "${fileDir}", cwd = "${root}", outputMode = "remote" }

@@ -6,11 +6,11 @@ use kod_core::wsl;
 use kod_lang::{IndentStyle, Language};
 use kod_lsp::Severity;
 use rune::{
-    Align, CloseResponse, Color, Cx, El, Keybind, MultiCaretClick, ScrollSpec, Side, Span,
-    TextDecoration, TextHighlight, Tx, col, el, icon, row, text,
+    Align, CloseResponse, Color, Cx, El, Keybind, LineFill, MultiCaretClick, ScrollSpec, Side,
+    Span, TextDecoration, TextHighlight, Tx, col, el, icon, row, text,
 };
-use rune_kit::code_editor::GutterLineFill;
 use rune_kit::code_editor::IndentStyle as EditorIndent;
+use rune_kit::code_editor::{GutterEvent, GutterLineFill, GutterPhase};
 use rune_kit::shell::{SplitView, TabItem, TabOrientation, TabOverflow, TabStrip};
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{
@@ -20,6 +20,7 @@ use rune_kit::{
 };
 
 use crate::app::{App, CARET_KEY, Doc, Prompt, editor_key};
+use crate::debug;
 use crate::git;
 use crate::menu;
 use crate::minimap;
@@ -68,6 +69,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         None => main.child(welcome(&k)),
     };
     let room = cx.layout_size("main").map_or(600.0, |size| size[1]);
+    main = main.children(debug::panel(app, room, cx, &k));
     main = main.children(terminal::panel(app, &syntax, room, cx, &k));
 
     let mut body = SplitView::new(main)
@@ -341,7 +343,24 @@ fn editor(
     // The line numbers are on the same ground as the text.
     let mut look = k.clone();
     look.c.layer_01 = k.c.page;
-    let editor = CodeEditor::new(&doc.edit)
+    let debugs = doc.has_debugger();
+    let session = app.debug.session.as_ref();
+    let here = doc
+        .path
+        .as_ref()
+        .and_then(|path| session?.line_in(path))
+        .map(|(line, last)| {
+            let line = doc.edit.line_range(line);
+            let color = if last {
+                k.c.warning.icon
+            } else {
+                k.c.text_muted
+            };
+            LineFill::new(line.start, line.end)
+                .bg(color.alpha(0.18))
+                .radius(0.0)
+        });
+    let mut editor = CodeEditor::new(&doc.edit)
         .key(editor_key(id))
         .label(doc.name())
         .language_opt(
@@ -376,7 +395,27 @@ fn editor(
         })
         .on_hover_offset(move |app: &mut App, byte, _| app.hovered(id, byte))
         .on_change(move |app: &mut App, _| app.edited(id))
-        .build(&look);
+        .line_fills(here)
+        .line_fills_include_gutter(true);
+    if debugs {
+        editor = editor
+            .markers(debug::marks(app, doc, k))
+            .gutter_marker_lanes(1)
+            .on_marker_press(move |app: &mut App, marker, _| {
+                app.toggle_breakpoint(id, marker.line);
+            })
+            .on_gutter_press(move |app: &mut App, press: GutterEvent, _| {
+                // With Shift, it selects lines.
+                if press.mods.shift {
+                    return false;
+                }
+                if press.phase == GutterPhase::Up && press.line == press.anchor_line {
+                    app.toggle_breakpoint(id, press.line);
+                }
+                true
+            });
+    }
+    let editor = editor.build(&look);
     completion_menu(app, doc, k, layer);
     call_card(app, doc, k, layer);
     hover_card(app, doc, k, layer);
@@ -661,6 +700,7 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::References => ("References", "File or text"),
         PickerKind::Rename => ("Rename", "New name"),
         PickerKind::Actions => ("Fix or Change", "Change"),
+        PickerKind::Condition => ("Breakpoint Condition", "Such as x > 10"),
     };
     let needs_folder =
         matches!(picker.kind, PickerKind::Files | PickerKind::Search) && app.root.is_none();
@@ -749,6 +789,10 @@ fn picker_row(index: usize, choice: &Choice, source: &Source, k: &Kit) -> PopupI
             let place = format!("{}:{line}", name.to_string_lossy());
             PopupItem::new(id, found.line.clone()).trailing(detail(place))
         }
+        Choice::Condition(condition) if condition.is_empty() => {
+            PopupItem::new(id, "Always stop here")
+        }
+        Choice::Condition(condition) => PopupItem::new(id, format!("Stop when {condition}")),
         Choice::Rename(name) => PopupItem::new(id, format!("Rename to {name}")),
         Choice::Action(at) => {
             let Source::Offers(offers) = source else {

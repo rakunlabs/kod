@@ -591,8 +591,10 @@ dependencies = [
  "alacritty_terminal",
  "hayro",
  "kod-core",
+ "kod-dap",
  "kod-lang",
  "kod-lsp",
+ "kod-rpc",
  "rune",
  "rune-highlights",
  "rune-kit",
@@ -615,6 +617,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kod-dap"
+version = "0.1.0"
+dependencies = [
+ "kod-rpc",
+ "serde_json",
+]
+
+[[package]]
 name = "kod-lang"
 version = "0.1.0"
 dependencies = [
@@ -627,8 +637,16 @@ dependencies = [
 name = "kod-lsp"
 version = "0.1.0"
 dependencies = [
- "kod-core",
+ "kod-rpc",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "kod-rpc"
+version = "0.1.0"
+dependencies = [
+ "kod-core",
  "serde_json",
  "which",
 ]

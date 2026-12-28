@@ -74,6 +74,30 @@ pub fn changes(base: &str, text: &str) -> Vec<Change> {
     changes.collect()
 }
 
+/// Where lines, counted from 0, are after a change of the text. `None` for one that is gone.
+pub fn follow_lines(old: &str, new: &str, lines: &[usize]) -> Vec<Option<usize>> {
+    let input = InternedInput::new(old, new);
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
+    let hunks: Vec<_> = diff.hunks().collect();
+    let follow = |&line: &usize| {
+        let mut grown = 0;
+        for hunk in &hunks {
+            let (before, after) = (&hunk.before, &hunk.after);
+            if line < before.start as usize {
+                break;
+            }
+            if line < before.end as usize {
+                let at = after.start as usize + (line - before.start as usize);
+                return (at < after.end as usize).then_some(at);
+            }
+            grown = after.end as isize - before.end as isize;
+        }
+        Some(line.saturating_add_signed(grown))
+    };
+    lines.iter().map(follow).collect()
+}
+
 fn text(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
@@ -190,6 +214,15 @@ mod tests {
             [(ChangeKind::Modified, 1..2), (ChangeKind::Added, 4..5)]
         );
         assert_eq!(of("a\nb\nc\n", "a\nc\n"), [(ChangeKind::Deleted, 1..1)]);
+    }
+
+    #[test]
+    fn follows_lines() {
+        let of = |new| follow_lines("a\nb\nc\nd\n", new, &[0, 1, 3]);
+        assert_eq!(of("a\nb\nc\nd\n"), [Some(0), Some(1), Some(3)]);
+        assert_eq!(of("x\na\nB\nc\nd\n"), [Some(1), Some(2), Some(4)]);
+        assert_eq!(of("a\nc\nd\n"), [Some(0), None, Some(2)]);
+        assert_eq!(of(""), [None, None, None]);
     }
 
     #[test]

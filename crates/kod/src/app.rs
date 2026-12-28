@@ -710,6 +710,7 @@ impl App {
         self.sync_servers();
         self.sync_symbols();
         self.sync_link(tx);
+        self.sync_graph(tx);
         self.sync_authors();
         self.sync_linters();
         self.sync_terminals();

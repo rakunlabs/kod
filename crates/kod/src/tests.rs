@@ -2642,3 +2642,53 @@ fn the_graph_stays_as_it_was() {
     draw(&mut rt);
     assert_eq!(places(&rt), (400.0, 300.0));
 }
+
+#[test]
+fn marks_the_file_in_view() {
+    use kod_core::command::Command;
+    let dir = repository(&[("a.txt", "a\n")]);
+    for at in 10..60 {
+        fs::write(dir.path().join(format!("{at}.txt")), "x\n".repeat(30)).unwrap();
+    }
+    run_git(dir.path(), &["add", "."]);
+    run_git(dir.path(), &["commit", "-qm", "Many"]);
+    let path = dir.path().join("a.txt");
+    let mut rt = open(&[dir.path(), &path]);
+    wait(&mut rt, "git", |app| {
+        app.active.is_some() && app.git.repo.is_some()
+    });
+    rt.update(|app, tx| app.run(Command::GitGraph, tx));
+    wait(&mut rt, "the graph", |app| app.graph.len() == 2);
+    rt.settle_all();
+    let id = rt.state.graph.id(0).unwrap();
+    click(&mut rt, &format!("commit-{id}"));
+    wait(&mut rt, "the changes", |app| app.graph.shown_files() == 50);
+    let draw = |rt: &mut Runtime<App>| {
+        for _ in 0..90 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    draw(&mut rt);
+    assert_eq!(rt.state.marked_file(), "10.txt");
+    // The list follows, as it has no room for all files.
+    let diff = format!("commit-diff-{id}/scroll-scroll-area/scroll");
+    rt.update(|_, tx| tx.scroll_to_instant(diff, 0.0, 20_000.0));
+    draw(&mut rt);
+    let marked = rt.state.marked_file().to_owned();
+    assert!(&*marked > "30.txt", "{marked}");
+    let list = rt.presented("commit-files").unwrap().0;
+    let row = rt.presented(&format!("touched-{marked}")).unwrap().0;
+    assert!(row[1] >= list[1] - 1.0 && row[1] + row[3] <= list[1] + list[3] + 1.0);
+
+    // The last one can't get to the top, but a click marks it until the wheel turns.
+    rt.update(|_, tx| tx.scroll_into_view_in("commit-files", "touched-59.txt"));
+    draw(&mut rt);
+    click(&mut rt, "touched-59.txt");
+    draw(&mut rt);
+    assert_eq!(rt.state.marked_file(), "59.txt");
+    let (x, y) = rt.find("commit-details").unwrap();
+    rt.pointer_move(x - 100.0, y + 60.0);
+    rt.wheel_event(rune::WheelEvent::new(0.0, 900.0).at(x - 100.0, y + 60.0));
+    draw(&mut rt);
+    assert!(rt.state.marked_file() < "59.txt");
+}

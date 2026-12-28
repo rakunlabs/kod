@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use kod_core::command::Command;
 use kod_core::{files, wsl};
 use rune::{
-    ClipboardContent, DragPayload, El, Icon, Key, KeyEvent, Mods, PayloadHover, PayloadHoverPhase,
-    TrashError, Tx,
+    ClipboardContent, Color, DragPayload, El, Icon, Key, KeyEvent, Mods, PayloadHover,
+    PayloadHoverPhase, TrashError, Tx,
 };
 use rune_kit::{FileNode, Kit, TreeRow};
 
@@ -492,6 +492,12 @@ pub fn row(app: &App, node: &FileNode<()>, row: &TreeRow, item: El, k: &Kit) -> 
     if row.is_editing() {
         return item;
     }
+    // Its fill is enough. The outline is still needed when the keys go to a row that isn't selected.
+    let item = if row.selected {
+        item.outline(1.0, -1.0, Color::TRANSPARENT)
+    } else {
+        item
+    };
     let count = app.files.selected().count();
     let label = if app.files.is_selected(&node.path) && count > 1 {
         format!("{count} files")

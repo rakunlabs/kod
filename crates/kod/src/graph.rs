@@ -1,12 +1,13 @@
 //! The tab with the commits of all branches.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use kod_core::command::Command;
 use kod_core::git::Commit;
 use kod_core::git::graph::{self, Details, Line, Node, Part, Ref, Touched};
-use rune::{Color, Cursor, Drag, El, Phase, Shape, Tx, col, el, row, text};
+use rune::{Color, Cursor, Drag, El, Phase, ScrollSource, Shape, Tx, col, el, row, text};
 use rune_kit::diff::{self, DiffState, DiffView, FileDiff};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, file_icon};
 
@@ -50,6 +51,12 @@ pub struct Graph {
     diff: DiffState,
     /// How many lines each file of `diff` gained and lost.
     counts: Vec<[usize; 2]>,
+    /// The file of `diff` that is marked in the list.
+    marked: usize,
+    /// The list has to show the marked file.
+    reveals: bool,
+    /// The file that was clicked, until the user scrolls. The last ones can't get to the top.
+    clicked: Rc<Cell<Option<usize>>>,
     /// Whether `diff` is known, and has all files.
     diff_known: Option<bool>,
     pub sizes: Sizes,
@@ -225,6 +232,8 @@ impl App {
                 .map(|file| [file.additions(), file.deletions()]);
             self.graph.counts = counts.collect();
             self.graph.diff = DiffState::new(files);
+            self.graph.marked = 0;
+            self.graph.clicked.set(None);
             self.graph.diff_known = Some(whole);
         }
     }
@@ -234,7 +243,34 @@ impl App {
         let mut files = self.graph.diff.files().iter();
         if let Some(at) = files.position(|file| file.path() == path) {
             self.graph.diff.scroll_to_file(at, tx);
+            self.graph.clicked.set(Some(at));
+            self.graph.marked = at;
         }
+    }
+
+    /// Marks the file whose changes are at the top. Returns whether that is another one.
+    fn mark_file(&mut self) -> bool {
+        let graph = &mut self.graph;
+        let at = graph.clicked.get();
+        let at = at.unwrap_or_else(|| graph.diff.visible_file());
+        let is_new = graph.marked != at;
+        graph.marked = at;
+        graph.reveals |= is_new;
+        is_new
+    }
+
+    /// Scrolls the list of files to the marked one.
+    pub fn sync_graph(&mut self, tx: &mut Tx) {
+        if std::mem::take(&mut self.graph.reveals)
+            && let Some(file) = self.graph.diff.files().get(self.graph.marked)
+        {
+            tx.scroll_into_view_in("commit-files", format!("touched-{}", file.path()));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn marked_file(&self) -> &str {
+        self.graph.diff.files()[self.graph.marked].path()
     }
 
     /// Opens the changes of a file in a tab of their own.
@@ -634,13 +670,20 @@ fn changes(app: &App, id: DocId, node: &Node, k: &Kit) -> El {
     let kit = k.clone();
     let key = format!("commit-diff-{}", node.id);
     let keep = app.scrolls.keep(id, format!("{key}{SCROLL}"));
+    let clicked = Rc::clone(&app.graph.clicked);
     let view = DiffView::new(
         |app: &App| &app.graph.diff,
         |app: &mut App| &mut app.graph.diff,
     )
     .key(key)
     .scroll_bar(true)
-    .on_scroll_offset(keep)
+    .on_scroll_offset(move |at| {
+        if matches!(at.source, ScrollSource::Direct | ScrollSource::Momentum) {
+            clicked.set(None);
+        }
+        keep(at);
+    })
+    .on_visible_rows(|app: &mut App, _| app.mark_file())
     .header_actions(move |app: &App, at| {
         let path = app.graph.diff.files()[at].path().to_owned();
         let open = IconButton::new(&scm::OPEN)
@@ -653,7 +696,13 @@ fn changes(app: &App, id: DocId, node: &Node, k: &Kit) -> El {
         // The view gives what is here a key of its own.
         row().child(open)
     });
-    area.child(view.build(app, k))
+    // This comes before the rows change, and the offset after that.
+    area.on_wheel(|app: &mut App, _, tx| {
+        app.graph.clicked.set(None);
+        tx.live_only();
+        false
+    })
+    .child(view.build(app, k))
 }
 
 /// A click on a file shows its changes, and a double click opens them in a tab.
@@ -680,6 +729,8 @@ fn files(app: &App, id: DocId, width: f32, k: &Kit) -> El {
         1 => "1 file".to_owned(),
         count => format!("{count} files"),
     };
+    let marked = app.graph.diff.files().get(app.graph.marked);
+    let marked = marked.map(|file| file.path());
     let rows = known.map(|file| {
         let (letter, ink) = git::badge(file.state, k);
         let (folder, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
@@ -689,7 +740,8 @@ fn files(app: &App, id: DocId, width: f32, k: &Kit) -> El {
             None => file.path.clone(),
         };
         let count = shown.get(file.path.as_str()).copied().unwrap_or_default();
-        row()
+        let is_marked = marked == Some(file.path.as_str());
+        let row = row()
             .key(format!("touched-{}", file.path))
             .role("button")
             .label(full.clone())
@@ -706,7 +758,11 @@ fn files(app: &App, id: DocId, width: f32, k: &Kit) -> El {
             .child(rune::icon(file_icon(name), 14.0))
             .child(
                 small(name.to_owned())
-                    .color(k.c.text_base)
+                    .color(if is_marked {
+                        k.c.text_accent
+                    } else {
+                        k.c.text_base
+                    })
                     .truncate()
                     .min_w(0.0)
                     .help(full),
@@ -718,7 +774,12 @@ fn files(app: &App, id: DocId, width: f32, k: &Kit) -> El {
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .children(counted(count))
+            .children(counted(count));
+        if is_marked {
+            row.fill(k.c.pressed)
+        } else {
+            row
+        }
     });
     let part = (app.graph.diff_known == Some(false)).then(|| {
         let note = "The commit is large, so only the changes of the first files are shown";

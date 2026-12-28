@@ -42,7 +42,7 @@ impl App {
 
     /// Asks about a folder that was not asked about before.
     pub fn sync_trust(&mut self) -> bool {
-        if self.prompt.is_some() || self.picker.is_some() {
+        if self.has_dialog() {
             return false;
         }
         let folder = self.restricted().map(Path::to_owned);

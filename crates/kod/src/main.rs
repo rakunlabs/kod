@@ -16,6 +16,7 @@ mod picker;
 mod places;
 mod settings;
 mod status;
+mod tabs;
 mod terminal;
 #[cfg(test)]
 mod tests;

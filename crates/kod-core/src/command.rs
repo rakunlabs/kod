@@ -65,6 +65,14 @@ commands! {
     Save, "file.save", "Save", ["mod+s"];
     SaveAs, "file.save_as", "Save As", ["mod+shift+s"];
     CloseTab, "tab.close", "Close Tab", ["mod+w"];
+    CloseOtherTabs, "tab.close_others", "Close Other Tabs", [];
+    CloseTabsRight, "tab.close_right", "Close Tabs to the Right", [];
+    CloseTabsLeft, "tab.close_left", "Close Tabs to the Left", [];
+    CloseSavedTabs, "tab.close_saved", "Close Saved Tabs", [];
+    CloseAllTabs, "tab.close_all", "Close All Tabs", [];
+    KeepTab, "tab.keep", "Keep Tab Open", [];
+    CopyPath, "file.copy_path", "Copy Path", [];
+    CopyRelativePath, "file.copy_relative_path", "Copy Relative Path", [];
     NextTab, "tab.next", "Next Tab", ["ctrl+tab", "ctrl+pagedown"];
     PreviousTab, "tab.previous", "Previous Tab", ["ctrl+shift+tab", "ctrl+pageup"];
     Undo, "edit.undo", "Undo", [];
@@ -132,6 +140,7 @@ commands! {
     BreakpointCondition, "debug.condition", "Breakpoint Condition", ["shift+f9"];
     ToggleDebugPanel, "debug.panel", "Toggle Debug Panel", ["mod+shift+d"];
     ChooseTheme, "view.theme", "Choose Theme", [];
+    ChooseFont, "view.font", "Choose Font", [];
     SwitchAppearance, "view.appearance", "Switch Light and Dark", [];
     ToggleMinimap, "view.toggle_minimap", "Toggle Minimap", [];
     TogglePreview, "view.toggle_preview", "Toggle Preview", ["mod+shift+v"];
@@ -142,6 +151,7 @@ commands! {
     ZoomOut, "view.zoom_out", "Zoom Out", ["mod+-"];
     ResetZoom, "view.reset_zoom", "Reset Zoom", ["mod+0"];
     OpenSettings, "app.settings", "Settings", ["mod+,"];
+    OpenSettingsFile, "app.settings_file", "Open Settings File", [];
     Quit, "app.quit", "Exit", [];
 }
 

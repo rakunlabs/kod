@@ -23,6 +23,10 @@
 # Show the small picture of the text at the right.
 # minimap = true
 
+# Show a file you only look at in a temporary tab, with a slanted name. The next file
+# replaces it. Changing the file or double clicking its tab keeps it.
+# temporary_tabs = true
+
 # Save files by themselves: "off", "delay" for a second after you stop typing,
 # or "focus" when you go to another window.
 # auto_save = "off"

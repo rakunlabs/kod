@@ -21,6 +21,7 @@ const FILE: Entries = &[
     Some(Command::CloseTab),
     None,
     Some(Command::OpenSettings),
+    Some(Command::OpenSettingsFile),
 ];
 
 /// What macOS already has in its own menus.
@@ -77,6 +78,7 @@ const VIEW: Entries = &[
     Some(Command::RefreshFiles),
     None,
     Some(Command::ChooseTheme),
+    Some(Command::ChooseFont),
     Some(Command::SwitchAppearance),
     None,
     Some(Command::ZoomIn),

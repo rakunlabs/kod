@@ -118,7 +118,7 @@ impl App {
     }
 
     pub fn show_references(&mut self, found: Vec<Reference>, tx: &mut Tx) {
-        if self.picker.is_none() && self.prompt.is_none() {
+        if !self.has_dialog() {
             let source = Source::References(found.into());
             self.open_picker_with(PickerKind::References, source, "", tx);
         }
@@ -218,7 +218,7 @@ impl App {
         let actions = kod_lsp::actions(result);
         if actions.is_empty() {
             self.notice = Some("There is nothing to fix or change here".into());
-        } else if self.picker.is_none() && self.prompt.is_none() {
+        } else if !self.has_dialog() {
             let offers = Offers {
                 server,
                 revisions,
@@ -329,7 +329,7 @@ impl App {
     /// Formats a document that is about to be saved. Returns a number for this time if saving has to
     /// wait. Then [`App::save_formatted`] saves it.
     pub fn format_first(&mut self, id: DocId) -> Option<u64> {
-        if !self.config.format_on_save || !self.ask_format(id) {
+        if !self.config.settings.format_on_save || !self.ask_format(id) {
             return None;
         }
         let formatting = self.take_id();

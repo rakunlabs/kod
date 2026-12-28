@@ -68,7 +68,7 @@ fn run(linter: &Linter, file: &Path, root: &Path) -> Result<Option<Vec<Problem>>
 impl App {
     /// Checks the files that are new or were saved.
     pub fn sync_linters(&mut self) {
-        if !self.config.lint {
+        if !self.config.settings.lint {
             return;
         }
         let mut wanted = Vec::new();
@@ -145,7 +145,8 @@ impl App {
         }
         self.linters.failed.remove(&command);
         let found = match result {
-            Ok(found) => found.unwrap_or_default(),
+            Ok(found) if self.config.settings.lint => found.unwrap_or_default(),
+            Ok(_) => Vec::new(),
             Err(e) => {
                 self.linters.failed.insert(command.clone(), e);
                 Vec::new()

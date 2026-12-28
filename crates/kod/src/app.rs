@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -30,8 +31,9 @@ use crate::lsp::{Lsp, Mark, Reference, ServerId, Stops};
 use crate::minimap::Minimap;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::places::Places;
-use crate::settings::{Appearance, AutoSave, Config};
+use crate::settings::{Appearance, AutoSave, Config, SettingsWindow};
 use crate::status::{StatusMenus, Zoom};
+use crate::tabs::ContextMenu;
 use crate::terminal::{TerminalId, Terminals};
 use crate::trust::Trust;
 use crate::viewer::{self, Page, Pictures, Preview, Viewer};
@@ -79,6 +81,8 @@ pub struct Doc {
     /// Some lines end in `\r\n` and others don't.
     pub mixed_endings: bool,
     pub dirty: bool,
+    /// The next file that is opened that way replaces it.
+    pub temporary: bool,
     pub layout: CodeLayoutHandle,
     /// The directory a language server for the file works in.
     pub project: Option<PathBuf>,
@@ -135,6 +139,7 @@ impl Doc {
     /// Has to run after every edit. Returns how much longer the text is.
     pub fn changed(&mut self) -> isize {
         self.dirty = self.edit.text != self.saved || self.format != self.saved_format;
+        self.temporary &= !self.dirty;
         self.mixed_endings = self.edit.text.contains("\r\n");
         let grown = self.edit.text.len() as isize - self.len as isize;
         self.len = self.edit.text.len();
@@ -149,6 +154,8 @@ impl Doc {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prompt {
     CloseTab(DocId),
+    /// Those in [`App::closing`].
+    CloseTabs,
     Quit,
     /// The file changed on disk since it was opened.
     Overwrite(DocId),
@@ -229,6 +236,7 @@ pub enum Message {
         font: String,
         installed: bool,
     },
+    FontsListed(Vec<String>),
     HoverRested {
         generation: u64,
     },
@@ -254,6 +262,11 @@ pub struct App {
     pub docs: Vec<Doc>,
     pub active: Option<DocId>,
     pub tab_drag: TabDragState,
+    pub context: Option<ContextMenu>,
+    /// The files that are being opened in a temporary tab.
+    pub glances: HashSet<PathBuf>,
+    /// The tabs to close once they are saved.
+    pub closing: Vec<DocId>,
     pub sidebar: PaneState,
     pub menu: MenubarState,
     pub status_menus: StatusMenus,
@@ -271,6 +284,7 @@ pub struct App {
     /// The line that was last copied without selecting it.
     pub copied_line: Option<String>,
     pub picker: Option<Picker>,
+    pub settings_window: Option<SettingsWindow>,
     pub lsp: Lsp,
     pub linters: Linters,
     pub git: Git,
@@ -312,6 +326,9 @@ impl App {
             docs: Vec::new(),
             active: None,
             tab_drag: TabDragState::new(),
+            context: None,
+            glances: HashSet::new(),
+            closing: Vec::new(),
             sidebar: PaneState::new(240.0).range(160.0, 600.0),
             menu: MenubarState::new(),
             status_menus: StatusMenus::default(),
@@ -329,6 +346,7 @@ impl App {
             places: Places::default(),
             copied_line: None,
             picker: None,
+            settings_window: None,
             lsp: Lsp::default(),
             linters: Linters::default(),
             git: Git::default(),
@@ -441,6 +459,7 @@ impl App {
                         self.notice = Some(format!("The font {font} is not installed"));
                     }
                 }
+                Message::FontsListed(names) => self.fonts_listed(names),
                 Message::HoverRested { generation } => self.hover_rested(generation),
                 Message::Linted(report) => self.linted(report),
                 Message::References(found) => self.show_references(found, tx),
@@ -492,7 +511,10 @@ impl App {
                 None => self.picker_key(event, tx),
             };
         }
-        let menus = self.menu.is_open() || self.status_menus.is_open();
+        if self.settings_window.is_some() {
+            return self.settings_key(command, tx);
+        }
+        let menus = self.menu.is_open() || self.status_menus.is_open() || self.context.is_some();
         if self.terminals.focused && !menus {
             return self.terminal_key(event, command, tx);
         }
@@ -501,10 +523,11 @@ impl App {
         if let Some(command) = command {
             self.menu.close();
             self.status_menus.close();
+            self.context = None;
             self.run(command, tx);
             return true;
         }
-        if self.menu.is_open() || self.status_menus.is_open() {
+        if menus {
             return false;
         }
         if self.typing_key(event) || self.line_clipboard_key(event, tx) {
@@ -532,6 +555,10 @@ impl App {
             }
             command if command.is_for_debugger() => self.can_debug(command),
             CloseTab | NextTab | PreviousTab => self.active.is_some(),
+            CloseOtherTabs | CloseTabsRight | CloseTabsLeft | CloseSavedTabs | CloseAllTabs
+            | KeepTab | CopyPath | CopyRelativePath => self
+                .active
+                .is_some_and(|id| self.can_run_on_tab(command, id)),
             GoBack => self.can_go(true),
             GoForward => self.can_go(false),
             CloseTerminal => self.terminals.active().is_some(),
@@ -591,6 +618,18 @@ impl App {
             Command::CloseTab => {
                 if let Some(id) = self.active {
                     self.close(id, tx);
+                }
+            }
+            Command::CloseOtherTabs
+            | Command::CloseTabsRight
+            | Command::CloseTabsLeft
+            | Command::CloseSavedTabs
+            | Command::CloseAllTabs
+            | Command::KeepTab
+            | Command::CopyPath
+            | Command::CopyRelativePath => {
+                if let Some(id) = self.active {
+                    self.run_on_tab(command, id, tx);
                 }
             }
             Command::NextTab => self.step_tab(1, tx),
@@ -660,14 +699,15 @@ impl App {
             Command::TrustFolder => self.ask_trust(),
             Command::RefreshFiles => self.refresh_files(),
             Command::ChooseTheme => self.open_picker(PickerKind::Themes, tx),
+            Command::ChooseFont => self.choose_font(tx),
             Command::SwitchAppearance => {
-                let next = match self.config.appearance {
+                let next = match self.config.settings.appearance {
                     Appearance::Light => "dark",
                     Appearance::Dark | Appearance::System => "light",
                 };
                 self.change_setting("appearance", next);
             }
-            Command::ToggleMinimap => self.change_setting("minimap", !self.config.minimap),
+            Command::ToggleMinimap => self.change_setting("minimap", !self.config.settings.minimap),
             Command::ToggleTerminal => self.toggle_terminal(tx),
             Command::NewTerminal => self.new_terminal(tx),
             Command::CloseTerminal => self.close_active_terminal(tx),
@@ -676,6 +716,10 @@ impl App {
             Command::ZoomOut => self.step_zoom(-1),
             Command::ResetZoom => self.set_zoom(100),
             Command::OpenSettings => self.open_settings(tx),
+            Command::OpenSettingsFile => {
+                self.settings_window = None;
+                self.open_settings_file(tx);
+            }
             Command::Quit => tx.request_quit(),
             _ if command.is_for_debugger() => self.run_debug(command, tx),
             // The commands for the text itself.
@@ -751,6 +795,7 @@ impl App {
     /// Opens a file of the folder, by its path relative to the root.
     pub fn open_entry(&mut self, id: &str, place: Option<Place>, tx: &mut Tx) {
         let Some(root) = &self.root else { return };
+        let keep = tx.press_clicks() > 1;
         // One component at a time gives the system's own separators.
         let path: PathBuf = root.iter().chain(Path::new(id).iter()).collect();
         match self
@@ -758,12 +803,20 @@ impl App {
             .iter()
             .find(|doc| doc.path.as_ref() == Some(&path))
         {
-            Some(doc) => self.show(doc.id, place, tx),
-            None => self.open_file(path, place),
+            Some(doc) => {
+                let id = doc.id;
+                self.show(id, place, tx);
+                if keep {
+                    self.keep_tab(id);
+                }
+            }
+            None if keep => self.open_file(path, place),
+            None => self.glance_at(path, place),
         }
     }
 
     pub fn open_file(&mut self, path: PathBuf, place: Option<Place>) {
+        self.glances.remove(&path);
         if let Some(kind) = viewer::kind(&path) {
             return self.open_viewer(path, kind);
         }
@@ -799,7 +852,11 @@ impl App {
             .iter()
             .find(|doc| doc.path.as_ref() == Some(&path))
         {
-            self.show(doc.id, place, tx);
+            let id = doc.id;
+            self.show(id, place, tx);
+            if !self.glances.remove(&path) {
+                self.keep_tab(id);
+            }
             return;
         }
         match result {
@@ -819,11 +876,21 @@ impl App {
         loaded: Loaded,
     ) -> DocId {
         let id = self.take_id();
+        let temporary = path.as_ref().is_some_and(|path| self.glances.remove(path));
+        let replaced = self.docs.iter().position(|doc| doc.temporary);
+        let at = match replaced.filter(|_| temporary) {
+            Some(at) => {
+                self.docs.remove(at);
+                at
+            }
+            None => self.docs.len(),
+        };
         let mut edit = TextEdit::new(loaded.text.clone());
         edit.set_caret(0);
-        self.docs.push(Doc {
+        let language = self.language_for(path.as_deref());
+        let doc = Doc {
             id,
-            language: self.language_for(path.as_deref()),
+            language,
             path,
             edit,
             viewer: None,
@@ -832,6 +899,7 @@ impl App {
             chosen_indent: None,
             mixed_endings: loaded.text.contains("\r\n"),
             dirty: false,
+            temporary,
             layout: CodeLayoutHandle::new(),
             project,
             marks: Vec::new(),
@@ -850,7 +918,8 @@ impl App {
             formatting: None,
             save_again: false,
             close_after_save: false,
-        });
+        };
+        self.docs.insert(at, doc);
         id
     }
 
@@ -947,7 +1016,15 @@ impl App {
         self.show_bytes(doc.id, caret..caret, tx);
     }
 
+    /// Whether something is over the window that waits for the user.
+    pub fn has_dialog(&self) -> bool {
+        self.picker.is_some() || self.prompt.is_some() || self.settings_window.is_some()
+    }
+
     pub fn focus_editor(&self, tx: &mut Tx) {
+        if self.settings_window.is_some() {
+            return self.focus_settings(tx);
+        }
         if let Some(id) = self.active {
             tx.focus_when_shown(editor_key(id), false);
             tx.scroll_into_view_in("tabs-scroll", format!("t-{id}"));
@@ -971,7 +1048,8 @@ impl App {
 
     pub fn reorder_tab(&mut self, reorder: TabReorder) {
         if reorder.from < self.docs.len() && reorder.to < self.docs.len() {
-            let doc = self.docs.remove(reorder.from);
+            let mut doc = self.docs.remove(reorder.from);
+            doc.temporary = false;
             self.docs.insert(reorder.to, doc);
         }
     }
@@ -1091,6 +1169,7 @@ impl App {
             return;
         }
         doc.saving = true;
+        doc.temporary = false;
         let (text, format, stamp) = (doc.edit.text.clone(), doc.format, doc.stamp);
         let project = self.find_project(&path);
         self.spawn(move || {
@@ -1108,6 +1187,7 @@ impl App {
 
     fn save_failed(&mut self, id: DocId) {
         self.quitting = false;
+        self.closing.clear();
         if let Some(doc) = self.doc_mut(id) {
             doc.saving = false;
             doc.save_again = false;
@@ -1166,6 +1246,7 @@ impl App {
         } else {
             self.refresh_git();
         }
+        self.continue_closing(tx);
         if self.quitting {
             self.continue_quit(tx);
         }
@@ -1175,7 +1256,7 @@ impl App {
         if focused {
             // Another program may have used git in the meantime.
             self.refresh_git();
-        } else if self.config.auto_save == AutoSave::Focus {
+        } else if self.config.settings.auto_save == AutoSave::Focus {
             let unsaved = self.docs.iter().filter(|doc| self.can_auto_save(doc));
             let unsaved: Vec<_> = unsaved.map(|doc| doc.id).collect();
             for id in unsaved {
@@ -1196,7 +1277,7 @@ impl App {
     }
 
     fn schedule_auto_save(&mut self) {
-        if self.config.auto_save != AutoSave::Delay {
+        if self.config.settings.auto_save != AutoSave::Delay {
             return;
         }
         let unsaved = self.docs.iter().filter(|doc| self.can_auto_save(doc));
@@ -1240,7 +1321,7 @@ impl App {
         }
     }
 
-    fn remove(&mut self, id: DocId, tx: &mut Tx) {
+    pub fn remove(&mut self, id: DocId, tx: &mut Tx) {
         let Some(at) = self.docs.iter().position(|doc| doc.id == id) else {
             return;
         };
@@ -1296,6 +1377,7 @@ impl App {
     pub fn dismiss_prompt(&mut self, tx: &mut Tx) {
         match self.prompt.take() {
             Some(Prompt::Quit) => tx.cancel_quit(),
+            Some(Prompt::CloseTabs) => self.closing.clear(),
             Some(Prompt::Trust) => self.answer_trust(false, tx),
             _ => {}
         }
@@ -1310,6 +1392,7 @@ impl App {
                 }
                 self.save(id, tx);
             }
+            Some(Prompt::CloseTabs) => self.continue_closing(tx),
             Some(Prompt::Quit) => {
                 self.quitting = true;
                 self.continue_quit(tx);
@@ -1328,6 +1411,11 @@ impl App {
     pub fn discard_prompt(&mut self, tx: &mut Tx) {
         match self.prompt.take() {
             Some(Prompt::CloseTab(id)) => self.remove(id, tx),
+            Some(Prompt::CloseTabs) => {
+                for id in std::mem::take(&mut self.closing) {
+                    self.remove(id, tx);
+                }
+            }
             Some(Prompt::Quit) => tx.quit(),
             Some(Prompt::Overwrite(id)) => self.reload(id),
             Some(Prompt::Trust) => self.answer_trust(false, tx),

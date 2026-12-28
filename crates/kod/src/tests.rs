@@ -669,6 +669,7 @@ fn settings_apply_when_saved() {
     rt.state.load_settings(config.clone());
     let before = rt.state.config.style;
     command(&mut rt, ',');
+    click(&mut rt, "settings-file");
     wait(&mut rt, "the settings", |app| app.active.is_some());
     assert!(config.join("fonts").is_dir());
 
@@ -749,12 +750,12 @@ fn saves_by_itself() {
     type_text(&mut rt, "b");
     rt.state.focus_changed(false);
     assert!(rt.state.docs[0].dirty);
-    rt.state.config.auto_save = crate::settings::AutoSave::Focus;
+    rt.state.config.settings.auto_save = crate::settings::AutoSave::Focus;
     rt.state.focus_changed(false);
     wait(&mut rt, "the save", |app| !app.docs[0].dirty);
     assert_eq!(fs::read_to_string(&path).unwrap(), "ba");
 
-    rt.state.config.auto_save = crate::settings::AutoSave::Delay;
+    rt.state.config.settings.auto_save = crate::settings::AutoSave::Delay;
     type_text(&mut rt, "c");
     wait(&mut rt, "the save", |app| !app.docs[0].dirty);
     assert_eq!(fs::read_to_string(&path).unwrap(), "bca");
@@ -772,7 +773,7 @@ fn the_minimap_scrolls_the_text() {
     rt.frame(1.0 / 60.0);
     let scrolled = offset(&rt);
     assert!(scrolled > 1000.0, "{scrolled}");
-    rt.state.config.minimap = false;
+    rt.state.config.settings.minimap = false;
     rt.settle_all();
 }
 
@@ -1100,7 +1101,7 @@ fn fixes_problems() {
 #[test]
 fn formats_before_saving() {
     let (_dir, path, mut rt) = open_with_server("bad  bad\n");
-    rt.state.config.format_on_save = true;
+    rt.state.config.settings.format_on_save = true;
     type_text(&mut rt, "x");
     command(&mut rt, 's');
     wait(&mut rt, "the save", |app| !app.docs[0].dirty);
@@ -1342,4 +1343,87 @@ fn goes_back_and_forward_through_files() {
     rt.button_up(500.0, 300.0, rune::PointerButton::Back);
     rt.frame(1.0 / 60.0);
     assert_eq!(place(&rt.state), at("a.txt", 39));
+}
+
+#[test]
+fn the_settings_window_writes_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = open(&[]);
+    rt.state.load_settings(dir.path().to_path_buf());
+    let file = || fs::read_to_string(dir.path().join("settings.toml")).unwrap();
+    command(&mut rt, ',');
+    click(&mut rt, "setting-minimap");
+    assert!(!rt.state.config.settings.minimap);
+    assert!(file().contains("\nminimap = false\n"), "{}", file());
+    click(&mut rt, "reset-minimap");
+    assert!(rt.state.config.settings.minimap);
+    assert!(file().contains("\n# minimap = true\n"), "{}", file());
+
+    click(&mut rt, "setting-font_size");
+    press(&mut rt, Key::Up, Mods::NONE);
+    assert_eq!(rt.state.config.settings.font_size, 14.0);
+    assert!(file().contains("\nfont_size = 14\n"), "{}", file());
+
+    // The list of themes goes over the window, and back to it.
+    click(&mut rt, "setting-theme");
+    type_text(&mut rt, "dracula");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    assert_eq!(rt.state.config.settings.theme, "Dracula");
+    assert!(rt.state.settings_window.is_some());
+    click(&mut rt, "setting-font");
+    wait(&mut rt, "the fonts", |app| {
+        app.picker.as_ref().is_some_and(|p| !p.choices.is_empty())
+    });
+    press(&mut rt, Key::Escape, Mods::NONE);
+    assert!(rt.state.picker.is_none() && rt.state.settings_window.is_some());
+    rt.settle_all();
+    press(&mut rt, Key::Escape, Mods::NONE);
+    assert!(rt.state.settings_window.is_none());
+    assert_eq!(rt.state.notice, None);
+}
+
+#[test]
+fn a_temporary_tab_is_replaced_until_it_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        fs::write(dir.path().join(name), name).unwrap();
+    }
+    let mut rt = open(&[dir.path()]);
+    wait(&mut rt, "the tree", |app| app.files.contains("d.txt"));
+    let names = |app: &App| app.docs.iter().map(|doc| doc.name()).collect::<Vec<_>>();
+    let glance = |rt: &mut Runtime<App>, name: &str| {
+        click(rt, name);
+        wait(rt, name, |app| {
+            app.active_doc().is_some_and(|doc| doc.name() == name)
+        });
+    };
+    glance(&mut rt, "a.txt");
+    glance(&mut rt, "b.txt");
+    assert_eq!(names(&rt.state), ["b.txt"]);
+    type_text(&mut rt, "x");
+    glance(&mut rt, "c.txt");
+    assert_eq!(names(&rt.state), ["b.txt", "c.txt"]);
+    let tab = format!("t-{}", rt.state.docs[1].id);
+    click(&mut rt, &tab);
+    let (x, y) = rt.find(&tab).unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.docs[1].temporary);
+    glance(&mut rt, "d.txt");
+    assert_eq!(names(&rt.state), ["b.txt", "c.txt", "d.txt"]);
+
+    // The menu acts on the tab it was opened on.
+    let (x, y) = rt.find(&tab).unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "tab.close_right");
+    assert_eq!(names(&rt.state), ["b.txt", "c.txt"]);
+    rt.update(|app, tx| app.run(kod_core::command::Command::CloseAllTabs, tx));
+    assert_eq!(rt.state.prompt, Some(Prompt::CloseTabs));
+    click(&mut rt, "prompt-accept");
+    wait(&mut rt, "the tabs to close", |app| app.docs.is_empty());
+    let saved = fs::read_to_string(dir.path().join("b.txt")).unwrap();
+    assert_eq!(saved, "xb.txt");
 }

@@ -132,7 +132,7 @@ impl App {
                 }
                 (None, Some(path)) => {
                     self.places.opening = Some(path.clone());
-                    self.open_file(path, place);
+                    self.glance_at(path, place);
                 }
                 (None, None) => {}
             }

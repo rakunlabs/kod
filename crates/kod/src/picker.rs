@@ -25,6 +25,7 @@ pub enum PickerKind {
     Line,
     Search,
     Themes,
+    Fonts,
     References,
     Rename,
     Actions,
@@ -41,6 +42,7 @@ pub enum Source {
     /// The name to replace.
     Name(Rc<str>),
     Offers(Rc<Offers>),
+    Fonts(Rc<[String]>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +54,8 @@ pub enum Choice {
     Match(Match),
     /// An index in [`theme::all`].
     Theme(usize),
+    /// An index in [`Source::Fonts`].
+    Font(usize),
     /// An index in [`Source::References`].
     Reference(usize),
     /// The new name.
@@ -132,6 +136,13 @@ impl App {
                 let found = search::fuzzy(&names, &query, names.len());
                 found.into_iter().map(Choice::Theme).collect()
             }
+            PickerKind::Fonts => {
+                let Source::Fonts(names) = &picker.source else {
+                    return;
+                };
+                let found = search::fuzzy(names, &query, names.len());
+                found.into_iter().map(Choice::Font).collect()
+            }
             PickerKind::References => {
                 let Source::References(list) = &picker.source else {
                     return;
@@ -161,10 +172,34 @@ impl App {
         };
         if let Some(picker) = &mut self.picker {
             picker.choices = choices;
-            // The list of themes starts at the one in use, as it shows the active one.
-            let used = Choice::Theme(self.config.theme);
-            let at = picker.choices.iter().position(|choice| *choice == used);
+            // These lists start at the one in use. The one of themes also shows the active one.
+            let font = &self.config.settings.font;
+            let is_used = |choice: &Choice| match (choice, &picker.source) {
+                (Choice::Theme(index), _) => *index == self.config.theme,
+                (Choice::Font(index), Source::Fonts(names)) => {
+                    names[*index].eq_ignore_ascii_case(font)
+                }
+                _ => false,
+            };
+            let at = picker.choices.iter().position(is_used);
             picker.active = at.filter(|_| query.is_empty()).unwrap_or(0);
+        }
+    }
+
+    pub fn choose_font(&mut self, tx: &mut Tx) {
+        self.open_picker(PickerKind::Fonts, tx);
+        if let Some(picker) = &mut self.picker {
+            picker.searching = true;
+        }
+        self.spawn(self.list_fonts());
+    }
+
+    pub fn fonts_listed(&mut self, names: Vec<String>) {
+        let picker = self.picker.as_mut();
+        if let Some(picker) = picker.filter(|picker| picker.kind == PickerKind::Fonts) {
+            picker.source = Source::Fonts(names.into());
+            picker.searching = false;
+            self.update_picker();
         }
     }
 
@@ -266,6 +301,11 @@ impl App {
             Choice::Line(line, column) => self.go_to_line(line, column, tx),
             Choice::Theme(index) => {
                 self.change_setting("theme", theme::all()[index].name.as_str());
+            }
+            Choice::Font(index) => {
+                if let Source::Fonts(names) = source {
+                    self.change_setting("font", names[index].as_str());
+                }
             }
             Choice::Match(found) => {
                 self.open_entry(&found.path, Some(Place::new(found.line, found.columns)), tx);

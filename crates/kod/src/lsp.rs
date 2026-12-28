@@ -519,7 +519,7 @@ impl App {
         });
         match open.map(|doc| doc.id) {
             Some(id) => self.show(id, place, tx),
-            None => self.open_file(path, place),
+            None => self.glance_at(path, place),
         }
     }
 

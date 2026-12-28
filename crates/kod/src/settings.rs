@@ -1,14 +1,21 @@
 //! The user's settings, from `settings.toml` in kod's configuration folder.
 
+mod window;
+
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use rune::{Family, TextStyle, Tx};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::app::{App, Message};
+use crate::lsp::Origin;
 use crate::theme;
+
+use window::{Control, ENTRIES};
+pub use window::{SettingsWindow, dialog};
 
 /// The font of everything but code. It comes with Rune.
 pub const SANS: &str = "Inter";
@@ -17,7 +24,7 @@ const DEFAULT_FONT_FILE: &[u8] = include_bytes!("../../../assets/fonts/OpenMono-
 /// What a new settings file contains.
 const TEMPLATE: &str = include_str!("settings.toml");
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Appearance {
     Dark,
@@ -25,7 +32,7 @@ pub enum Appearance {
     System,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AutoSave {
     Off,
@@ -35,7 +42,7 @@ pub enum AutoSave {
     Focus,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub theme: String,
@@ -45,6 +52,7 @@ pub struct Settings {
     pub line_height: f32,
     pub ligatures: bool,
     pub minimap: bool,
+    pub temporary_tabs: bool,
     pub auto_save: AutoSave,
     pub format_on_save: bool,
     pub lint: bool,
@@ -60,6 +68,7 @@ impl Default for Settings {
             line_height: 1.5,
             ligatures: true,
             minimap: true,
+            temporary_tabs: true,
             auto_save: AutoSave::Off,
             format_on_save: false,
             lint: true,
@@ -70,13 +79,14 @@ impl Default for Settings {
 impl Settings {
     fn parse(text: &str) -> Result<Self, String> {
         let settings: Self = toml::from_str(text).map_err(|e| e.to_string())?;
-        let ranges = [
-            ("font_size", settings.font_size, 6.0..=72.0),
-            ("line_height", settings.line_height, 1.0..=3.0),
-        ];
-        for (name, value, range) in ranges {
-            if !range.contains(&value) {
-                let (from, to) = range.into_inner();
+        let table = settings.table();
+        for entry in ENTRIES {
+            let Control::Number { from, to, .. } = entry.control else {
+                continue;
+            };
+            let name = entry.name;
+            let value = table.get(name).and_then(toml::Value::as_float);
+            if !value.is_some_and(|value| (from..=to).contains(&value)) {
                 return Err(format!("{name} has to be from {from} to {to}"));
             }
         }
@@ -84,6 +94,14 @@ impl Settings {
             return Err(format!("there is no theme called {}", settings.theme));
         }
         Ok(settings)
+    }
+
+    /// The settings by their names in the file.
+    fn table(&self) -> toml::Table {
+        match toml::Table::try_from(self) {
+            Ok(table) => table,
+            Err(e) => panic!("settings: {e}"),
+        }
     }
 
     /// The fonts of the text. One that is missing falls back to the default one.
@@ -119,14 +137,12 @@ pub struct Config {
     families_shown: &'static str,
     /// The index in [`theme::all`].
     pub theme: usize,
-    pub appearance: Appearance,
-    pub minimap: bool,
-    pub auto_save: AutoSave,
-    pub format_on_save: bool,
-    pub lint: bool,
+    pub settings: Settings,
     dir: Option<PathBuf>,
     /// The fonts that don't have to be installed.
     fonts: Vec<String>,
+    /// The files that some of them came from.
+    font_files: HashSet<PathBuf>,
 }
 
 impl Default for Config {
@@ -137,13 +153,10 @@ impl Default for Config {
             families: settings.families(),
             families_shown: "",
             theme: 0,
-            appearance: settings.appearance,
-            minimap: settings.minimap,
-            auto_save: settings.auto_save,
-            format_on_save: settings.format_on_save,
-            lint: settings.lint,
+            settings,
             dir: None,
             fonts: rune::text::add_static_font(DEFAULT_FONT_FILE),
+            font_files: HashSet::new(),
         }
     }
 }
@@ -170,8 +183,14 @@ impl App {
             return;
         };
         for font in font_files(&dir.join("fonts")) {
+            if self.config.font_files.contains(&font) {
+                continue;
+            }
             match fs::read(&font) {
-                Ok(bytes) => self.config.fonts.extend(rune::text::add_font(bytes)),
+                Ok(bytes) => {
+                    self.config.fonts.extend(rune::text::add_font(bytes));
+                    self.config.font_files.insert(font);
+                }
                 Err(e) => {
                     self.notice = Some(format!("Could not read the font {}: {e}", font.display()));
                 }
@@ -191,12 +210,15 @@ impl App {
         self.config.style = settings.style();
         self.config.families = settings.families();
         self.config.theme = theme::find(&settings.theme).unwrap_or_default();
-        self.config.appearance = settings.appearance;
-        self.config.minimap = settings.minimap;
-        self.config.auto_save = settings.auto_save;
-        self.config.format_on_save = settings.format_on_save;
-        self.config.lint = settings.lint;
-        let font = settings.font;
+        let font = settings.font.clone();
+        let old = std::mem::replace(&mut self.config.settings, settings);
+        if old.lint != self.config.settings.lint {
+            self.restart_linters();
+            for doc in &mut self.docs {
+                doc.marks
+                    .retain(|mark| !matches!(mark.origin, Origin::Linter(_)));
+            }
+        }
         let known = |name: &String| name.eq_ignore_ascii_case(&font);
         if !self.config.fonts.iter().any(known) {
             self.spawn(move || Message::FontChecked {
@@ -216,7 +238,20 @@ impl App {
         }
     }
 
-    pub fn open_settings(&mut self, tx: &mut Tx) {
+    /// Lists the fonts that suit code. The first time, this takes a while.
+    pub fn list_fonts(&self) -> impl FnOnce() -> Message + Send + 'static {
+        let mut names = self.config.fonts.clone();
+        move || {
+            let installed = rune::text::installed_families().iter();
+            let installed = installed.filter(|family| family.monospace());
+            names.extend(installed.map(|family| family.name().to_owned()));
+            names.sort_by_key(|name| name.to_lowercase());
+            names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            Message::FontsListed(names)
+        }
+    }
+
+    pub fn open_settings_file(&mut self, tx: &mut Tx) {
         let Some(file) = self.config.file() else {
             self.notice = Some("There is no home folder to keep the settings in".into());
             return;
@@ -239,6 +274,16 @@ impl App {
 impl App {
     /// Changes one setting in the file, and leaves the rest of the file as it is.
     pub fn change_setting(&mut self, name: &str, value: impl Into<toml::Value>) {
+        let line = format!("{name} = {}", value.into());
+        self.change_file(|text| with_setting(text, name, &line));
+    }
+
+    /// Goes back to the default of a setting.
+    pub fn reset_setting(&mut self, name: &str) {
+        self.change_file(|text| without_setting(text, name));
+    }
+
+    fn change_file(&mut self, change: impl FnOnce(&str) -> String) {
         let Some(file) = self.config.file() else {
             self.notice = Some("There is no home folder to keep the settings in".into());
             return;
@@ -252,10 +297,9 @@ impl App {
             self.notice = Some("Save the settings file first".into());
             return;
         }
-        let line = format!("{name} = {}", value.into());
         let changed = create(&file).and_then(|()| {
             let text = fs::read_to_string(&file)?;
-            fs::write(&file, with_setting(&text, name, &line))
+            fs::write(&file, change(&text))
         });
         if let Err(e) = changed {
             self.notice = Some(format!("Could not change {}: {e}", file.display()));
@@ -268,20 +312,39 @@ impl App {
     }
 }
 
+fn names(line: &str, name: &str) -> bool {
+    let rest = line.trim_start().strip_prefix(name);
+    rest.is_some_and(|rest| rest.trim_start().starts_with('='))
+}
+
 /// Puts `line` where the setting is, or where the template mentions it.
 fn with_setting(text: &str, name: &str, line: &str) -> String {
-    let names = |line: &str| {
-        let rest = line.trim_start().strip_prefix(name);
-        rest.is_some_and(|rest| rest.trim_start().starts_with('='))
-    };
     let mut lines: Vec<_> = text.lines().collect();
-    let commented = |line: &&str| line.strip_prefix('#').is_some_and(names);
-    let at = lines.iter().position(|line| names(line));
+    let commented = |line: &&str| line.strip_prefix('#').is_some_and(|line| names(line, name));
+    let at = lines.iter().position(|line| names(line, name));
     match at.or_else(|| lines.iter().position(commented)) {
         Some(at) => lines[at] = line,
         None => lines.push(line),
     }
     lines.join("\n") + "\n"
+}
+
+/// Puts back the line of the template that shows the default.
+fn without_setting(text: &str, name: &str) -> String {
+    let is_shown = |line: &&str| {
+        let line = line.strip_prefix('#');
+        line.is_some_and(|line| names(line, name))
+    };
+    let shown = text.lines().any(|line| is_shown(&line));
+    let default = TEMPLATE.lines().find(is_shown).filter(|_| !shown);
+    let lines = text.lines().filter_map(|line| {
+        if names(line, name) {
+            default
+        } else {
+            Some(line)
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n") + "\n"
 }
 
 fn create(file: &Path) -> io::Result<()> {
@@ -322,7 +385,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 10);
+        assert_eq!(shown.len(), 11);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()
@@ -336,6 +399,15 @@ mod tests {
         assert_eq!(of("# font = 1\nfont = 2\n", "font"), "# font = 1\nX\n");
         assert_eq!(of("font_size = 2", "font"), "font_size = 2\nX\n");
         assert_eq!(of("", "font"), "X\n");
+    }
+
+    #[test]
+    fn puts_the_default_back() {
+        let changed = with_setting(TEMPLATE, "font", "font = \"X\"");
+        assert_ne!(changed, TEMPLATE);
+        assert_eq!(without_setting(&changed, "font"), TEMPLATE);
+        let both = "# font = 1\nfont = 2\nfont_size = 3\n";
+        assert_eq!(without_setting(both, "font"), "# font = 1\nfont_size = 3\n");
     }
 
     #[test]

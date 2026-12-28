@@ -104,7 +104,7 @@ While you type in the terminal, most shortcuts go to the program in it. `Ctrl+Sh
 
 ### Settings
 
-`Ctrl+,` opens the settings file, `~/.config/kod/settings.toml`, or `%APPDATA%\kod\settings.toml` on Windows. Changes apply when you save it.
+`Ctrl+,` opens the settings. What you change there goes to the settings file, `~/.config/kod/settings.toml`, or `%APPDATA%\kod\settings.toml` on Windows. `Reset` puts the default back. You can also edit the file, with `Open settings.toml` in the same window. Changes apply when you save it.
 
 ```toml
 theme = "Tokyonight"
@@ -114,6 +114,7 @@ font_size = 14
 line_height = 1.6
 ligatures = false
 minimap = false
+temporary_tabs = false
 auto_save = "delay"    # or "focus", "off"
 format_on_save = true
 lint = false
@@ -122,6 +123,10 @@ lint = false
 `Choose Theme` in the View menu lists the themes and shows each one as you go through the list. With `auto_save`, kod saves a file a second after you stop typing (`"delay"`) or when you go to another window (`"focus"`). It never saves the settings file or a new file without a name by itself. `format_on_save` formats a file with its language server when you save it, but not when kod saves it by itself.
 
 The font can be one that is installed on the system. Or put its `.ttf` or `.otf` files in the `fonts` folder next to the settings file, then save the settings. The default is [OpenMono](https://openmono.com), which comes with kod.
+
+### Tabs
+
+A file you open with one click in the tree gets a temporary tab, with a slanted name. The next file replaces it. To keep it, change the file, double click it or its tab, or drag the tab. Right click a tab to close the others, those to its left or right, the saved ones or all of them, and to copy its path.
 
 ### Git
 

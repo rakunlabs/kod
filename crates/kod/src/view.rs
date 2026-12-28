@@ -25,8 +25,9 @@ use crate::git;
 use crate::menu;
 use crate::minimap;
 use crate::picker::{Choice, Picker, PickerKind, Source};
-use crate::settings::Appearance;
+use crate::settings::{self, Appearance};
 use crate::status;
+use crate::tabs::{self, ContextMenu, Target};
 use crate::terminal;
 use crate::theme;
 use crate::viewer;
@@ -47,7 +48,7 @@ const PICKER_HEIGHT: f32 = 420.0;
 const MAX_MARKED: usize = 2000;
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
-    let dark = match app.config.appearance {
+    let dark = match app.config.settings.appearance {
         Appearance::Dark => true,
         Appearance::Light => false,
         Appearance::System => cx.system_dark(),
@@ -64,7 +65,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let syntax = theme.syntax(dark, &k);
     main = match app.active_doc() {
         Some(doc) => main
-            .child(tabs(app, cx, &k, &mut layer))
+            .child(tab_bar(app, cx, &k, &mut layer))
             .child(editor(app, doc, syntax, cx, &k, &mut layer)),
         None => main.child(welcome(&k)),
     };
@@ -99,11 +100,15 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         .fill(k.c.page)
         .child(title_bar(app, cx, &k, &mut layer))
         .child(col().w_full().grow(1.0).min_h(0.0).child(body.build(&k)));
-    if let Some(notice) = &app.notice {
+    let notice = app.notice.as_ref();
+    // The settings show it themselves, as they are over this.
+    if let Some(notice) = notice.filter(|_| app.settings_window.is_none()) {
         window = window.child(notice_bar(notice, &k));
     }
     window = window.child(status_bar(app, &k, &mut layer));
 
+    tabs::context_menu(app, &k, &mut layer);
+    settings::dialog(app, &k, &mut layer);
     if let Some(picker) = &app.picker {
         picker_dialog(app, picker, &k, &mut layer);
     }
@@ -269,14 +274,23 @@ fn folder_name(path: &Path) -> String {
         .into_owned()
 }
 
-fn tabs(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
+fn tab_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
     let (line, unsaved) = (k.c.border_base, k.c.danger.fg);
     let items = app.docs.iter().map(|doc| {
-        let dirty = doc.dirty;
+        let (id, dirty) = (doc.id, doc.dirty);
+        let slanted = doc.temporary.then(|| doc.name());
         let item = TabItem::new(doc.id.to_string(), doc.name())
             .icon(file_icon(&doc.name()))
             .description(if doc.dirty { "Not saved" } else { "" })
-            .decorate(move |tab, _| {
+            .on_secondary_press(move |app: &mut App, at, _| {
+                let on = Target::Tab(id);
+                app.context = Some(ContextMenu { at, on });
+            })
+            .marked(app.context.is_some_and(|menu| menu.on == Target::Tab(id)))
+            .decorate(move |mut tab, _| {
+                if let Some(name) = &slanted {
+                    tabs::slant(&mut tab, name);
+                }
                 let edge = el().pin(None, Some(0.0), Some(0.0), Some(0.0));
                 let tab = tab.child(edge.w(1.0).fill(line).key("edge"));
                 if !dirty {
@@ -312,6 +326,11 @@ fn tabs(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_select(|app: &mut App, id, tx| {
             if let Ok(id) = id.parse() {
                 app.select(id, tx);
+            }
+        })
+        .on_double_click(|app: &mut App, id, _| {
+            if let Ok(id) = id.parse() {
+                app.keep_tab(id);
             }
         })
         .on_close(|app: &mut App, id, tx| {
@@ -446,7 +465,7 @@ fn editor(
         let line = el().w(1.0).h_full().fill(k.c.border_base);
         area.child(line)
             .child(preview.child(viewer::preview(app, doc, height, k)))
-    } else if app.config.minimap && width >= MINIMAP_FROM {
+    } else if app.config.settings.minimap && width >= MINIMAP_FROM {
         area.child(minimap::view(app, doc, height, syntax, cx, k))
     } else {
         area
@@ -709,6 +728,7 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::Line => ("Go to Line", "Line, or line:column"),
         PickerKind::Search => ("Search in Folder", "Text"),
         PickerKind::Themes => ("Choose Theme", "Theme"),
+        PickerKind::Fonts => ("Choose Font", "Font"),
         PickerKind::References => ("References", "File or text"),
         PickerKind::Rename => ("Rename", "New name"),
         PickerKind::Actions => ("Fix or Change", "Change"),
@@ -721,7 +741,7 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::Line => "Type a line number, such as 12 or 12:5",
         PickerKind::Rename => "Type the new name",
         PickerKind::Search if picker.query.text.is_empty() => "Type the text to find",
-        PickerKind::Search if picker.searching => "Searching…",
+        PickerKind::Search | PickerKind::Fonts if picker.searching => "Searching…",
         _ => "No matches",
     };
     let input = TextInput::new(&picker.query)
@@ -814,6 +834,12 @@ fn picker_row(index: usize, choice: &Choice, source: &Source, k: &Kit) -> PopupI
         }
         Choice::Line(line, _) => PopupItem::new(id, format!("Go to line {}", line + 1)),
         Choice::Theme(index) => PopupItem::new(id, theme::all()[*index].name.clone()),
+        Choice::Font(index) => {
+            let Source::Fonts(names) = source else {
+                return PopupItem::new(id, "");
+            };
+            PopupItem::new(id, names[*index].clone())
+        }
         Choice::Match(found) => {
             let name = found.path.rsplit('/').next().unwrap_or_default();
             PopupItem::new(id, found.preview.clone())
@@ -866,7 +892,7 @@ fn welcome(k: &Kit) -> El {
     )
 }
 
-fn notice_bar(notice: &str, k: &Kit) -> El {
+pub fn notice_bar(notice: &str, k: &Kit) -> El {
     let close = IconButton::new(k.glyph.close)
         .variant(IconButtonVariant::GhostMuted)
         .label("Dismiss")
@@ -1007,8 +1033,11 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
             "Don't Save",
             "Save",
         ),
-        Prompt::Quit => {
-            let count = app.docs.iter().filter(|doc| doc.dirty).count();
+        Prompt::Quit | Prompt::CloseTabs => {
+            let count = match prompt {
+                Prompt::CloseTabs => app.unsaved_closing(),
+                _ => app.docs.iter().filter(|doc| doc.dirty).count(),
+            };
             let files = if count == 1 {
                 "1 file".into()
             } else {

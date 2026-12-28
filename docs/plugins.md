@@ -12,7 +12,7 @@ A plugin will be a folder with a TOML file that says what it adds. The first one
 | Themes | Data in `assets/themes.json` | Reading more of them at startup |
 | Commands | Each has a stable id, a title and shortcuts | `Command` is a fixed list, so commands with an id from outside |
 | Viewers for other files | `viewer::kind` chooses by extension | A list that can grow |
-| Settings | One TOML file, where unknown names are errors | A section for each plugin |
+| Settings | One TOML file, where unknown names are errors, and the window shows the list in `settings/window.rs` | A section for each plugin, and entries from outside |
 
 When adding a feature:
 

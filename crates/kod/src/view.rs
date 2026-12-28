@@ -220,7 +220,7 @@ fn window_buttons(maximized: bool, k: &Kit) -> El {
 fn sidebar(app: &App, k: &Kit) -> El {
     let name = app.root.as_deref().map(folder_name).unwrap_or_default();
     let (files, kit, row_kit) = (Rc::clone(&app.git.files), k.clone(), k.clone());
-    let tree = Tree::new(
+    let tree_view = Tree::new(
         |app: &App| &app.files,
         |app: &mut App| &mut app.files,
         FileNode::label,
@@ -263,30 +263,44 @@ fn sidebar(app: &App, k: &Kit) -> El {
             .build(k)
             .key(format!("sidebar-{}", command.id()))
     };
+    let line = || el().fill(k.c.border_base).a11y_hidden();
+    // As high as the tabs, so that the lines under both are one.
+    let header = row()
+        .key("sidebar-header")
+        .w_full()
+        .h(TAB_BAR_HEIGHT)
+        .px(8.0)
+        .center_y()
+        .child(
+            text(name)
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .px(8.0)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(button(&files::NEW_FILE, Command::NewFileHere))
+        .child(button(&files::NEW_FOLDER, Command::NewFolder))
+        .child(
+            line()
+                .key("sidebar-line")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .h(1.0),
+        );
+    let tree = col().w_full().grow(1.0).min_h(0.0).px(8.0).py(6.0);
     col()
         .key("sidebar")
         .w_full()
         .h_full()
-        .px(8.0)
-        .py(8.0)
-        .gap(6.0)
+        .child(header)
+        .child(tree.child(files::drop_target(tree_view, String::new())))
         .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text(name)
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_muted)
-                        .px(8.0)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(button(&files::NEW_FILE, Command::NewFileHere))
-                .child(button(&files::NEW_FOLDER, Command::NewFolder)),
+            line()
+                .key("sidebar-edge")
+                .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                .w(1.0),
         )
-        .child(files::drop_target(tree, String::new()))
 }
 
 fn folder_name(path: &Path) -> String {

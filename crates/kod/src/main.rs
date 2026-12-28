@@ -1,8 +1,9 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 // Without this, Windows opens a console next to the editor.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod background;
 mod find;
 mod lsp;
 mod menu;
@@ -22,21 +23,30 @@ use app::App;
 const HELP: &str = "\
 A code editor
 
-Usage: kod [PATH]...
+Usage: kod [--foreground] [PATH]...
 
 PATH is a folder or a file to open. A file that doesn't exist is created when you save it.
 
+kod leaves the terminal free. With --foreground, the command ends when you close the window.
+
 Options:
-  -h, --help     Show this help
-  -V, --version  Show the version";
+      --foreground  Keep the terminal until the window is closed
+  -h, --help        Show this help
+  -V, --version     Show the version";
 
 fn main() {
-    match env::args().nth(1).as_deref() {
+    let first = env::args().nth(1);
+    match first.as_deref() {
         Some("-h" | "--help") => println!("{HELP}"),
         Some("-V" | "--version") => println!("kod {}", env!("CARGO_PKG_VERSION")),
         _ => {
+            let foreground = first.as_deref() == Some(background::FOREGROUND);
+            if !foreground && background::detach() {
+                return;
+            }
             let paths = rune::extra_args()
                 .iter()
+                .skip(usize::from(foreground))
                 .map(|arg| absolute(Path::new(arg)))
                 .collect();
             rune::set_app_id("io.github.rakunlabs.kod");

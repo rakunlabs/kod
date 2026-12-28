@@ -31,6 +31,8 @@ kod .               # a folder
 kod . src/main.rs   # a folder and a file in it
 ```
 
+The terminal stays free while kod is open. To have a command wait until you close the window, put `--foreground` first, as in `git config --global core.editor "kod --foreground"`.
+
 `Ctrl` is `Cmd` on macOS, except in `Ctrl+Tab`, `Ctrl+G`, `Ctrl+-` for going back, and `Ctrl+Space`.
 
 | Key | Does |

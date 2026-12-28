@@ -8,7 +8,7 @@ help: ## Show the commands
 
 .PHONY: run
 run: ## Run kod in this folder
-	cargo run --package kod -- .
+	cargo run --package kod -- --foreground .
 
 .PHONY: build
 build: ## Build dist/kod for this system

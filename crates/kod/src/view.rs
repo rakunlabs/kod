@@ -1099,6 +1099,13 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .fill(k.c.bg_deep)
         .child(left)
         .child(right)
+        .child(
+            el().key("status-line")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .h(1.0)
+                .fill(k.c.border_base)
+                .a11y_hidden(),
+        )
 }
 
 fn caret(doc: &Doc) -> (usize, usize) {

@@ -1,0 +1,95 @@
+//! The menus: in the title bar, or at the top of the screen on macOS.
+
+use kod_core::command::Command;
+use rune::{MenuItem, Tx};
+
+use crate::app::App;
+use crate::view::shortcut;
+
+/// `None` is a line between two groups.
+type Entries = &'static [Option<Command>];
+
+const FILE: Entries = &[
+    Some(Command::NewFile),
+    None,
+    Some(Command::OpenFile),
+    Some(Command::OpenFolder),
+    None,
+    Some(Command::Save),
+    Some(Command::SaveAs),
+    None,
+    Some(Command::CloseTab),
+];
+
+/// What macOS already has in its own menus.
+const FILE_END: Entries = &[Some(Command::Quit)];
+const EDIT_START: Entries = &[
+    Some(Command::Undo),
+    Some(Command::Redo),
+    None,
+    Some(Command::Cut),
+    Some(Command::Copy),
+    Some(Command::Paste),
+    Some(Command::SelectAll),
+    None,
+];
+
+const EDIT: Entries = &[
+    Some(Command::Find),
+    Some(Command::FindNext),
+    Some(Command::FindPrevious),
+    Some(Command::SearchFolder),
+    None,
+    Some(Command::ToggleComment),
+    Some(Command::Format),
+];
+
+const VIEW: Entries = &[
+    Some(Command::ShowCommands),
+    None,
+    Some(Command::ToggleSidebar),
+    Some(Command::RefreshFiles),
+    None,
+    Some(Command::NextTab),
+    Some(Command::PreviousTab),
+];
+
+const GO: Entries = &[
+    Some(Command::GoToFile),
+    Some(Command::GoToLine),
+    None,
+    Some(Command::GoToDefinition),
+    Some(Command::GoBack),
+    Some(Command::NextProblem),
+];
+
+pub fn items(enabled: impl Fn(Command) -> bool) -> Vec<MenuItem<App>> {
+    let own = !cfg!(target_os = "macos");
+    let menus = [
+        ("File", 'f', true, FILE),
+        ("File", 'f', own, FILE_END),
+        ("Edit", 'e', own, EDIT_START),
+        ("Edit", 'e', true, EDIT),
+        ("View", 'v', true, VIEW),
+        ("Go", 'g', true, GO),
+    ];
+    let mut items = Vec::new();
+    for (menu, key, _, entries) in menus.into_iter().filter(|(_, _, shown, _)| *shown) {
+        for entry in entries {
+            let item = match *entry {
+                Some(command) => {
+                    MenuItem::with_action(command.title(), move |app: &mut App, tx: &mut Tx| {
+                        app.run(command, tx)
+                    })
+                    .id(command.id())
+                    // Only shown: `App::on_key` handles the keys.
+                    .shortcut_hint(shortcut(command))
+                    .enabled(enabled(command))
+                }
+                None => MenuItem::separator(),
+            };
+            items.push(item.menu(menu).menu_access_key(key));
+        }
+    }
+    items
+}

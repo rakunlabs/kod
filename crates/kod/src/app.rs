@@ -17,7 +17,7 @@ use rune::{
 };
 use rune_kit::code_editor::CodeLayoutHandle;
 use rune_kit::shell::{PaneState, TabDragState, TabReorder};
-use rune_kit::{FileNode, FileTree, TreeModel};
+use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 
 use crate::find::Find;
 use crate::lsp::{Lsp, Mark, ServerId};
@@ -144,6 +144,7 @@ pub struct App {
     pub active: Option<DocId>,
     pub tab_drag: TabDragState,
     pub sidebar: PaneState,
+    pub menu: MenubarState,
     pub notice: Option<String>,
     pub prompt: Option<Prompt>,
     pub find: Find,
@@ -187,6 +188,7 @@ impl App {
             active: None,
             tab_drag: TabDragState::new(),
             sidebar: PaneState::new(240.0).range(160.0, 600.0),
+            menu: MenubarState::new(),
             notice: errors
                 .first()
                 .map(|e| format!("Could not load a language pack: {e}")),
@@ -317,8 +319,12 @@ impl App {
             };
         }
         if let Some(command) = command {
+            self.menu.close();
             self.run(command, tx);
             return true;
+        }
+        if self.menu.is_open() {
+            return false;
         }
         if self.menu_key(event) {
             return true;
@@ -334,6 +340,18 @@ impl App {
             return true;
         }
         false
+    }
+
+    /// Whether a command has something to act on.
+    pub fn can_run(&self, command: Command) -> bool {
+        use Command::*;
+        match command {
+            Save | SaveAs | CloseTab | NextTab | PreviousTab | Undo | Redo | Cut | Copy | Paste
+            | SelectAll | Find | FindNext | FindPrevious | GoToLine | Complete | Format
+            | GoToDefinition | NextProblem | ToggleComment => self.active.is_some(),
+            GoToFile | SearchFolder | ToggleSidebar | RefreshFiles => self.root.is_some(),
+            _ => true,
+        }
     }
 
     pub fn run(&mut self, command: Command, tx: &mut Tx) {
@@ -380,6 +398,34 @@ impl App {
             }
             Command::NextTab => self.step_tab(1, tx),
             Command::PreviousTab => self.step_tab(-1, tx),
+            Command::Undo => self.edit_active(tx, TextEdit::undo),
+            Command::Redo => self.edit_active(tx, TextEdit::redo),
+            Command::Cut => {
+                if self.copy(tx) {
+                    self.edit_active(tx, |edit| edit.insert(""));
+                }
+            }
+            Command::Copy => {
+                self.copy(tx);
+                self.focus_editor(tx);
+            }
+            Command::Paste => {
+                tx.read_clipboard(|app: &mut App, content, tx| {
+                    let text = content.text();
+                    if !text.is_empty() {
+                        app.edit_active(tx, |edit| {
+                            edit.paste(text);
+                        });
+                    }
+                });
+            }
+            Command::SelectAll => {
+                if let Some(doc) = self.active.and_then(|id| self.doc_mut(id)) {
+                    doc.edit.clear_extra_carets();
+                    doc.edit.set_selection(0, doc.edit.text.len());
+                }
+                self.focus_editor(tx);
+            }
             Command::Find => self.open_find(tx),
             Command::FindNext => self.step_find(true, tx),
             Command::FindPrevious => self.step_find(false, tx),
@@ -406,6 +452,7 @@ impl App {
             Command::ToggleComment => self.toggle_comment(),
             Command::ToggleSidebar => self.sidebar.toggle(),
             Command::RefreshFiles => self.refresh_files(),
+            Command::Quit => tx.request_quit(),
         }
     }
 
@@ -666,6 +713,29 @@ impl App {
             let doc = self.docs.remove(reorder.from);
             self.docs.insert(reorder.to, doc);
         }
+    }
+
+    fn edit_active(&mut self, tx: &mut Tx, edit: impl FnOnce(&mut TextEdit)) {
+        let Some(doc) = self.active.and_then(|id| self.doc_mut(id)) else {
+            return;
+        };
+        edit(&mut doc.edit);
+        doc.changed();
+        self.focus_editor(tx);
+        self.reveal_caret(tx);
+    }
+
+    /// Copies the selected text. Returns whether there was any.
+    fn copy(&self, tx: &mut Tx) -> bool {
+        let Some(doc) = self.active_doc().filter(|doc| doc.edit.has_any_selection()) else {
+            return false;
+        };
+        if doc.edit.has_extra_carets() {
+            tx.copy(doc.edit.selected_all());
+        } else {
+            tx.copy(doc.edit.selected());
+        }
+        true
     }
 
     fn toggle_comment(&mut self) {

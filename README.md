@@ -45,6 +45,7 @@ kod . src/main.rs   # a folder and a file in it
 | `Ctrl+F` `F3` `Shift+F3` | Find in the file, next match, previous match |
 | `Ctrl+Shift+F` | Search in the folder |
 | `Ctrl+G` | Go to a line |
+| `Alt` | Go to the menus |
 | `F12` `Ctrl+click` | Go to the definition |
 | `Ctrl+-` | Go back |
 | `F8` | Go to the next problem |
@@ -92,10 +93,14 @@ Some servers run code from the project, such as build scripts. Only open folders
 ## Develop
 
 ```sh
-cargo run -- .
-cargo test --workspace
-cargo clippy --workspace --all-targets
+make run    # run kod in this folder
+make test   # run the tests
+make lint   # check formatting and run clippy
+make build  # build dist/kod for this system
+make exe    # build dist/kod.exe for Windows, from Linux or WSL
 ```
+
+`make exe` needs `cargo-xwin` (`cargo install --locked cargo-xwin`), LLVM and LLD. The first build downloads the Windows SDK.
 
 | Crate | Contains |
 |---|---|

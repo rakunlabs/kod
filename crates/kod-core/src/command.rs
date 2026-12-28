@@ -23,6 +23,20 @@ macro_rules! commands {
             pub fn keys(self) -> &'static [&'static str] {
                 match self { $(Command::$variant => &[$($key),*],)* }
             }
+
+            /// The shortcut to show next to the title.
+            pub fn shown_key(self) -> Option<&'static str> {
+                match self {
+                    // Text fields handle these themselves, so they are not in `keys`.
+                    Command::Undo => Some("mod+z"),
+                    Command::Redo => Some("mod+shift+z"),
+                    Command::Cut => Some("mod+x"),
+                    Command::Copy => Some("mod+c"),
+                    Command::Paste => Some("mod+v"),
+                    Command::SelectAll => Some("mod+a"),
+                    _ => self.keys().first().copied(),
+                }
+            }
         }
     };
 }
@@ -36,6 +50,12 @@ commands! {
     CloseTab, "tab.close", "Close Tab", ["mod+w"];
     NextTab, "tab.next", "Next Tab", ["ctrl+tab", "ctrl+pagedown"];
     PreviousTab, "tab.previous", "Previous Tab", ["ctrl+shift+tab", "ctrl+pageup"];
+    Undo, "edit.undo", "Undo", [];
+    Redo, "edit.redo", "Redo", [];
+    Cut, "edit.cut", "Cut", [];
+    Copy, "edit.copy", "Copy", [];
+    Paste, "edit.paste", "Paste", [];
+    SelectAll, "edit.select_all", "Select All", [];
     Find, "edit.find", "Find", ["mod+f"];
     FindNext, "edit.find_next", "Find Next", ["f3"];
     FindPrevious, "edit.find_previous", "Find Previous", ["shift+f3"];
@@ -52,6 +72,7 @@ commands! {
     ToggleComment, "edit.toggle_comment", "Toggle Comment", ["mod+/"];
     ToggleSidebar, "view.toggle_sidebar", "Toggle Sidebar", ["mod+b"];
     RefreshFiles, "workspace.refresh", "Refresh File Tree", ["f5"];
+    Quit, "app.quit", "Exit", [];
 }
 
 #[cfg(test)]

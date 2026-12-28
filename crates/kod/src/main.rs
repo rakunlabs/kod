@@ -5,6 +5,7 @@
 mod app;
 mod find;
 mod lsp;
+mod menu;
 mod picker;
 #[cfg(test)]
 mod tests;
@@ -13,7 +14,7 @@ mod view;
 use std::env;
 use std::path::{Path, PathBuf};
 
-use rune::AppSpec;
+use rune::{AppSpec, Titlebar};
 
 use app::App;
 
@@ -44,7 +45,7 @@ fn main() {
 }
 
 fn build(state: App) -> rune::App<App> {
-    AppSpec {
+    let app = AppSpec {
         min_size: Some((480.0, 320.0)),
         setup: Some(|app: &mut App, waker| app.start(waker)),
         poll: Some(|app: &mut App, _, tx| app.poll(tx)),
@@ -54,6 +55,14 @@ fn build(state: App) -> rune::App<App> {
     .on_key_capture(|app, event, tx| app.on_key(event, tx))
     .on_close_request(|app, _| app.on_close_request())
     .on_quit_request(|app, _| app.on_quit_request())
+    .titlebar(Titlebar::new(view::TITLE_BAR_HEIGHT).own_frame(true));
+    if cfg!(target_os = "macos") {
+        menu::items(|_| true)
+            .into_iter()
+            .fold(app, rune::App::menu_item)
+    } else {
+        app
+    }
 }
 
 /// The user's own language packs.

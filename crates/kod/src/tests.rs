@@ -487,3 +487,30 @@ fn a_missing_server_is_not_an_error() {
     });
     assert_eq!(rt.state.notice, None);
 }
+
+#[test]
+fn runs_commands_from_the_menus() {
+    let (_dir, _path, mut rt) = open_file("one two");
+    press(&mut rt, Key::Text("x".into()), Mods::NONE);
+    click(&mut rt, "menu-menu-Edit-trigger");
+    assert!(rt.state.menu.is_open());
+    click(&mut rt, "menu-item-edit.undo");
+    assert_eq!(rt.state.docs[0].edit.text, "one two");
+    assert!(!rt.state.menu.is_open());
+
+    click(&mut rt, "menu-menu-Edit-trigger");
+    click(&mut rt, "menu-item-edit.select_all");
+    assert_eq!(selected(&rt), (0, 7));
+    click(&mut rt, "menu-menu-Edit-trigger");
+    click(&mut rt, "menu-item-edit.cut");
+    assert_eq!(rt.state.docs[0].edit.text, "");
+    type_text(&mut rt, "new");
+    assert_eq!(rt.state.docs[0].edit.text, "new");
+
+    click(&mut rt, "menu-menu-File-trigger");
+    press(&mut rt, Key::Escape, Mods::NONE);
+    assert!(!rt.state.menu.is_open());
+    click(&mut rt, "menu-menu-File-trigger");
+    click(&mut rt, "menu-item-tab.close");
+    assert!(matches!(rt.state.prompt, Some(Prompt::CloseTab(_))));
+}

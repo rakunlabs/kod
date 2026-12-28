@@ -11,14 +11,16 @@ use rune::{
 use rune_kit::code_editor::IndentStyle as EditorIndent;
 use rune_kit::shell::{SplitView, TabItem, TabOrientation, TabStrip};
 use rune_kit::{
-    Button, ButtonVariant, CodeEditor, Dialog, FileNode, FindBar, HoverCard, IconButton,
-    IconButtonVariant, Kit, Markdown, Placement, PopupItem, PopupList, TextInput, Tree, TreeItem,
-    file_icon, root,
+    Button, ButtonVariant, CodeEditor, ControlSize, Dialog, FileNode, FindBar, HoverCard,
+    IconButton, IconButtonVariant, Kit, Markdown, Menubar, Placement, PopupItem, PopupList,
+    TextInput, Tree, TreeItem, file_icon, root,
 };
 
 use crate::app::{App, CARET_KEY, Doc, Prompt, editor_key};
+use crate::menu;
 use crate::picker::{Choice, Picker, PickerKind};
 
+pub const TITLE_BAR_HEIGHT: f32 = 36.0;
 const TAB_BAR_HEIGHT: f32 = 40.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
 const CARD_HEIGHT: f32 = 320.0;
@@ -54,6 +56,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         .w_full()
         .h_full()
         .fill(k.c.page)
+        .child(title_bar(app, cx, &k, &mut layer))
         .child(col().w_full().grow(1.0).min_h(0.0).child(body.build(&k)));
     if let Some(notice) = &app.notice {
         window = window.child(notice_bar(notice, &k));
@@ -67,6 +70,41 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         prompt_dialog(app, prompt, &k, &mut layer);
     }
     root(window, layer)
+}
+
+fn title_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
+    // The window's own buttons would follow the system's theme, but kod is always dark.
+    cx.caption_color(k.c.text_base);
+    let insets = cx.chrome_insets();
+    let title = app
+        .root
+        .as_deref()
+        .map_or_else(|| "kod".into(), folder_name);
+    let bar = row()
+        .key("title-bar")
+        .w_full()
+        .h(TITLE_BAR_HEIGHT)
+        .pl(insets.leading.max(6.0))
+        .pr(insets.trailing.max(6.0))
+        .gap(8.0)
+        .center_y()
+        .fill(k.c.bg_base)
+        .window_drag();
+    let title = row().grow(1.0).min_w(0.0).justify_center().child(
+        text(title)
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .truncate(),
+    );
+    if cfg!(target_os = "macos") {
+        return bar.child(title);
+    }
+    let items = menu::items(|command| app.can_run(command));
+    let menus = Menubar::from_menu_items("menu", &items, &app.menu, |app: &mut App| &mut app.menu)
+        .label("Menu")
+        .control_size(ControlSize::Small)
+        .build(k, layer);
+    bar.child(menus).child(title)
 }
 
 fn sidebar(app: &App, k: &Kit) -> El {
@@ -442,10 +480,9 @@ fn picker_row(index: usize, choice: &Choice, k: &Kit) -> PopupItem {
     }
 }
 
-fn shortcut(command: Command) -> String {
+pub fn shortcut(command: Command) -> String {
     command
-        .keys()
-        .first()
+        .shown_key()
         .map(|key| Keybind::new(key).label())
         .unwrap_or_default()
 }

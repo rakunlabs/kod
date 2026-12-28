@@ -8,12 +8,14 @@ use std::time::Duration;
 
 use kod_core::command::Command;
 use kod_core::git::Commit;
+use kod_core::git::repo::Branch;
 use kod_core::modal::ex::Ex;
 use kod_core::search::{self, Match, Matches, Query};
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use crate::app::{App, Message, Place};
 use crate::find::FOLDER_REPLACE_KEY;
+use crate::history::Start;
 use crate::lsp::{Offers, Reference, What};
 use crate::theme;
 
@@ -35,6 +37,8 @@ pub enum PickerKind {
     References,
     /// The commits that changed a file.
     History,
+    Branches,
+    NewBranch,
     Rename,
     Actions,
     /// When a breakpoint stops.
@@ -54,6 +58,7 @@ pub enum Source {
     None,
     References(What, Rc<[Reference]>),
     Commits(PathBuf, Rc<[Commit]>),
+    Branches(Rc<[Branch]>),
     /// The name to replace.
     Name(Rc<str>),
     Offers(Rc<Offers>),
@@ -77,6 +82,10 @@ pub enum Choice {
     Reference(usize),
     /// An index in [`Source::Commits`].
     Commit(usize),
+    /// An index in [`Source::Branches`].
+    Branch(usize),
+    /// The name of a new one.
+    NewBranch(String),
     /// The new name.
     Rename(String),
     /// An index in [`Source::Offers`].
@@ -200,6 +209,23 @@ impl App {
                 let rows: Vec<_> = list.iter().map(row).collect();
                 let found = search::fuzzy(&rows, &query, rows.len());
                 found.into_iter().map(Choice::Commit).collect()
+            }
+            PickerKind::Branches => {
+                let Source::Branches(list) = &picker.source else {
+                    return;
+                };
+                let names: Vec<_> = list.iter().map(|branch| &branch.name).collect();
+                let found = search::fuzzy(&names, &query, names.len()).into_iter();
+                let name = branch_name(&query);
+                let new = !name.is_empty() && !names.contains(&&name);
+                let found = found.map(Choice::Branch);
+                found
+                    .chain(new.then_some(Choice::NewBranch(name)))
+                    .collect()
+            }
+            PickerKind::NewBranch => {
+                let name = Some(branch_name(&query)).filter(|name| !name.is_empty());
+                name.map(Choice::NewBranch).into_iter().collect()
             }
             PickerKind::Actions => {
                 let Source::Offers(offers) = &picker.source else {
@@ -385,8 +411,22 @@ impl App {
             }
             Choice::Commit(index) => {
                 if let Source::Commits(path, list) = source {
-                    self.open_commit(path, list[index].clone());
+                    self.open_diff(path, Start::Commit(list[index].clone()), tx);
                 }
+            }
+            Choice::Branch(index) => {
+                if let Source::Branches(list) = source
+                    && !list[index].current
+                {
+                    self.switch_branch(list[index].clone());
+                }
+            }
+            Choice::NewBranch(name) => {
+                let from = match source {
+                    Source::Name(from) => Some(from.to_string()),
+                    _ => None,
+                };
+                self.create_branch(name, from);
             }
             Choice::Rename(name) => self.rename(name),
             Choice::Ex(command) => self.run_ex(command, tx),
@@ -421,6 +461,11 @@ impl App {
             }
         }
     }
+}
+
+/// Branches can't have spaces in their names.
+fn branch_name(typed: &str) -> String {
+    typed.split_whitespace().collect::<Vec<_>>().join("-")
 }
 
 pub fn language_title(name: Option<&str>) -> &str {

@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use kod_core::runnable::{Finder, Found, command_line};
 use kod_core::wsl;
@@ -11,7 +12,7 @@ use kod_rpc::Paths;
 use rune::{El, Tx, icon, row, text};
 use rune_kit::Kit;
 
-use crate::app::{App, Doc, DocId};
+use crate::app::{App, Doc, DocId, Message};
 use crate::guides::{PAD_X, PAD_Y};
 use crate::theme;
 
@@ -25,12 +26,21 @@ pub const ROOM: f32 = 170.0;
 #[derive(Default)]
 pub struct Runnables {
     /// For the path that the document had.
-    finder: Option<(PathBuf, Vec<Run>, Finder)>,
+    finder: Option<(PathBuf, Vec<Run>, Arc<Finder>)>,
     revision: Option<u64>,
     found: Vec<Found>,
 }
 
 impl Runnables {
+    /// Returns whether something else can run now.
+    fn set(&mut self, mut found: Vec<Found>) -> bool {
+        // A line break would end the command in the terminal.
+        found.retain(|found| !found.name.contains(char::is_control));
+        let changed = self.found != found;
+        self.found = found;
+        changed
+    }
+
     pub fn is_empty(&self) -> bool {
         self.found.is_empty()
     }
@@ -80,7 +90,7 @@ impl App {
         };
         let revision = doc.edit.content_revision();
         let same_file = doc.runs.finder.as_ref().map(|(path, ..)| path) == doc.path.as_ref();
-        if !shown || (same_file && doc.runs.revision == Some(revision)) {
+        if !shown || (same_file && doc.runs.revision == Some(revision)) || !doc.has_rested() {
             return false;
         }
         let (Some(language), Some(path), Some(project)) = (&doc.language, &doc.path, &doc.project)
@@ -98,18 +108,35 @@ impl App {
             let patterns = runs.iter().map(|run| (&*run.pattern, run.files.as_deref()));
             let name = path.display().to_string().replace('\\', "/");
             let finder = Finder::new(patterns, &name);
-            doc.runs.finder = Some((path.clone(), runs, finder));
+            doc.runs.finder = Some((path.clone(), runs, Arc::new(finder)));
         }
-        let mut found = match &doc.runs.finder {
+        if doc.is_large()
+            && doc.edit.text.len() <= MAX_BYTES
+            && let Some((.., finder)) = &doc.runs.finder
+        {
+            let (id, finder, text) = (doc.id, Arc::clone(finder), doc.edit.text.clone());
+            doc.runs.revision = Some(revision);
+            self.spawn(move || Message::RunsFound {
+                id,
+                revision,
+                found: finder.find(&text),
+            });
+            return false;
+        }
+        let found = match &doc.runs.finder {
             Some((.., finder)) if doc.edit.text.len() <= MAX_BYTES => finder.find(&doc.edit.text),
             _ => Vec::new(),
         };
-        // A line break would end the command in the terminal.
-        found.retain(|found| !found.name.contains(char::is_control));
         doc.runs.revision = Some(revision);
-        let changed = doc.runs.found != found;
-        doc.runs.found = found;
-        changed
+        doc.runs.set(found)
+    }
+
+    pub fn runs_found(&mut self, id: DocId, revision: u64, found: Vec<Found>) {
+        if let Some(doc) = self.doc_mut(id)
+            && doc.edit.content_revision() == revision
+        {
+            doc.runs.set(found);
+        }
     }
 
     /// Runs what is at a line.

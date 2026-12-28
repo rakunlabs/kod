@@ -112,11 +112,33 @@ const GO: Entries = &[
     Some(Command::ShowCallers),
     Some(Command::ShowCalls),
     None,
-    Some(Command::OpenChanges),
-    Some(Command::FileHistory),
-    None,
     Some(Command::GoToBracket),
     Some(Command::NextProblem),
+];
+
+const GIT: Entries = &[
+    Some(Command::ShowGit),
+    Some(Command::GitGraph),
+    None,
+    Some(Command::OpenChanges),
+    Some(Command::OlderChange),
+    Some(Command::NewerChange),
+    Some(Command::FileHistory),
+    None,
+    Some(Command::StageChange),
+    Some(Command::DiscardChange),
+    Some(Command::StageFile),
+    Some(Command::UnstageFile),
+    Some(Command::StageAll),
+    Some(Command::UnstageAll),
+    Some(Command::Commit),
+    None,
+    Some(Command::SwitchBranch),
+    Some(Command::NewBranch),
+    None,
+    Some(Command::GitFetch),
+    Some(Command::GitPull),
+    Some(Command::GitPush),
 ];
 
 const DEBUG: Entries = &[
@@ -154,6 +176,7 @@ pub fn items(enabled: impl Fn(Command) -> bool) -> Vec<MenuItem<App>> {
         ("Selection", 's', true, SELECTION),
         ("View", 'v', true, VIEW),
         ("Go", 'g', true, GO),
+        ("Git", 'i', true, GIT),
         ("Debug", 'd', true, DEBUG),
         ("Terminal", 't', true, TERMINAL),
     ];

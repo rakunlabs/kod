@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use kod_core::git::{self, FileState, Status};
+use kod_core::git::{self, Change, Changes, FileState, Status};
 use rune::Color;
 use rune_kit::Kit;
 
@@ -17,9 +17,20 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 pub struct Git {
     pub head: String,
     pub files: Rc<HashMap<String, FileState>>,
+    /// `None` when the folder is in no repository.
+    pub repo: Option<Repo>,
+    /// Whether git has answered about the folder.
+    pub known: bool,
     running: bool,
     /// Something changed while git was running.
     again: bool,
+}
+
+pub struct Repo {
+    pub top: PathBuf,
+    pub ahead: usize,
+    pub behind: usize,
+    pub changes: Changes,
 }
 
 /// The version of a file that git has.
@@ -63,9 +74,20 @@ impl App {
             self.refresh_git();
         }
         if self.root.as_ref() == Some(&root) {
+            self.git.known = true;
+            let mut status = status;
+            let changes = status.as_mut().map(|s| std::mem::take(&mut s.changes));
+            self.git.repo = status.as_ref().zip(changes).map(|(status, changes)| Repo {
+                top: status.top.clone(),
+                ahead: status.ahead,
+                behind: status.behind,
+                changes,
+            });
             let status = status.unwrap_or_default();
             self.git.head = status.head;
             self.git.files = Rc::new(status.files);
+            self.reload_diffs();
+            self.load_graph();
         }
     }
 
@@ -98,10 +120,29 @@ impl App {
             return false;
         };
         let revision = Some(doc.edit.content_revision());
-        if doc.base.compared == revision {
+        if doc.base.compared == revision || !doc.has_rested() {
             return false;
         }
         doc.base.compared = revision;
+        if doc.is_large() {
+            let large = doc.base.text.as_ref().filter(|base| {
+                let longest = base.len().max(doc.edit.text.len());
+                longest <= MAX_BYTES
+            });
+            let texts = large.map(|base| (base.clone(), doc.edit.text.clone()));
+            let id = doc.id;
+            if let (Some((base, text)), Some(revision)) = (texts, revision) {
+                self.spawn(move || Message::Marked {
+                    id,
+                    revision,
+                    changes: git::changes(&base, &text),
+                });
+                return false;
+            }
+        }
+        let Some(doc) = self.active.and_then(|id| self.doc_mut(id)) else {
+            return false;
+        };
         let changes = match &doc.base.text {
             Some(base) if base.len().max(doc.edit.text.len()) <= MAX_BYTES => {
                 git::changes(base, &doc.edit.text)
@@ -113,6 +154,17 @@ impl App {
             doc.changes = changes.into();
         }
         changed
+    }
+}
+
+impl App {
+    /// The changes of a large text were found in the background.
+    pub fn marked(&mut self, id: DocId, revision: u64, changes: Vec<Change>) {
+        if let Some(doc) = self.doc_mut(id)
+            && doc.edit.content_revision() == revision
+        {
+            doc.changes = changes.into();
+        }
     }
 }
 

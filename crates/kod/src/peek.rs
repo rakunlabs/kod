@@ -100,7 +100,10 @@ impl App {
         let Some(peek) = self.peek.as_ref().filter(|p| Some(p.doc) == shown) else {
             return false;
         };
-        if event.mods != Mods::NONE || tx.focus_within(crate::find::PLACE) {
+        if event.mods != Mods::NONE
+            || tx.focus_within(crate::find::PLACE)
+            || tx.focus_within(crate::scm::MESSAGE_KEY)
+        {
             return false;
         }
         let count = peek.places.len().min(MAX_ROWS);

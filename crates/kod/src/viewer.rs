@@ -22,6 +22,7 @@ use rune_kit::{Kit, Markdown, TableState};
 
 use crate::app::{App, Doc, DocId, Message};
 use crate::columns;
+use crate::graph;
 use crate::history;
 use crate::settings;
 
@@ -49,6 +50,8 @@ pub enum Viewer {
         title: String,
         path: PathBuf,
     },
+    /// The commits of the repository.
+    Graph,
 }
 
 pub struct Pages {
@@ -192,7 +195,9 @@ impl App {
     fn pages(&mut self, id: DocId) -> Option<&mut Pages> {
         match self.doc_mut(id)?.viewer.as_mut()? {
             Viewer::Pdf(pages) => Some(pages),
-            Viewer::Image { .. } | Viewer::Settings | Viewer::Changes { .. } => None,
+            Viewer::Image { .. } | Viewer::Settings | Viewer::Changes { .. } | Viewer::Graph => {
+                None
+            }
         }
     }
 
@@ -360,7 +365,7 @@ impl Viewer {
     pub fn details(&self) -> String {
         match self {
             Self::Image { size: [w, h], .. } => format!("{w} × {h}"),
-            Self::Settings | Self::Changes { .. } => String::new(),
+            Self::Settings | Self::Changes { .. } | Self::Graph => String::new(),
             Self::Pdf(pages) => format!("Page {} of {}", pages.current + 1, pages.sizes.len()),
         }
     }
@@ -370,6 +375,7 @@ pub fn view(app: &App, doc: &Doc, viewer: &Viewer, [width, height]: [f32; 2], k:
     let id = doc.id;
     match viewer {
         Viewer::Settings => settings::page(app, height, k),
+        Viewer::Graph => graph::view(app, height, k),
         Viewer::Changes { .. } => history::view(app, id, height, k),
         Viewer::Image { image, size } => {
             let room = [(width - 32.0).max(1.0), (height - 32.0).max(1.0)];

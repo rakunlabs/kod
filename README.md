@@ -82,6 +82,8 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Ctrl+Shift+\` | Go to the matching bracket |
 | `Ctrl+X` `Ctrl+C` with nothing selected | Cut or copy the line |
 | `Ctrl+B` | Show or hide the sidebar |
+| `Ctrl+Shift+E` `Ctrl+Shift+G` | Show the files or git in the sidebar |
+| `Alt+PageUp` `Alt+PageDown` | In a comparison, go to the older or newer change of the file |
 | `Ctrl+=` `Ctrl+-` `Ctrl+0` | Zoom in, zoom out, reset the zoom |
 | `Ctrl+wheel` | Zoom |
 | `F5` | Start the program in the debugger, or continue |
@@ -186,7 +188,15 @@ Files over 48 KB are drawn without ligatures, which would make them slow. Of a l
 
 ### Git
 
-In a git repository, bars next to the line numbers and in the minimap show which lines were added (green), changed (blue) or removed (red) since the last commit, or since you last staged the file. The tree colors changed files and shows a letter: `M` modified, `A` added, `U` new to git, `R` renamed, `!` conflict. The status bar shows the branch. `Git` in the menu of a right click compares the file with the last commit, lists the commits that changed it, shows who last changed the line, and opens the line on the site of the remote, such as GitHub. This needs the `git` command, and for files in WSL, git inside WSL.
+In a git repository, bars next to the line numbers and in the minimap show which lines were added (green), changed (blue) or removed (red) since the last commit, or since you last staged the file. The tree colors changed files and shows a letter: `M` modified, `A` added, `U` new to git, `R` renamed, `!` conflict. The status bar shows the branch, and a click on it switches to another or makes a new one.
+
+`Ctrl+Shift+G` shows what is staged, changed and untracked. Click a file to compare it, and use the buttons next to it to stage, unstage or discard it. kod asks before it discards anything, and untracked files go to the trash. `Ctrl+Enter` in the message commits what is staged, or everything if nothing is. `Amend` changes the last commit. The buttons at the top fetch, pull and push. git can't ask for a password here, so use an SSH agent or a credential helper.
+
+`Open Changes` compares a file with what is staged, or shows its last commit if nothing has changed. The arrows, or `Alt+PageUp` and `Alt+PageDown`, go through all commits that changed the file. Each is compared with the version before it, or with the file as it is now.
+
+`Git Graph` shows the commits of all branches. Click one to see its message and files, and a file to see what changed.
+
+The `Git` menu of a right click also stages or discards only the change at the cursor, shows who last changed the line, and opens the line on the site of the remote, such as GitHub. This needs the `git` command, and for files in WSL, git inside WSL.
 
 ### WSL
 

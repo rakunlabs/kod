@@ -80,6 +80,9 @@ const TEXT_MENU: &[Item] = &[
     Item::Menu(
         "Git",
         &[
+            Command::StageChange,
+            Command::DiscardChange,
+            Command::StageFile,
             Command::OpenChanges,
             Command::FileHistory,
             Command::ToggleLineAuthor,

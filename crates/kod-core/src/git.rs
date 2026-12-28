@@ -1,9 +1,12 @@
 //! What git knows about a folder. It runs the `git` command, inside WSL for files there.
 
+pub mod graph;
+pub mod repo;
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -29,6 +32,44 @@ pub struct Status {
     pub head: String,
     /// The changed files, and the folders they are in, relative to the folder asked about.
     pub files: HashMap<String, FileState>,
+    /// The top of the repository.
+    pub top: PathBuf,
+    /// The branch on a remote that this one belongs to.
+    pub upstream: Option<String>,
+    /// How many commits only this branch has, and how many only the upstream one.
+    pub ahead: usize,
+    pub behind: usize,
+    pub changes: Changes,
+}
+
+/// Every changed file of the repository. One can be both staged and changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub conflicts: Vec<Entry>,
+    /// What the next commit has.
+    pub staged: Vec<Entry>,
+    pub changed: Vec<Entry>,
+    pub untracked: Vec<Entry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// From the top of the repository.
+    pub path: String,
+    pub state: FileState,
+    /// The name it had before.
+    pub from: Option<String>,
+}
+
+fn state_of(code: char) -> FileState {
+    match code {
+        'A' | 'C' => FileState::Added,
+        'D' => FileState::Deleted,
+        'R' => FileState::Renamed,
+        'U' => FileState::Conflict,
+        '?' => FileState::Untracked,
+        _ => FileState::Modified,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,15 +90,42 @@ pub struct Change {
 /// `None` when the folder is not in a repository or git is not installed.
 pub fn status(folder: &Path) -> Option<Status> {
     let prefix = text(run(folder, &["rev-parse", "--show-prefix"])?);
-    let args = ["status", "--porcelain=v2", "--branch", "-z", "--", "."];
-    Some(parse_status(&text(run(folder, &args)?), prefix.trim_end()))
+    let prefix = prefix.trim_end_matches('\n');
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--untracked-files=all",
+        "-z",
+    ];
+    let mut status = parse_status(&text(run(folder, &args)?), prefix);
+    status.top = repo::top(folder, prefix);
+    Some(status)
 }
 
 /// The staged or committed text of a file. `None` when git doesn't have it.
 pub fn base(file: &Path) -> Option<String> {
-    let name = file.file_name()?.to_str()?;
-    let bytes = run(file.parent()?, &["cat-file", "blob", &format!(":./{name}")])?;
+    version(file, "")
+}
+
+/// The committed text of a file.
+pub fn head(file: &Path) -> Option<String> {
+    version(file, "HEAD")
+}
+
+fn version(file: &Path, id: &str) -> Option<String> {
+    let (folder, name) = place(file)?;
+    let bytes = run(folder, &["cat-file", "blob", &format!("{id}:./{name}")])?;
     Some(String::from_utf8(bytes).ok()?.replace("\r\n", "\n"))
+}
+
+/// The folder to run git in for a file, and the path from there. The file's own folder may be
+/// gone.
+fn place(file: &Path) -> Option<(&Path, String)> {
+    let folder = file.ancestors().skip(1).find(|folder| folder.is_dir())?;
+    let path = file.strip_prefix(folder).ok()?;
+    let parts = path.iter().map(|part| part.to_str());
+    Some((folder, parts.collect::<Option<Vec<_>>>()?.join("/")))
 }
 
 /// A commit that changed a file.
@@ -70,52 +138,69 @@ pub struct Commit {
     pub title: String,
     /// Where the file was then, from the top of the repository.
     pub path: String,
+    /// The name before the commit, if that was another one.
+    pub from: Option<String>,
 }
 
-/// The commits that changed a file, the newest first.
-pub fn history(file: &Path) -> Option<Vec<Commit>> {
-    let name = file.file_name()?.to_str()?;
+/// The commits that changed a file, the newest first. They start at the current one, or at `from`.
+pub fn history(file: &Path, from: Option<&str>) -> Option<Vec<Commit>> {
+    let (folder, name) = place(file)?;
     let format = "--format=%x1e%H%x1f%an%x1f%as%x1f%s%x1f";
     let count = format!("--max-count={MAX_COMMITS}");
     let args = [
+        "--literal-pathspecs",
         "-c",
         "core.quotePath=false",
         "log",
         "--follow",
-        "--name-only",
+        "--name-status",
         &count,
         format,
+        from.unwrap_or("HEAD"),
         "--",
-        name,
+        &name,
     ];
-    Some(parse_history(&text(run(file.parent()?, &args)?)))
+    Some(parse_history(&text(run(folder, &args)?)))
 }
 
 fn parse_history(output: &str) -> Vec<Commit> {
     let commits = output.split('\x1e').filter_map(|commit| {
         let mut fields = commit.split('\x1f').map(|field| field.trim().to_owned());
+        let id = fields.next().filter(|id| !id.is_empty())?;
+        let (author, date, title) = (fields.next()?, fields.next()?, fields.next()?);
+        let file = fields.next()?;
+        let mut paths = file.lines().next()?.split('\t').skip(1);
+        let first = paths.next()?.to_owned();
+        let (path, from) = match paths.next() {
+            Some(new) => (new.to_owned(), Some(first)),
+            None => (first, None),
+        };
         Some(Commit {
-            id: fields.next().filter(|id| !id.is_empty())?,
-            author: fields.next()?,
-            date: fields.next()?,
-            title: fields.next()?,
-            path: fields.next()?,
+            id,
+            author,
+            date,
+            title,
+            path,
+            from,
         })
     });
     commits.collect()
 }
 
-/// A file before and after a commit. The text is empty where the file did not exist.
-pub fn versions(file: &Path, commit: &Commit) -> Option<[String; 2]> {
-    let folder = file.parent()?;
-    let at = |id: &str| {
-        let bytes = run(
-            folder,
-            &["cat-file", "blob", &format!("{id}:{}", commit.path)],
-        );
+/// A file before and after a commit. The text is empty where the file did not exist. `folder` can
+/// be any one in the repository.
+pub fn versions(folder: &Path, commit: &Commit) -> [String; 2] {
+    let folder = folder.ancestors().find(|folder| folder.is_dir());
+    let at = |id: &str, path: &str| {
+        let args = ["cat-file", "blob", &format!("{id}:{path}")];
+        let bytes = folder.and_then(|folder| run(folder, &args));
         text(bytes.unwrap_or_default()).replace("\r\n", "\n")
     };
-    Some([at(&format!("{}^", commit.id)), at(&commit.id)])
+    let old = commit.from.as_ref().unwrap_or(&commit.path);
+    [
+        at(&format!("{}^", commit.id), old),
+        at(&commit.id, &commit.path),
+    ]
 }
 
 /// Who last changed a line.
@@ -266,6 +351,37 @@ fn date(seconds: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// Takes over one change of `text` in `base`, or if `undo`, the other way around. The change is the
+/// one at `line`, which counts from 0. Neither text has `\r\n`.
+pub fn with_change(base: &str, text: &str, line: usize, undo: bool) -> Option<String> {
+    let input = InternedInput::new(base, text);
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
+    let line = line as u32;
+    let hunk = diff.hunks().find(|hunk| {
+        let after = &hunk.after;
+        // Where lines are missing, both neighbors count.
+        after.contains(&line)
+            || (after.is_empty() && (after.start == line || after.start == line + 1))
+    })?;
+    let lines = |text: &str, range: Range<u32>| -> String {
+        let lines = text.split_inclusive('\n').skip(range.start as usize);
+        lines.take(range.len()).collect()
+    };
+    let (into, at, from, new) = if undo {
+        (text, hunk.after, base, hunk.before)
+    } else {
+        (base, hunk.before, text, hunk.after)
+    };
+    let mut result = lines(into, 0..at.start);
+    if !result.is_empty() && !result.ends_with('\n') && !new.is_empty() {
+        result.push('\n');
+    }
+    result += &lines(from, new);
+    result += &lines(into, at.end..u32::MAX);
+    Some(result)
+}
+
 pub fn changes(base: &str, text: &str) -> Vec<Change> {
     let text = text.replace("\r\n", "\n");
     let input = InternedInput::new(base, text.as_str());
@@ -313,19 +429,33 @@ fn text(bytes: Vec<u8>) -> String {
 }
 
 fn run(folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    run_with(folder, args, None)
+    try_run(folder, args, None).ok()
 }
 
 fn run_with(folder: &Path, args: &[&str], input: Option<&str>) -> Option<Vec<u8>> {
+    try_run(folder, args, input).ok()
+}
+
+/// What git prints, without the line break at the end.
+fn ask(folder: &Path, args: &[&str]) -> Option<String> {
+    let output = text(run(folder, args)?);
+    Some(output.trim_end_matches('\n').to_owned())
+}
+
+/// Runs git. An error is what git says about it.
+fn try_run(folder: &Path, args: &[&str], input: Option<&str>) -> Result<Vec<u8>, String> {
+    // Nobody could answer a question about a password.
+    const QUIET: (&str, &str) = ("GIT_TERMINAL_PROMPT", "0");
     let mut command = match wsl::linux_path(folder) {
         Some((distro, path)) => {
             let mut command = Command::new("wsl.exe");
-            command.args(["--distribution", distro, "--cd", &path, "--exec", "git"]);
+            command.args(["--distribution", distro, "--cd", &path, "--exec", "env"]);
+            command.arg(format!("{}={}", QUIET.0, QUIET.1)).arg("git");
             command
         }
         None => {
             let mut command = Command::new("git");
-            command.current_dir(folder);
+            command.current_dir(folder).env(QUIET.0, QUIET.1);
             command
         }
     };
@@ -341,20 +471,31 @@ fn run_with(folder: &Path, args: &[&str], input: Option<&str>) -> Option<Vec<u8>
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = match input {
-        None => command.output().ok()?,
-        Some(input) => {
-            command.stdout(Stdio::piped()).stderr(Stdio::null());
-            let mut child = command.spawn().ok()?;
-            let mut pipe = child.stdin.take()?;
-            std::thread::scope(|scope| {
-                // git may write before it has read everything.
-                scope.spawn(move || pipe.write_all(input.as_bytes()));
-                child.wait_with_output().ok()
-            })?
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let failed = |e: std::io::Error| format!("Could not run git: {e}");
+    let mut child = command.spawn().map_err(failed)?;
+    let pipe = child.stdin.take();
+    let output = std::thread::scope(|scope| {
+        // git may write before it has read everything.
+        if let (Some(mut pipe), Some(input)) = (pipe, input) {
+            scope.spawn(move || pipe.write_all(input.as_bytes()));
         }
+        child.wait_with_output()
+    });
+    let output = output.map_err(failed)?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let errors = text(output.stderr);
+    let errors = match errors.trim() {
+        // `commit` says there that there is nothing to commit.
+        "" => text(output.stdout),
+        errors => errors.to_owned(),
     };
-    output.status.success().then_some(output.stdout)
+    Err(match errors.trim() {
+        "" => "Git has failed".into(),
+        errors => errors.to_owned(),
+    })
 }
 
 fn parse_status(output: &str, prefix: &str) -> Status {
@@ -369,6 +510,14 @@ fn parse_status(output: &str, prefix: &str) -> Status {
                     status.head = head.to_owned();
                 } else if let Some(id) = field.strip_prefix("# branch.oid ") {
                     commit = id;
+                } else if let Some(name) = field.strip_prefix("# branch.upstream ") {
+                    status.upstream = Some(name.to_owned());
+                } else if let Some(counts) = field.strip_prefix("# branch.ab ") {
+                    let mut counts = counts
+                        .split(' ')
+                        .map(|count| count[1..].parse().unwrap_or(0));
+                    status.ahead = counts.next().unwrap_or(0);
+                    status.behind = counts.next().unwrap_or(0);
                 }
                 continue;
             }
@@ -378,10 +527,8 @@ fn parse_status(output: &str, prefix: &str) -> Status {
             [b'?', ..] => (1, false),
             _ => continue,
         };
-        if renamed {
-            // The old path is a field of its own.
-            fields.next();
-        }
+        // The old path is a field of its own.
+        let from = renamed.then(|| fields.next()).flatten();
         let Some(path) = field.splitn(words + 1, ' ').nth(words) else {
             continue;
         };
@@ -394,6 +541,29 @@ fn parse_status(output: &str, prefix: &str) -> Status {
             _ if codes.contains('A') => FileState::Added,
             _ => FileState::Modified,
         };
+        let entry = |state| Entry {
+            path: path.to_owned(),
+            state,
+            from: from.map(str::to_owned),
+        };
+        let changes = &mut status.changes;
+        match state {
+            FileState::Untracked => changes.untracked.push(entry(state)),
+            FileState::Conflict => changes.conflicts.push(entry(state)),
+            _ => {
+                let mut codes = codes.chars();
+                for list in [&mut changes.staged, &mut changes.changed] {
+                    if let Some(code) = codes.next().filter(|code| *code != '.') {
+                        let state = state_of(code);
+                        let renamed = state == FileState::Renamed;
+                        list.push(Entry {
+                            from: from.filter(|_| renamed).map(str::to_owned),
+                            ..entry(state)
+                        });
+                    }
+                }
+            }
+        }
         let Some(path) = path.strip_prefix(prefix) else {
             continue;
         };
@@ -431,6 +601,20 @@ mod tests {
     }
 
     #[test]
+    fn takes_over_one_change() {
+        let (base, text) = ("a\nb\nc\nd\n", "A\nb\nd\ne");
+        let staged = |line| with_change(base, text, line, false);
+        assert_eq!(staged(0).as_deref(), Some("A\nb\nc\nd\n"));
+        assert_eq!(staged(1).as_deref(), Some("a\nb\nd\n"));
+        assert_eq!(staged(3).as_deref(), Some("a\nb\nc\nd\ne"));
+        let undone = |line| with_change(base, text, line, true);
+        assert_eq!(undone(0).as_deref(), Some("a\nb\nd\ne"));
+        assert_eq!(undone(2).as_deref(), Some("A\nb\nc\nd\ne"));
+        assert_eq!(undone(3).as_deref(), Some("A\nb\nd\n"));
+        assert_eq!(with_change(base, base, 1, false), None);
+    }
+
+    #[test]
     fn finds_the_page_on_the_web() {
         let of = |remote| page_url(remote, "main", "a b/c.rs", 3..3);
         let page = Some("https://github.com/x/y/blob/main/a%20b/c.rs#L3".to_owned());
@@ -461,11 +645,11 @@ mod tests {
             git(&["add", "."]);
             git(&["commit", "-q", "-m", title]);
         }
-        let history = history(&file).unwrap();
+        let history = history(&file, None).unwrap();
         let titles: Vec<_> = history.iter().map(|commit| commit.title.as_str()).collect();
         assert_eq!(titles, ["Second", "First"]);
         assert_eq!((&*history[0].author, &*history[0].path), ("Ada", "a.txt"));
-        let versions = |at: usize| versions(&file, &history[at]).unwrap();
+        let versions = |at: usize| versions(dir.path(), &history[at]);
         assert_eq!(versions(0), ["one\n", "one\ntwo\n"]);
         assert_eq!(versions(1), ["", "one\n"]);
         let authors = authors(&file, "one\nnew\ntwo\n").unwrap();
@@ -523,6 +707,7 @@ mod tests {
         let expected = [
             ("a b.txt", FileState::Modified),
             ("deep", FileState::Untracked),
+            ("deep/new.txt", FileState::Untracked),
             ("moved.txt", FileState::Renamed),
         ];
         assert_eq!(

@@ -358,7 +358,7 @@ impl App {
         }
     }
 
-    fn ask_delete(&mut self, paths: Vec<PathBuf>, failed: bool) {
+    pub fn ask_delete(&mut self, paths: Vec<PathBuf>, failed: bool) {
         // Windows has no recycle bin for files in WSL.
         let permanent = failed || paths.iter().any(|path| wsl::distro(path).is_some());
         self.file_ops.asked = paths;

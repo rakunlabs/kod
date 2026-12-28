@@ -1844,8 +1844,10 @@ fn compares_a_file_with_its_past() {
     type_text(&mut rt, "new ");
     use kod_core::command::Command;
     rt.update(|app, tx| app.run(Command::OpenChanges, tx));
+    wait(&mut rt, "the changes", |app| {
+        app.active_doc().unwrap().name() == "a.txt (changes)"
+    });
     rt.settle_all();
-    assert_eq!(rt.state.active_doc().unwrap().name(), "a.txt (changes)");
     command(&mut rt, 'w');
     rt.update(|app, tx| app.run(Command::FileHistory, tx));
     wait(&mut rt, "the history", |app| app.picker.is_some());
@@ -2153,4 +2155,184 @@ fn changes_a_language_in_the_settings() {
     fill(&mut rt, "language-filenames", "x.mod");
     assert_eq!(rt.state.docs[0].language, None);
     assert_eq!(rt.state.notice, None);
+}
+
+#[cfg(test)]
+fn repository(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    run_git(dir.path(), &["init", "-q", "-b", "work"]);
+    run_git(dir.path(), &["config", "user.name", "Ada"]);
+    run_git(dir.path(), &["config", "user.email", "a@b.c"]);
+    for (name, text) in files {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    run_git(dir.path(), &["add", "."]);
+    run_git(dir.path(), &["commit", "-qm", "First"]);
+    dir
+}
+
+#[test]
+fn stages_and_commits_in_the_panel() {
+    use kod_core::command::Command;
+    let dir = repository(&[("a.txt", "one\ntwo\nthree\n"), ("b.txt", "b\n")]);
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "ONE\ntwo\nTHREE\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "changed\n").unwrap();
+    fs::write(dir.path().join("new.txt"), "new\n").unwrap();
+    let mut rt = open(&[dir.path(), &path]);
+    let counts = |app: &App| {
+        app.git.repo.as_ref().map(|repo| {
+            let changes = &repo.changes;
+            [
+                changes.staged.len(),
+                changes.changed.len(),
+                changes.untracked.len(),
+            ]
+        })
+    };
+    wait(&mut rt, "the changes", |app| {
+        app.active.is_some() && counts(app) == Some([0, 2, 1])
+    });
+    // Only the change at the cursor.
+    wait(&mut rt, "the version in git", App::can_use_git);
+    rt.update(|app, tx| app.run(Command::StageChange, tx));
+    wait(&mut rt, "the change", |app| counts(app) == Some([1, 2, 1]));
+    rt.update(|app, tx| app.run(Command::ShowGit, tx));
+    rt.settle_all();
+    click(&mut rt, "commit-message");
+    type_text(&mut rt, "Second");
+    press(&mut rt, Key::Enter, Mods::CTRL | Mods::CMD);
+    wait(&mut rt, "the commit", |app| {
+        counts(app) == Some([0, 2, 1]) && app.scm.message.text.is_empty()
+    });
+    // The other files, one by one and all at once.
+    click(&mut rt, "scm-stage-Untracked-new.txt");
+    wait(&mut rt, "the new file", |app| {
+        counts(app) == Some([1, 2, 0])
+    });
+    click(&mut rt, "scm-unstage-Staged");
+    wait(&mut rt, "the new file", |app| {
+        counts(app) == Some([0, 2, 1])
+    });
+    click(&mut rt, "scm-discard-Changed-b.txt");
+    assert_eq!(rt.state.prompt, Some(Prompt::Discard));
+    click(&mut rt, "prompt-accept");
+    wait(&mut rt, "the discard", |app| counts(app) == Some([0, 1, 1]));
+    assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "b\n");
+
+    click(&mut rt, "amend");
+    wait(&mut rt, "the message", |app| {
+        app.scm.message.text == "Second"
+    });
+    click(&mut rt, "amend");
+    click(&mut rt, "commit");
+    wait(&mut rt, "the commit", |app| counts(app) == Some([0, 0, 0]));
+
+    rt.update(|app, tx| app.run(Command::GitGraph, tx));
+    wait(&mut rt, "the graph", |app| app.graph.len() == 3);
+    rt.settle_all();
+    let id = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD~1"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let id = String::from_utf8(id.stdout).unwrap();
+    click(&mut rt, &format!("commit-{}", id.trim()));
+    let mut shown = false;
+    for _ in 0..200 {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+        shown = rt.find("touched-a.txt").is_some();
+        if shown {
+            break;
+        }
+    }
+    assert!(shown);
+    click(&mut rt, "touched-a.txt");
+    wait(&mut rt, "the difference", |app| {
+        let name = app.active_doc().unwrap().name();
+        name == format!("a.txt ({})", &id[..8])
+    });
+    assert_eq!(rt.state.notice, None);
+}
+
+#[test]
+fn steps_through_the_past_of_a_file() {
+    let dir = repository(&[("a.txt", "1\n")]);
+    let path = dir.path().join("a.txt");
+    for text in ["2\n", "3\n"] {
+        fs::write(&path, text).unwrap();
+        run_git(dir.path(), &["commit", "-qam", text.trim()]);
+    }
+    fs::write(&path, "4\n").unwrap();
+    let mut rt = open(&[&path]);
+    wait(&mut rt, "git", App::can_use_git);
+    use kod_core::command::Command;
+    rt.update(|app, tx| app.run(Command::OpenChanges, tx));
+    let shown = |app: &App| {
+        app.shown_texts()
+            .map(|texts| texts.join("|").replace('\n', ""))
+    };
+    let mut step = |key: Option<Key>, expected: &str| {
+        if let Some(key) = key {
+            press(&mut rt, key, Mods::ALT);
+        }
+        wait(&mut rt, expected, |app| {
+            shown(app).as_deref() == Some(expected)
+        });
+        rt.settle_all();
+    };
+    step(None, "3|4");
+    step(Some(Key::PageUp), "2|3");
+    step(Some(Key::PageUp), "1|2");
+    step(Some(Key::PageUp), "|1");
+    step(Some(Key::PageUp), "|1");
+    step(Some(Key::PageDown), "1|2");
+    click(&mut rt, "change-with");
+    rt.settle_all();
+    assert_eq!(rt.state.docs.len(), 2);
+}
+
+#[test]
+fn a_branch_changes_the_open_files() {
+    let dir = repository(&[("a.txt", "old\n")]);
+    run_git(dir.path(), &["switch", "-qc", "other"]);
+    fs::write(dir.path().join("a.txt"), "other\n").unwrap();
+    run_git(dir.path(), &["commit", "-qam", "x"]);
+    let path = dir.path().join("a.txt");
+    let mut rt = open(&[dir.path(), &path]);
+    wait(&mut rt, "git", |app| {
+        app.active.is_some() && app.git.head == "other"
+    });
+    click(&mut rt, "branch");
+    wait(&mut rt, "the branches", |app| app.picker.is_some());
+    rt.settle_all();
+    type_text(&mut rt, "work");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    wait(&mut rt, "the branch", |app| {
+        app.git.head == "work" && app.docs[0].edit.text == "old\n"
+    });
+    click(&mut rt, "branch");
+    wait(&mut rt, "the branches", |app| app.picker.is_some());
+    rt.settle_all();
+    type_text(&mut rt, "my branch");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    wait(&mut rt, "the new branch", |app| app.git.head == "my-branch");
+    assert_eq!(rt.state.notice, None);
+}
+
+#[test]
+fn a_large_file_waits_for_typing_to_pause() {
+    let dir = repository(&[("a.rs", &"fn main() {}\n".repeat(10_000))]);
+    let path = dir.path().join("a.rs");
+    let mut rt = open(&[&path]);
+    wait(&mut rt, "the buttons", |app| {
+        app.active_doc()
+            .is_some_and(|doc| doc.base.text().is_some())
+    });
+    type_text(&mut rt, "x");
+    assert!(rt.state.docs[0].is_large() && !rt.state.docs[0].has_rested());
+    assert!(rt.state.docs[0].changes.is_empty());
+    wait(&mut rt, "the mark", |app| !app.docs[0].changes.is_empty());
+    assert_eq!(rt.state.docs[0].changes[0].lines, 0..1);
 }

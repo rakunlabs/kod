@@ -35,12 +35,13 @@ use crate::minimap;
 use crate::modes;
 use crate::peek;
 use crate::picker::{self, Choice, Picker, PickerKind, Source};
+use crate::scm;
 use crate::settings::{self, Appearance};
 use crate::status;
 use crate::tabs::{self, ContextMenu, Target};
 use crate::terminal;
 use crate::theme;
-use crate::viewer;
+use crate::viewer::{self, Viewer};
 
 pub const TITLE_BAR_HEIGHT: f32 = 36.0;
 /// The buttons that Rune draws on Linux are round. On Windows, its buttons show the layouts that
@@ -285,6 +286,7 @@ fn sidebar(app: &App, k: &Kit) -> El {
         .h(TAB_BAR_HEIGHT)
         .px(8.0)
         .center_y()
+        .child(scm::switches(app, k))
         .child(
             text(name)
                 .font(k.ty.small_medium)
@@ -293,22 +295,29 @@ fn sidebar(app: &App, k: &Kit) -> El {
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0),
-        )
-        .child(button(&files::NEW_FILE, Command::NewFileHere))
-        .child(button(&files::NEW_FOLDER, Command::NewFolder))
-        .child(
-            line()
-                .key("sidebar-line")
-                .pin(Some(0.0), None, Some(0.0), Some(0.0))
-                .h(1.0),
         );
+    let header = match app.scm.side {
+        scm::Side::Files => header
+            .child(button(&files::NEW_FILE, Command::NewFileHere))
+            .child(button(&files::NEW_FOLDER, Command::NewFolder)),
+        scm::Side::Git => header,
+    };
+    let header = header.child(
+        line()
+            .key("sidebar-line")
+            .pin(Some(0.0), None, Some(0.0), Some(0.0))
+            .h(1.0),
+    );
     let tree = col().w_full().grow(1.0).min_h(0.0).px(8.0).py(6.0);
     col()
         .key("sidebar")
         .w_full()
         .h_full()
         .child(header)
-        .child(tree.child(files::drop_target(tree_view, String::new())))
+        .child(match app.scm.side {
+            scm::Side::Files => tree.child(files::drop_target(tree_view, String::new())),
+            scm::Side::Git => scm::panel(app, k),
+        })
         .child(
             line()
                 .key("sidebar-edge")
@@ -332,6 +341,8 @@ fn tab_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         let item = TabItem::new(doc.id.to_string(), doc.name())
             .icon(if doc.is_settings() {
                 &settings::ICON
+            } else if matches!(doc.viewer, Some(Viewer::Graph)) {
+                &scm::GRAPH
             } else {
                 file_icon(&doc.name())
             })
@@ -840,6 +851,8 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
             Source::References(what, _) => (what.title(), "File or text"),
             _ => ("References", "File or text"),
         },
+        PickerKind::Branches => ("Switch Branch", "Branch, or the name of a new one"),
+        PickerKind::NewBranch => ("New Branch", "Name"),
         PickerKind::History => ("File History", "Commit, author or date"),
         PickerKind::Rename => ("Rename", "New name"),
         PickerKind::Actions => ("Fix or Change", "Change"),
@@ -854,6 +867,7 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         _ if needs_folder => "Open a folder first",
         PickerKind::Line => "Type a line number, such as 12 or 12:5",
         PickerKind::Rename => "Type the new name",
+        PickerKind::NewBranch => "Type the name of the branch",
         PickerKind::Ex if picker.query.text.trim().is_empty() => "Type a command",
         PickerKind::Ex => "Not a command",
         PickerKind::Pattern { .. } => "Type a regular expression",
@@ -966,6 +980,19 @@ fn picker_row(index: usize, choice: &Choice, source: &Source, k: &Kit) -> PopupI
             let who = format!("{}, {}", commit.author, commit.date);
             PopupItem::new(id, commit.title.clone()).trailing(detail(who))
         }
+        Choice::Branch(at) => {
+            let Source::Branches(list) = source else {
+                return PopupItem::new(id, "");
+            };
+            let branch = &list[*at];
+            let about = match (branch.current, branch.remote) {
+                (true, _) => "current",
+                (_, true) => "remote",
+                _ => "",
+            };
+            PopupItem::new(id, branch.name.clone()).trailing(detail(about.into()))
+        }
+        Choice::NewBranch(name) => PopupItem::new(id, format!("Create branch {name}")),
         Choice::Condition(condition) if condition.is_empty() => {
             PopupItem::new(id, "Always stop here")
         }
@@ -1102,7 +1129,20 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         left = left.child(restricted);
     }
     if !app.git.head.is_empty() {
-        left = left.child(label(app.git.head.clone()).key("branch").help("Git branch"));
+        let mut head = app.git.head.clone();
+        if let Some(repo) = &app.git.repo {
+            for (sign, count) in [("↓", repo.behind), ("↑", repo.ahead)] {
+                if count > 0 {
+                    head += &format!(" {sign}{count}");
+                }
+            }
+        }
+        let branch = label(head)
+            .key("branch")
+            .role("button")
+            .help("Switch Branch")
+            .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::SwitchBranch, tx));
+        left = left.child(branch);
     }
     if let Some(doc) = doc {
         for server in app
@@ -1264,6 +1304,19 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
                     .into(),
                 "",
                 "Replace",
+            )
+        }
+        Prompt::Discard => {
+            let asked = &app.scm.asked;
+            let what = match &asked[..] {
+                [only] => only.path.clone(),
+                all => format!("{} files", all.len()),
+            };
+            (
+                format!("Discard the changes in {what}?"),
+                "What is not staged will be lost. This can't be undone.".into(),
+                "",
+                "Discard",
             )
         }
         Prompt::Overwrite(id) => (

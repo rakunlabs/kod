@@ -6,13 +6,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use kod_core::command::Command;
+use kod_core::file;
 use kod_core::git::{self, Author, Commit};
-use rune::{El, Tx, col};
-use rune_kit::Kit;
+use rune::{El, Icon, Tx, col, el, row, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl};
 
 use crate::app::{App, DocId, Message};
 use crate::picker::{PickerKind, Source};
+use crate::scm;
+use crate::view::shortcut;
 use crate::viewer::Viewer;
 
 /// Larger files are not compared, and git is not asked who wrote them.
@@ -20,9 +23,24 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// How long typing has to pause before git is asked who wrote the lines.
 const AUTHORS_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
 
+const BAR: f32 = 34.0;
+
+static OLDER: Icon = Icon {
+    name: "kod-older",
+    view: 16.0,
+    body: r#"<path d="M9.5 3.5L5 8L9.5 12.5" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,
+};
+static NEWER: Icon = Icon {
+    name: "kod-newer",
+    view: 16.0,
+    body: r#"<path d="M6.5 3.5L11 8L6.5 12.5" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,
+};
+
 /// The comparisons that tabs show.
 pub struct Diffs {
-    open: HashMap<DocId, DiffState>,
+    open: HashMap<DocId, Diff>,
+    /// Both versions are in one column.
+    unified: bool,
     /// For a tab that is gone.
     none: DiffState,
 }
@@ -31,7 +49,73 @@ impl Default for Diffs {
     fn default() -> Self {
         Self {
             open: HashMap::new(),
+            unified: false,
             none: DiffState::new(Vec::new()),
+        }
+    }
+}
+
+/// Where to start in the past of a file.
+#[derive(Clone, Debug)]
+pub enum Start {
+    /// What is not staged, or without that, the last commit.
+    Newest,
+    Unstaged,
+    Staged,
+    Commit(Commit),
+}
+
+/// Which change of a file is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    Unstaged,
+    Staged,
+    /// An index in the history.
+    Commit(usize),
+}
+
+/// One change of a file, and the way to the others.
+struct Diff {
+    path: PathBuf,
+    at: At,
+    /// The commits that changed the file, once they are known.
+    history: Option<Arc<[Commit]>>,
+    /// Compares a commit with the file as it is now, not with the version before.
+    with_current: bool,
+    state: DiffState,
+    /// The versions that are shown.
+    texts: [String; 2],
+    /// Why there is nothing to see.
+    note: Option<&'static str>,
+    /// Counts the questions, so that an older answer can tell.
+    asked: u64,
+}
+
+/// A change that was read in the background.
+pub struct Compared {
+    id: DocId,
+    asked: u64,
+    at: At,
+    history: Arc<[Commit]>,
+    texts: [String; 2],
+    file: Option<FileDiff>,
+    note: Option<&'static str>,
+}
+
+impl At {
+    fn older(self, history: &[Commit]) -> Option<Self> {
+        let next = match self {
+            Self::Unstaged | Self::Staged => 0,
+            Self::Commit(index) => index + 1,
+        };
+        (next < history.len()).then_some(Self::Commit(next))
+    }
+
+    fn newer(self) -> Option<Self> {
+        match self {
+            Self::Unstaged | Self::Staged => None,
+            Self::Commit(0) => Some(Self::Unstaged),
+            Self::Commit(index) => Some(Self::Commit(index - 1)),
         }
     }
 }
@@ -65,14 +149,9 @@ impl App {
             return;
         };
         match command {
-            Command::OpenChanges => {
-                let title = format!("{} (changes)", doc.name());
-                let base = doc.base.text().unwrap_or_default().to_owned();
-                let now = doc.edit.text.replace("\r\n", "\n");
-                self.show_changes(title, path, [base, now], tx);
-            }
+            Command::OpenChanges => self.open_diff(path, Start::Newest, tx),
             Command::FileHistory => self.spawn(move || Message::History {
-                commits: git::history(&path),
+                commits: git::history(&path, None),
                 path,
             }),
             Command::OpenOnWeb | Command::CopyWebLink => {
@@ -110,53 +189,239 @@ impl App {
         }
     }
 
-    pub fn open_commit(&mut self, path: PathBuf, commit: Commit) {
-        self.spawn(move || Message::Versions {
-            texts: git::versions(&path, &commit),
+    /// Shows a change of a file in a tab. A temporary one is used again.
+    pub fn open_diff(&mut self, path: PathBuf, start: Start, tx: &mut Tx) {
+        let mut docs = self.docs.iter();
+        let open = docs.find(|doc| match &doc.viewer {
+            Some(Viewer::Changes { path: own, .. }) => doc.temporary || *own == path,
+            _ => false,
+        });
+        let title = path.file_name().unwrap_or_default().to_string_lossy();
+        let viewer = Viewer::Changes {
+            title: title.into_owned(),
+            path: path.clone(),
+        };
+        let id = match open.map(|doc| doc.id) {
+            Some(id) => id,
+            None => {
+                let id = self.add_page(Viewer::Settings);
+                let temporary = self.config.settings.temporary_tabs;
+                if let Some(doc) = self.doc_mut(id) {
+                    doc.temporary = temporary;
+                }
+                id
+            }
+        };
+        if let Some(doc) = self.doc_mut(id) {
+            doc.viewer = Some(viewer);
+        }
+        let known = self.diffs.open.remove(&id);
+        let diff = Diff {
             path,
-            commit,
+            at: At::Unstaged,
+            history: None,
+            with_current: false,
+            state: DiffState::new(Vec::new()),
+            texts: Default::default(),
+            note: None,
+            asked: known.map_or(0, |diff| diff.asked),
+        };
+        self.diffs.open.insert(id, diff);
+        self.load_diff(id, start);
+        self.select(id, tx);
+    }
+
+    /// Reads the change that a tab should show.
+    fn load_diff(&mut self, id: DocId, start: Start) {
+        let shown = self.root.clone();
+        let Some(diff) = self.diffs.open.get_mut(&id) else {
+            return;
+        };
+        diff.asked += 1;
+        let (asked, path, known) = (diff.asked, diff.path.clone(), diff.history.clone());
+        let with_current = diff.with_current;
+        let mut docs = self.docs.iter();
+        let open = docs.find(|doc| doc.path.as_ref() == Some(&path) && doc.viewer.is_none());
+        let open = open.map(|doc| doc.edit.text.clone());
+        self.spawn(move || {
+            let now = || {
+                let text = open.clone();
+                let read = || file::load(&path).map_or(String::new(), |loaded| loaded.text);
+                text.unwrap_or_else(read).replace("\r\n", "\n")
+            };
+            let mut history = known.unwrap_or_else(|| {
+                let found = git::history(&path, None);
+                found.unwrap_or_default().into()
+            });
+            let find = |history: &[Commit], id: &str| history.iter().position(|c| c.id == id);
+            let unstaged = || [git::base(&path).unwrap_or_default(), now()];
+            let of_commit = |commit: &Commit| {
+                let folder = path.parent().unwrap_or(&path);
+                let [before, after] = git::versions(folder, commit);
+                if with_current {
+                    [after, now()]
+                } else {
+                    [before, after]
+                }
+            };
+            let (at, texts) = match start {
+                Start::Staged => {
+                    let of = |text: Option<String>| text.unwrap_or_default();
+                    (At::Staged, [of(git::head(&path)), of(git::base(&path))])
+                }
+                Start::Unstaged => (At::Unstaged, unstaged()),
+                Start::Newest => match (unstaged(), history.first()) {
+                    ([old, new], Some(last)) if old == new => (At::Commit(0), of_commit(last)),
+                    (texts, _) => (At::Unstaged, texts),
+                },
+                Start::Commit(commit) => {
+                    if find(&history, &commit.id).is_none() {
+                        // It is on another branch.
+                        let found = git::history(&path, Some(&commit.id));
+                        history = found.unwrap_or_default().into();
+                    }
+                    if find(&history, &commit.id).is_none() {
+                        history = [commit.clone()].into();
+                    }
+                    let at = find(&history, &commit.id).unwrap_or(0);
+                    (At::Commit(at), of_commit(&commit))
+                }
+            };
+            let [old, new] = &texts;
+            let note = if old == new {
+                Some("Nothing is different")
+            } else if old.len().max(new.len()) > MAX_BYTES {
+                Some("The file is too large to compare")
+            } else if old.contains('\0') || new.contains('\0') {
+                Some("The file is not text")
+            } else {
+                None
+            };
+            let shown = shown
+                .as_deref()
+                .and_then(|root| path.strip_prefix(root).ok());
+            let shown = shown.unwrap_or(&path).display().to_string();
+            Message::Compared(Compared {
+                id,
+                asked,
+                at,
+                history,
+                file: note
+                    .is_none()
+                    .then(|| FileDiff::from_texts(shown, old, new)),
+                note,
+                texts,
+            })
         });
     }
 
-    pub fn versions_came(
-        &mut self,
-        path: PathBuf,
-        commit: &Commit,
-        texts: Option<[String; 2]>,
-        tx: &mut Tx,
-    ) {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let id = &commit.id[..commit.id.len().min(8)];
-        match texts {
-            Some(texts) => self.show_changes(format!("{name} ({id})"), path, texts, tx),
-            None => self.notice = Some(format!("Could not read the commit {id}")),
+    pub fn compared(&mut self, found: Compared) {
+        let mode = self.diffs.mode();
+        let Some(diff) = self.diffs.open.get_mut(&found.id) else {
+            return;
+        };
+        if diff.asked != found.asked {
+            return;
+        }
+        // Otherwise it would scroll back to the top.
+        if diff.texts != found.texts || diff.at != found.at {
+            diff.state = DiffState::new(found.file.into_iter().collect());
+            diff.state.set_mode(mode);
+            diff.texts = found.texts;
+        }
+        diff.at = found.at;
+        diff.note = found.note;
+        let which = match found.at {
+            At::Unstaged => "changes".to_owned(),
+            At::Staged => "staged".to_owned(),
+            At::Commit(index) => found.history[index].id.chars().take(8).collect(),
+        };
+        diff.history = Some(found.history);
+        let name = diff.path.file_name().unwrap_or_default().to_string_lossy();
+        let new = format!("{name} ({which})");
+        if let Some(Viewer::Changes { title, .. }) =
+            self.doc_mut(found.id).and_then(|doc| doc.viewer.as_mut())
+        {
+            *title = new;
         }
     }
 
-    /// Compares two texts in a tab.
-    fn show_changes(&mut self, title: String, path: PathBuf, [old, new]: [String; 2], tx: &mut Tx) {
-        if old == new {
-            self.notice = Some("Nothing has changed".into());
-            return;
+    /// Reads the changes again that are not committed.
+    pub fn reload_diffs(&mut self) {
+        let open = self.diffs.open.iter_mut();
+        let stale = open.filter_map(|(id, diff)| {
+            // There may be new commits, and what is shown can be in another place then.
+            let start = match (diff.at, &diff.history) {
+                (At::Unstaged, _) => Start::Unstaged,
+                (At::Staged, _) => Start::Staged,
+                (At::Commit(index), Some(history)) => Start::Commit(history[index].clone()),
+                _ => return None,
+            };
+            // The first answer has not come yet.
+            diff.history.take()?;
+            Some((*id, start))
+        });
+        for (id, start) in stale.collect::<Vec<_>>() {
+            self.load_diff(id, start);
         }
-        if old.len().max(new.len()) > MAX_BYTES {
-            self.notice = Some("The file is too large to compare".into());
-            return;
+    }
+
+    /// The versions in the active tab.
+    #[cfg(test)]
+    pub fn shown_texts(&self) -> Option<&[String; 2]> {
+        let diff = self.diffs.open.get(&self.active?)?;
+        diff.history.as_ref().map(|_| &diff.texts)
+    }
+
+    pub fn can_step_change(&self, older: bool) -> bool {
+        self.stepped(older).is_some()
+    }
+
+    fn stepped(&self, older: bool) -> Option<At> {
+        let diff = self.diffs.open.get(&self.active?)?;
+        if older {
+            diff.at.older(diff.history.as_deref()?)
+        } else {
+            diff.at.newer()
         }
-        let shown = self.root.as_deref();
-        let shown = shown.and_then(|root| path.strip_prefix(root).ok());
-        let shown = shown.unwrap_or(&path).display().to_string();
-        let mut state = DiffState::new(vec![FileDiff::from_texts(shown, &old, &new)]);
-        state.set_mode(DiffMode::Split);
-        let is_same = |viewer: &Viewer| matches!(viewer, Viewer::Changes { title: t, path: p } if (t, p) == (&title, &path));
-        let mut docs = self.docs.iter();
-        let open = docs.find(|doc| doc.viewer.as_ref().is_some_and(is_same));
-        let id = match open.map(|doc| doc.id) {
-            Some(id) => id,
-            None => self.add_page(Viewer::Changes { title, path }),
+    }
+
+    /// Shows the change before the one in the active tab, or the one after it.
+    pub fn step_change(&mut self, older: bool) {
+        let (Some(at), Some(id)) = (self.stepped(older), self.active) else {
+            return;
         };
-        self.diffs.open.insert(id, state);
-        self.select(id, tx);
+        self.show_change(id, at);
+    }
+
+    fn show_change(&mut self, id: DocId, at: At) {
+        let history = self
+            .diffs
+            .open
+            .get(&id)
+            .and_then(|diff| diff.history.as_ref());
+        let start = match (at, history) {
+            (At::Commit(index), Some(history)) => Start::Commit(history[index].clone()),
+            (At::Staged, _) => Start::Staged,
+            _ => Start::Unstaged,
+        };
+        self.load_diff(id, start);
+    }
+
+    fn compare_with_current(&mut self, id: DocId, on: bool) {
+        if let Some(diff) = self.diffs.open.get_mut(&id) {
+            diff.with_current = on;
+            let at = diff.at;
+            self.show_change(id, at);
+        }
+    }
+
+    fn unify_diffs(&mut self, unified: bool) {
+        self.diffs.unified = unified;
+        let mode = self.diffs.mode();
+        for diff in self.diffs.open.values_mut() {
+            diff.state.set_mode(mode);
+        }
     }
 
     /// Asks git who wrote the lines of the active document, if that is shown.
@@ -199,14 +464,126 @@ impl App {
     }
 }
 
+impl Diffs {
+    fn mode(&self) -> DiffMode {
+        if self.unified {
+            DiffMode::Unified
+        } else {
+            DiffMode::Split
+        }
+    }
+}
+
 pub fn view(app: &App, id: DocId, height: f32, k: &Kit) -> El {
-    let diff = DiffView::new(
-        move |app: &App| app.diffs.open.get(&id).unwrap_or(&app.diffs.none),
+    let Some(diff) = app.diffs.open.get(&id) else {
+        return col();
+    };
+    let small = |label: String| text(label).font(k.ty.small).color(k.c.text_muted);
+    let step = |older: bool, command: Command, glyph| {
+        IconButton::new(glyph)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label(format!("{} ({})", command.title(), shortcut(command)))
+            .disabled(!app.can_step_change(older))
+            .on_press(move |app: &mut App, _: &mut Tx| app.step_change(older))
+            .build(k)
+            .key(if older {
+                "change-older"
+            } else {
+                "change-newer"
+            })
+    };
+    let count = diff.history.as_ref().map_or(0, |history| history.len());
+    let commit = match (diff.at, &diff.history) {
+        (At::Commit(index), Some(history)) => history.get(index).map(|commit| (index, commit)),
+        _ => None,
+    };
+    let (what, about) = match (commit, diff.at) {
+        (Some((index, commit)), _) => (
+            commit.title.clone(),
+            format!(
+                "{}, {} · {} of {count}",
+                commit.author,
+                commit.date,
+                index + 1
+            ),
+        ),
+        (None, At::Staged) => ("Staged changes".into(), String::new()),
+        (None, _) => ("Changes that are not staged".into(), String::new()),
+    };
+    let choice = |labels: [&'static str; 2], on: bool, name: &'static str| {
+        let at = usize::from(on);
+        SegmentedControl::new(&labels, Some(at))
+            .segment_active_fill(at, k.c.layer_04)
+            .label(name)
+            .fit()
+            .flat()
+    };
+    let with = commit.is_some().then(|| {
+        choice(
+            ["Version Before", "File Now"],
+            diff.with_current,
+            "Compare with",
+        )
+        .on_pick(move |app: &mut App, at, _| app.compare_with_current(id, at == 1))
+        .build(k)
+        .key("change-with")
+    });
+    let mode = choice(["Split", "Unified"], app.diffs.unified, "Columns")
+        .on_pick(|app: &mut App, at, _| app.unify_diffs(at == 1))
+        .build(k)
+        .key("change-mode");
+    let path = diff.path.clone();
+    let open = IconButton::new(&scm::OPEN)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label("Open File")
+        .on_press(move |app: &mut App, _: &mut Tx| app.open_file(path.clone(), None))
+        .build(k)
+        .key("change-open");
+    let bar = row()
+        .key("change-bar")
+        .w_full()
+        .h(BAR)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .fill(k.c.page)
+        .child(step(true, Command::OlderChange, &OLDER))
+        .child(step(false, Command::NewerChange, &NEWER))
+        .child(small(what).color(k.c.text_base).truncate().min_w(0.0))
+        .child(small(about).color(k.c.text_faint).truncate().min_w(0.0))
+        .child(el().grow(1.0))
+        .children(with)
+        .child(mode)
+        .child(open);
+    let page = col()
+        .w_full()
+        .h(height)
+        .child(bar)
+        .child(el().w_full().h(1.0).fill(k.c.border_base));
+    if diff.history.is_none() && diff.state.files().is_empty() {
+        return page;
+    }
+    if let Some(note) = diff.note {
+        let note = small(note.into()).color(k.c.text_faint);
+        return page.child(col().w_full().grow(1.0).center().child(note));
+    }
+    let view = DiffView::new(
+        move |app: &App| match app.diffs.open.get(&id) {
+            Some(diff) => &diff.state,
+            None => &app.diffs.none,
+        },
         move |app: &mut App| match app.diffs.open.get_mut(&id) {
-            Some(state) => state,
+            Some(diff) => &mut diff.state,
             None => &mut app.diffs.none,
         },
     );
-    let diff = diff.key(format!("changes-{id}")).scroll_bar(true);
-    col().w_full().h(height).child(diff.build(app, k))
+    let view = view.key(format!("changes-{id}")).scroll_bar(true);
+    page.child(
+        col()
+            .w_full()
+            .h(height - BAR - 1.0)
+            .child(view.build(app, k)),
+    )
 }

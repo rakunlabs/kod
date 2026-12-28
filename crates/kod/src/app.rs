@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use kod_core::command::Command;
 use kod_core::file::{self, Format, LoadError, Loaded, SaveError, Stamp};
+use kod_core::git::graph::{Details, Node};
+use kod_core::git::repo::Branch;
 use kod_core::git::{Author, Change, Commit, Status};
+use kod_core::runnable::Found;
 use kod_core::search::{Matches, Replacement};
 use kod_core::text::toggle_comment;
 use kod_core::workspace::{self, Listing};
@@ -27,8 +30,9 @@ use crate::debug::{Debug, Prepared, SessionId};
 use crate::files::{Changes, Files, TREE};
 use crate::find::{self, Find};
 use crate::git::{Base, Git};
+use crate::graph::Graph;
 use crate::guides::Outline;
-use crate::history::{Authors, Diffs};
+use crate::history::{Authors, Compared, Diffs};
 use crate::lines::Steps;
 use crate::lint::{Linters, Report};
 use crate::long::LongLines;
@@ -42,6 +46,7 @@ use crate::peek::Peek;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::places::Places;
 use crate::runs::{Job, Runnables};
+use crate::scm::{Scm, Side};
 use crate::settings::{Appearance, AutoSave, Config, SettingsPage};
 use crate::status::{StatusMenus, Zoom};
 use crate::tabs::ContextMenu;
@@ -51,6 +56,9 @@ use crate::viewer::{self, Page, Pictures, Preview, Viewer};
 
 pub type DocId = u64;
 
+/// From this size on, what is found in a text waits until typing pauses.
+const LARGE: usize = 64 * 1024;
+const REST: Duration = Duration::from_millis(150);
 const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
 
 /// A place in a file that may not be open yet.
@@ -116,6 +124,8 @@ pub struct Doc {
     pub long: LongLines,
     pub symbols: Symbols,
     pub authors: Authors,
+    /// The text for which a wait was started, and the last one that stayed the same during it.
+    pub rest: (Option<u64>, Option<u64>),
     pub runs: Runnables,
     /// For a file such as CSV.
     pub columns: Option<Columns>,
@@ -146,6 +156,7 @@ impl Doc {
         match &self.viewer {
             Some(Viewer::Settings) => return "Settings".into(),
             Some(Viewer::Changes { title, .. }) => return title.clone(),
+            Some(Viewer::Graph) => return "Git Graph".into(),
             _ => {}
         }
         match self.path.as_deref().and_then(Path::file_name) {
@@ -163,6 +174,16 @@ impl Doc {
     pub fn has_debugger(&self) -> bool {
         let language = self.language.as_ref();
         self.viewer.is_none() && language.is_some_and(|language| language.debugger.is_some())
+    }
+
+    /// Looking through all of it for each letter that is typed would slow typing down.
+    pub fn is_large(&self) -> bool {
+        self.edit.text.len() > LARGE
+    }
+
+    /// Whether typing has paused, for a large text.
+    pub fn has_rested(&self) -> bool {
+        !self.is_large() || self.rest.1 == Some(self.edit.content_revision())
     }
 
     pub fn is_saving(&self) -> bool {
@@ -209,6 +230,8 @@ pub enum Prompt {
     Move,
     /// Whether to do [`Find::plan`].
     Replace,
+    /// Whether to lose the changes of [`Scm::asked`].
+    Discard,
     /// The file changed on disk since it was opened.
     Overwrite(DocId),
     /// Whether [`Trust::asking`] may run code.
@@ -264,6 +287,41 @@ pub enum Message {
         index: usize,
         page: Page,
     },
+    /// Nothing was typed for a while.
+    Rested {
+        id: DocId,
+        revision: u64,
+    },
+    /// The changes of a large text.
+    Marked {
+        id: DocId,
+        revision: u64,
+        changes: Vec<Change>,
+    },
+    RunsFound {
+        id: DocId,
+        revision: u64,
+        found: Vec<Found>,
+    },
+    /// A job of git has ended.
+    GitDone(Result<(), String>),
+    /// A file that git may have changed.
+    Reread {
+        id: DocId,
+        result: Result<Loaded, LoadError>,
+    },
+    /// What the last commit says.
+    LastCommit(Option<String>),
+    Branches(Vec<Branch>),
+    Graph {
+        count: usize,
+        nodes: Option<Vec<Node>>,
+    },
+    CommitDetails {
+        id: String,
+        details: Option<Details>,
+    },
+    Compared(Compared),
     GitStatus {
         root: PathBuf,
         status: Option<Status>,
@@ -310,12 +368,6 @@ pub enum Message {
     History {
         path: PathBuf,
         commits: Option<Vec<Commit>>,
-    },
-    /// A file before and after a commit.
-    Versions {
-        path: PathBuf,
-        commit: Commit,
-        texts: Option<[String; 2]>,
     },
     Authors {
         id: DocId,
@@ -378,6 +430,8 @@ pub struct App {
     pub lsp: Lsp,
     pub linters: Linters,
     pub git: Git,
+    pub scm: Scm,
+    pub graph: Graph,
     pub pictures: Option<Rc<Pictures>>,
     /// Counts folder searches, so that an outdated one can tell and stop.
     pub search_generation: Arc<AtomicU64>,
@@ -447,6 +501,8 @@ impl App {
             lsp: Lsp::default(),
             linters: Linters::default(),
             git: Git::default(),
+            scm: Scm::default(),
+            graph: Graph::default(),
             pictures: None,
             search_generation: Arc::default(),
             languages,
@@ -573,11 +629,28 @@ impl App {
                     found,
                 } => self.show_places(doc, what, show, found, tx),
                 Message::History { path, commits } => self.history_came(path, commits, tx),
-                Message::Versions {
-                    path,
-                    commit,
-                    texts,
-                } => self.versions_came(path, &commit, texts, tx),
+                Message::Compared(found) => self.compared(found),
+                Message::Rested { id, revision } => {
+                    if let Some(doc) = self.doc_mut(id) {
+                        doc.rest.1 = Some(revision);
+                    }
+                }
+                Message::Marked {
+                    id,
+                    revision,
+                    changes,
+                } => self.marked(id, revision, changes),
+                Message::RunsFound {
+                    id,
+                    revision,
+                    found,
+                } => self.runs_found(id, revision, found),
+                Message::GitDone(result) => self.git_done(result),
+                Message::Reread { id, result } => self.reread(id, result),
+                Message::LastCommit(message) => self.last_message_came(message),
+                Message::Branches(branches) => self.branches_came(branches, tx),
+                Message::Graph { count, nodes } => self.graph_came(count, nodes),
+                Message::CommitDetails { id, details } => self.details_came(&id, details),
                 Message::Authors { id, lines } => self.authors_came(id, lines),
                 Message::WebPage { url, copy } => self.web_page_found(url, copy, tx),
                 Message::FilesChanged {
@@ -609,6 +682,7 @@ impl App {
         changed |= self.sync_typing();
         changed |= self.sync_find();
         changed |= self.sync_peek();
+        self.sync_rest();
         changed |= self.sync_debug();
         changed |= self.sync_runs();
         changed |= self.sync_job(tx);
@@ -714,6 +788,12 @@ impl App {
             Rename => self.server_can(|server| server.rename),
             Format => self.server_can(|server| server.formatting),
             FixProblem | Refactor | SourceAction => self.server_can(|server| server.actions),
+            OlderChange => self.can_step_change(true),
+            NewerChange => self.can_step_change(false),
+            StageChange | DiscardChange => self.can_use_git(),
+            StageFile | UnstageFile | StageAll | UnstageAll | Commit | GitFetch | GitPull
+            | GitPush | SwitchBranch | NewBranch => self.can_run_scm(command),
+            ShowGit | ShowFiles | GitGraph => self.root.is_some(),
             OpenChanges | FileHistory | OpenOnWeb | CopyWebLink => self.can_use_git(),
             command if What::of(command).is_some() => {
                 What::of(command).is_some_and(|(what, _)| self.can_find_places(what))
@@ -849,6 +929,29 @@ impl App {
             Command::SourceAction => self.find_actions(SOURCE_ACTIONS),
             Command::RunHere => self.run_at_caret(false, tx),
             Command::DebugHere => self.run_at_caret(true, tx),
+            Command::OlderChange => self.step_change(true),
+            Command::NewerChange => self.step_change(false),
+            Command::StageChange => self.change_here(false),
+            Command::DiscardChange => self.change_here(true),
+            Command::StageFile
+            | Command::UnstageFile
+            | Command::StageAll
+            | Command::UnstageAll
+            | Command::Commit
+            | Command::GitFetch
+            | Command::GitPull
+            | Command::GitPush
+            | Command::SwitchBranch
+            | Command::NewBranch => {
+                if self.can_run_scm(command) {
+                    self.run_scm(command, tx);
+                } else {
+                    self.notice = Some("There is nothing for git to do here".into());
+                }
+            }
+            Command::ShowGit => self.show_side(Side::Git, tx),
+            Command::ShowFiles => self.show_side(Side::Files, tx),
+            Command::GitGraph => self.open_graph(tx),
             Command::OpenChanges
             | Command::FileHistory
             | Command::OpenOnWeb
@@ -915,6 +1018,12 @@ impl App {
         self.root = Some(root);
         self.git.files = Rc::default();
         self.git.head.clear();
+        self.git.repo = None;
+        self.git.known = false;
+        let side = self.scm.side;
+        self.scm = Scm::default();
+        self.scm.side = side;
+        self.graph = Graph::default();
         self.stop_idle_servers();
         self.refresh_files();
     }
@@ -1097,6 +1206,7 @@ impl App {
             long: LongLines::default(),
             symbols: Symbols::default(),
             authors: Authors::default(),
+            rest: (None, None),
             runs: Runnables::default(),
             columns: None,
             auto_saving: None,
@@ -1209,7 +1319,7 @@ impl App {
         }
     }
 
-    fn reloaded(&mut self, id: DocId, result: Result<Loaded, LoadError>) {
+    pub fn reloaded(&mut self, id: DocId, result: Result<Loaded, LoadError>) {
         let Some(doc) = self.doc_mut(id) else { return };
         match result {
             Ok(loaded) => {
@@ -1560,6 +1670,25 @@ impl App {
         }
     }
 
+    /// Waits for typing in a large text to pause.
+    fn sync_rest(&mut self) {
+        let Some(doc) = self.active.and_then(|id| self.doc_mut(id)) else {
+            return;
+        };
+        let revision = doc.edit.content_revision();
+        if doc.is_large() && doc.rest.0 != Some(revision) {
+            // The first look at a file doesn't have to wait.
+            let delay = if doc.rest.0.is_none() {
+                Duration::ZERO
+            } else {
+                REST
+            };
+            doc.rest.0 = Some(revision);
+            let id = doc.id;
+            self.spawn_after(delay, move || Message::Rested { id, revision });
+        }
+    }
+
     fn schedule_auto_save(&mut self) {
         if self.config.settings.auto_save != AutoSave::Delay {
             return;
@@ -1663,6 +1792,7 @@ impl App {
             Some(Prompt::Quit) => tx.cancel_quit(),
             Some(Prompt::CloseTabs) => self.closing.clear(),
             Some(Prompt::Replace) => self.find.plan.clear(),
+            Some(Prompt::Discard) => self.scm.asked.clear(),
             Some(Prompt::Trust) => self.answer_trust(false, tx),
             _ => {}
         }
@@ -1682,6 +1812,7 @@ impl App {
             Some(Prompt::Delete { permanent }) => self.delete_asked(permanent, tx),
             Some(Prompt::Move) => self.move_asked(),
             Some(Prompt::Replace) => self.replace_planned_files(tx),
+            Some(Prompt::Discard) => self.discard_asked(),
             Some(Prompt::Overwrite(id)) => {
                 if let Some(path) = self.doc(id).and_then(|doc| doc.path.clone()) {
                     self.write(id, path, true);
@@ -1702,7 +1833,7 @@ impl App {
                 }
             }
             Some(Prompt::Quit) => tx.quit(),
-            Some(Prompt::Delete { .. } | Prompt::Move | Prompt::Replace) => {}
+            Some(Prompt::Delete { .. } | Prompt::Move | Prompt::Replace | Prompt::Discard) => {}
             Some(Prompt::Overwrite(id)) => self.reload(id),
             Some(Prompt::Trust) => self.answer_trust(false, tx),
             None => {}

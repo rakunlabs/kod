@@ -74,6 +74,12 @@ const GO: Entries = &[
     Some(Command::NextProblem),
 ];
 
+const TERMINAL: Entries = &[
+    Some(Command::NewTerminal),
+    Some(Command::ToggleTerminal),
+    Some(Command::CloseTerminal),
+];
+
 pub fn items(enabled: impl Fn(Command) -> bool) -> Vec<MenuItem<App>> {
     let own = !cfg!(target_os = "macos");
     let menus = [
@@ -83,6 +89,7 @@ pub fn items(enabled: impl Fn(Command) -> bool) -> Vec<MenuItem<App>> {
         ("Edit", 'e', true, EDIT),
         ("View", 'v', true, VIEW),
         ("Go", 'g', true, GO),
+        ("Terminal", 't', true, TERMINAL),
     ];
     let mut items = Vec::new();
     for (menu, key, _, entries) in menus.into_iter().filter(|(_, _, shown, _)| *shown) {

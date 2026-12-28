@@ -216,7 +216,7 @@ impl Minimap {
     }
 }
 
-fn bytes(color: Color, opacity: f32) -> [u8; 4] {
+pub fn bytes(color: Color, opacity: f32) -> [u8; 4] {
     let color = color.alpha(color.a * opacity).hex();
     let value = u32::from_str_radix(color.trim_start_matches('#'), 16);
     value.unwrap_or_default().to_be_bytes()

@@ -28,6 +28,7 @@ use crate::minimap::Minimap;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::settings::{Appearance, AutoSave, Config};
 use crate::status::{StatusMenus, Zoom};
+use crate::terminal::{TerminalId, Terminals};
 use crate::trust::Trust;
 use crate::viewer::{self, Page, Pictures, Preview, Viewer};
 
@@ -183,6 +184,12 @@ pub enum Message {
         path: PathBuf,
         text: Option<String>,
     },
+    Terminal {
+        id: TerminalId,
+        event: alacritty_terminal::event::Event,
+    },
+    /// A command in a terminal had some time to run.
+    CommandRan,
     AutoSave {
         id: DocId,
         version: (u64, Format),
@@ -211,6 +218,7 @@ pub struct App {
     /// What is kept for the next start.
     pub state_file: Option<PathBuf>,
     pub trust: Trust,
+    pub terminals: Terminals,
     pub config: Config,
     pub notice: Option<String>,
     pub prompt: Option<Prompt>,
@@ -262,6 +270,7 @@ impl App {
             zoom: Zoom::default(),
             state_file: None,
             trust: Trust::default(),
+            terminals: Terminals::default(),
             config: Config::default(),
             notice: errors
                 .first()
@@ -370,6 +379,8 @@ impl App {
                 Message::PageDrawn { id, index, page } => self.page_drawn(id, index, page),
                 Message::GitStatus { root, status } => self.git_status(root, status),
                 Message::GitBase { id, path, text } => self.git_base(id, path, text),
+                Message::Terminal { id, event } => self.on_terminal(id, event, tx),
+                Message::CommandRan => self.refresh_files(),
                 Message::AutoSave { id, version } => self.auto_save(id, version, tx),
                 Message::FontChecked { font, installed } => {
                     if !installed {
@@ -381,6 +392,7 @@ impl App {
         }
         changed |= self.sync_trust();
         self.sync_servers();
+        self.sync_terminals();
         changed |= self.check_menu();
         changed |= self.sync_find();
         changed |= self.sync_changes();
@@ -408,6 +420,10 @@ impl App {
                 Some(_) => true,
                 None => self.picker_key(event, tx),
             };
+        }
+        let menus = self.menu.is_open() || self.status_menus.is_open();
+        if self.terminals.focused && !menus {
+            return self.terminal_key(event, command, tx);
         }
         if let Some(command) = command {
             self.menu.close();
@@ -439,6 +455,7 @@ impl App {
         use Command::*;
         match command {
             CloseTab | NextTab | PreviousTab => self.active.is_some(),
+            CloseTerminal => self.terminals.active().is_some(),
             TrustFolder => self.restricted().is_some(),
             TogglePreview => self.active_doc().is_some_and(viewer::has_preview),
             Save | SaveAs | Undo | Redo | Cut | Copy | Paste | SelectAll | Find | FindNext
@@ -561,6 +578,9 @@ impl App {
                 self.change_setting("appearance", next);
             }
             Command::ToggleMinimap => self.change_setting("minimap", !self.config.minimap),
+            Command::ToggleTerminal => self.toggle_terminal(tx),
+            Command::NewTerminal => self.new_terminal(tx),
+            Command::CloseTerminal => self.close_active_terminal(tx),
             Command::TogglePreview => self.toggle_preview(),
             Command::ZoomIn => self.step_zoom(1),
             Command::ZoomOut => self.step_zoom(-1),
@@ -588,7 +608,7 @@ impl App {
         self.refresh_files();
     }
 
-    fn refresh_files(&mut self) {
+    pub fn refresh_files(&mut self) {
         if let Some(root) = self.root.clone() {
             self.spawn(move || Message::Listed {
                 listing: workspace::list(&root),

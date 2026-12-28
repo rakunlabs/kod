@@ -899,3 +899,38 @@ fn asks_before_running_code_from_a_folder() {
     assert!(!rt.state.is_trusted(&folder.join("../other")));
     assert!(!rt.state.is_trusted(dir.path()));
 }
+
+#[cfg(unix)]
+#[test]
+fn runs_commands_in_a_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = open(&[dir.path()]);
+    wait(&mut rt, "the folder", |app| app.root.is_some());
+    press(
+        &mut rt,
+        Key::Text("`".into()),
+        Mods {
+            ctrl: true,
+            ..Mods::NONE
+        },
+    );
+    wait(&mut rt, "the terminal", |app| app.terminals.focused);
+    type_text(&mut rt, "printf '%s-%s\\n' four two; touch made");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    let shows = |app: &App, text: &str| {
+        let screen = app.terminals.active().map(|terminal| terminal.screen());
+        screen.is_some_and(|screen| screen.contains(text))
+    };
+    wait(&mut rt, "the output", |app| shows(app, "four-two"));
+    wait(&mut rt, "the new file", |app| app.files.contains("made"));
+
+    command(&mut rt, 'j');
+    assert!(!rt.state.terminals.open);
+    command(&mut rt, 'j');
+    wait(&mut rt, "the terminal", |app| app.terminals.focused);
+    assert!(shows(&rt.state, "four-two"));
+    type_text(&mut rt, "exit");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    wait(&mut rt, "the end", |app| app.terminals.active().is_none());
+    assert!(!rt.state.terminals.open && !rt.state.terminals.focused);
+}

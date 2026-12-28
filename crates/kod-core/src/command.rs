@@ -81,6 +81,9 @@ commands! {
     SwitchAppearance, "view.appearance", "Switch Light and Dark", [];
     ToggleMinimap, "view.toggle_minimap", "Toggle Minimap", [];
     TogglePreview, "view.toggle_preview", "Toggle Preview", ["mod+shift+v"];
+    ToggleTerminal, "terminal.toggle", "Toggle Terminal", ["ctrl+`", "mod+j"];
+    NewTerminal, "terminal.new", "New Terminal", ["ctrl+shift+`"];
+    CloseTerminal, "terminal.close", "Close Terminal", [];
     ZoomIn, "view.zoom_in", "Zoom In", ["mod+=", "mod+plus"];
     ZoomOut, "view.zoom_out", "Zoom Out", ["mod+-"];
     ResetZoom, "view.reset_zoom", "Reset Zoom", ["mod+0"];

@@ -8,7 +8,7 @@ A code editor written in Rust, drawn on the GPU with [Rune](https://github.com/a
 
 ![The file tree next to a Rust file](docs/editor.png)
 
-kod is at an early stage. It edits files with syntax highlighting and multiple cursors, searches files and folders, and uses language servers for completions, problems and definitions. It marks what changed since the last git commit. A terminal is still to come.
+kod is at an early stage. It edits files with syntax highlighting and multiple cursors, searches files and folders, and uses language servers for completions, problems and definitions. It marks what changed since the last git commit, and has a terminal.
 
 ## Install
 
@@ -60,6 +60,8 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Ctrl+wheel` | Zoom |
 | `F5` | Refresh the file tree |
 | `Ctrl+Shift+V` | Show or hide the preview of a Markdown or SVG file |
+| `` Ctrl+` `` `Ctrl+J` | Show, go to or hide the terminal |
+| `` Ctrl+Shift+` `` | New terminal |
 | `Ctrl+,` | Open the settings |
 
 Click the zoom, the indentation or the line endings in the status bar to change them. The zoom is kept for the next time. The other two are for the open file only: new lines follow the indentation you choose, and converting the lines already there is a separate choice in the same menu.
@@ -69,6 +71,12 @@ The tree and the searches leave out what `.gitignore` excludes. Searches ignore 
 ### Images, PDF and Markdown
 
 kod shows images (PNG, JPEG, GIF, WebP, BMP, ICO) and PDF files in a tab. `Ctrl+Shift+V` opens a preview next to a Markdown or SVG file, which follows what you type. The Markdown preview shows images from your disk but doesn't download any from the web.
+
+### Terminal
+
+The terminal opens under the editor, in the open folder. It runs your shell, or PowerShell on Windows. For a folder in WSL, it runs your shell inside WSL.
+
+While you type in the terminal, most shortcuts go to the program in it. `Ctrl+Shift+C` copies and `Ctrl+Shift+V` pastes (`Cmd+C` and `Cmd+V` on macOS). `Shift+PageUp` scrolls back. If a program uses the mouse, hold `Shift` to select text.
 
 ### Settings
 
@@ -123,7 +131,7 @@ The status bar shows the server's name. If it is yellow, the server isn't runnin
 
 For files in WSL, the servers run inside WSL, so install them there.
 
-Some servers run code from the project, such as build scripts. So kod asks whether you trust a folder before it runs servers or git there. If you say no, you can still read and edit the files, and `Restricted` in the status bar lets you change your mind. Trusting a folder includes everything in it. To stop trusting one, remove it from `state.json` next to the settings file.
+Some servers run code from the project, such as build scripts. So kod asks whether you trust a folder before it runs servers, git or a terminal there. If you say no, you can still read and edit the files, and `Restricted` in the status bar lets you change your mind. Trusting a folder includes everything in it. To stop trusting one, remove it from `state.json` next to the settings file.
 
 ## Develop
 

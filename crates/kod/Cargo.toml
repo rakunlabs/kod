@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+alacritty_terminal = { workspace = true }
 hayro = { workspace = true }
 kod-core = { workspace = true }
 kod-lang = { workspace = true }

@@ -26,6 +26,7 @@ use crate::minimap;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::settings::Appearance;
 use crate::status;
+use crate::terminal;
 use crate::theme;
 use crate::viewer;
 
@@ -52,17 +53,15 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let mut layer = Vec::new();
 
     let mut main = col().key("main").w_full().h_full().fill(k.c.page);
+    let syntax = theme.syntax(dark, &k);
     main = match app.active_doc() {
-        Some(doc) => main.child(tabs(app, cx, &k, &mut layer)).child(editor(
-            app,
-            doc,
-            theme.syntax(dark, &k),
-            cx,
-            &k,
-            &mut layer,
-        )),
+        Some(doc) => main
+            .child(tabs(app, cx, &k, &mut layer))
+            .child(editor(app, doc, syntax, cx, &k, &mut layer)),
         None => main.child(welcome(&k)),
     };
+    let room = cx.layout_size("main").map_or(600.0, |size| size[1]);
+    main = main.children(terminal::panel(app, &syntax, room, cx, &k));
 
     let mut body = SplitView::new(main)
         .titlebar(false)

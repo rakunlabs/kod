@@ -49,8 +49,8 @@ jobs:
           out="target/$TARGET/release"
           case "$NAME" in
             windows-*)
-              cp "$out/kod.exe" LICENSE README.md assets/fonts/OpenMono-OFL.txt dist
-              (cd dist && 7z a "kod-$NAME.zip" kod.exe LICENSE README.md OpenMono-OFL.txt && rm kod.exe LICENSE README.md OpenMono-OFL.txt)
+              cp "$out/kod.exe" scripts/kod LICENSE README.md assets/fonts/OpenMono-OFL.txt dist
+              (cd dist && 7z a "kod-$NAME.zip" kod.exe kod LICENSE README.md OpenMono-OFL.txt && rm kod.exe kod LICENSE README.md OpenMono-OFL.txt)
               ;;
             *) tar -czf "dist/kod-$NAME.tar.gz" -C "$out" kod -C "$PWD" LICENSE README.md -C assets/fonts OpenMono-OFL.txt ;;
           esac

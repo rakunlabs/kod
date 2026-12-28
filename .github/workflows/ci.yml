@@ -21,7 +21,7 @@ jobs:
       - run: rustup default stable
       - run: rustup target add aarch64-apple-darwin x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
-      - run: shellcheck install.sh
+      - run: shellcheck install.sh scripts/*
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Checks the code for the other systems without waiting for their runners.

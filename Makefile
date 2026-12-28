@@ -4,7 +4,7 @@ WINDOWS_TARGET := x86_64-pc-windows-msvc
 
 .PHONY: help
 help: ## Show the commands
-	@awk -F ':.*## ' '/^[a-z-]+:.*## / { printf "  %-14s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+	@awk -F ':.*## ' '/^[a-z-]+:.*## / { printf "  %-16s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
 .PHONY: run
 run: ## Run kod in this folder
@@ -23,6 +23,10 @@ build-windows: ## Build dist/kod.exe for Windows, from Linux or WSL
 	cargo xwin build --release --locked --package kod --target $(WINDOWS_TARGET)
 	mkdir -p dist
 	cp target/$(WINDOWS_TARGET)/release/kod.exe dist/kod.exe
+
+.PHONY: install-windows
+install-windows: build-windows ## Install kod.exe, and the command kod for WSL
+	scripts/install-windows.sh
 
 .PHONY: test
 test: ## Run the tests

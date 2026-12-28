@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/rakunlabs/kod/main/install.sh | sh
 
 This downloads the [latest release](https://github.com/rakunlabs/kod/releases/latest), checks its SHA-256 checksum and puts `kod` in `~/.local/bin`. Set `KOD_INSTALL_DIR` to use another folder, or `KOD_VERSION` to choose a version.
 
-On Windows, download `kod-windows-x86_64.zip` from the [latest release](https://github.com/rakunlabs/kod/releases/latest) and put `kod.exe` in a folder in your `PATH`.
+On Windows, download `kod-windows-x86_64.zip` from the [latest release](https://github.com/rakunlabs/kod/releases/latest) and unpack it into a folder in your `PATH`.
 
 The Linux binaries need glibc 2.35 or newer.
 
@@ -103,13 +103,15 @@ In a git repository, bars next to the line numbers and in the minimap show which
 
 ### WSL
 
-Use `kod.exe` on Windows to edit files inside WSL. In a WSL terminal, go to the project and run:
+Use kod for Windows to edit files inside WSL. In a WSL terminal, go to the project and run:
 
 ```sh
-kod.exe .
+kod .
 ```
 
-Or pick the folder under `Linux` in the Open Folder dialog. The status bar shows which distribution you are in. Windows can't follow symbolic links inside WSL, so open the file a link points to instead.
+This opens the Windows window. `kod` is a small script next to `kod.exe`. WSL finds it if the folder with both is in your Windows `PATH`. Open a new terminal after changing the `PATH`, or run `wsl --shutdown` if that isn't enough. From this repository, `make install-windows` builds and installs both, without changing the Windows `PATH`.
+
+Or pick the folder under `Linux` in the Open Folder dialog. The status bar shows which distribution you are in. Windows can't follow symbolic links inside WSL. `kod` follows the ones you give it, but links in the file tree don't open.
 
 ## Languages
 
@@ -141,6 +143,7 @@ make test          # run the tests
 make lint          # check formatting and run clippy
 make build         # build dist/kod for this system
 make build-windows # build dist/kod.exe for Windows, from Linux or WSL
+make install-windows # build and install it, with the command kod for WSL
 ```
 
 `make build-windows` needs `cargo-xwin` (`cargo install --locked cargo-xwin`), LLVM and LLD. The first build downloads the Windows SDK.

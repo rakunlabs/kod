@@ -1,0 +1,19 @@
+#!/bin/sh
+# Opens kod.exe, which is next to this file, from a WSL terminal.
+set -eu
+
+exe="$(dirname "$(realpath "$0")")/kod.exe"
+
+# Git Bash and the like translate paths by themselves.
+if command -v wslpath >/dev/null 2>&1; then
+    for arg do
+        shift
+        case "$arg" in
+            -*) ;;
+            # Windows can't follow links inside WSL, so this does.
+            *) arg="$(wslpath -w "$(realpath -m -- "$arg")")" ;;
+        esac
+        set -- "$@" "$arg"
+    done
+fi
+exec "$exe" "$@"

@@ -370,7 +370,7 @@ impl App {
                 tx.open_file(options, |app: &mut App, answer, _| match answer {
                     Ok(Some(path)) => app.open_file(path, None),
                     Ok(None) => {}
-                    Err(e) => app.notice = Some(format!("Could not show the file dialog: {e:?}")),
+                    Err(e) => app.notice = Some(format!("Could not show the file dialog: {e}")),
                 });
             }
             Command::OpenFolder => {
@@ -378,7 +378,7 @@ impl App {
                 tx.open_folder(options, |app: &mut App, answer, _| match answer {
                     Ok(Some(path)) => app.open_folder(path),
                     Ok(None) => {}
-                    Err(e) => app.notice = Some(format!("Could not show the file dialog: {e:?}")),
+                    Err(e) => app.notice = Some(format!("Could not show the file dialog: {e}")),
                 });
             }
             Command::Save => {
@@ -795,7 +795,7 @@ impl App {
             Ok(Some(path)) => app.write(id, path, true),
             Ok(None) => app.save_failed(id),
             Err(e) => {
-                app.notice = Some(format!("Could not show the file dialog: {e:?}"));
+                app.notice = Some(format!("Could not show the file dialog: {e}"));
                 app.save_failed(id);
             }
         });

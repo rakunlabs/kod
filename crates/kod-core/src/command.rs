@@ -25,6 +25,11 @@ macro_rules! commands {
                     // Alt+Left moves by a word there.
                     Command::GoBack if cfg!(target_os = "macos") => &["ctrl+-"],
                     Command::GoForward if cfg!(target_os = "macos") => &["ctrl+shift+-"],
+                    Command::Replace if cfg!(target_os = "macos") => &["mod+alt+f"],
+                    // Alt types other letters there.
+                    Command::FindCase if cfg!(target_os = "macos") => &["mod+alt+c"],
+                    Command::FindWord if cfg!(target_os = "macos") => &["mod+alt+w"],
+                    Command::FindRegex if cfg!(target_os = "macos") => &["mod+alt+r"],
                     $(Command::$variant => &[$($key),*],)*
                 }
             }
@@ -34,6 +39,11 @@ macro_rules! commands {
             pub fn is_for_text(self) -> bool {
                 use Command::*;
                 matches!(self, SelectNext | SkipNext | SelectAllMatches | UndoSelection | AddCaretAbove | AddCaretBelow | CaretsAtLineEnds | SelectLine | GoToBracket | MoveLineUp | MoveLineDown | CopyLineUp | CopyLineDown | DeleteLine | InsertLineBelow | InsertLineAbove | JoinLines | IndentLines | OutdentLines | SortLines | SortLinesDown | RemoveDuplicateLines | TrimLineEnds | UpperCase | LowerCase | TitleCase)
+            }
+
+            /// Whether it only works while searching.
+            pub fn is_for_find(self) -> bool {
+                self.id().starts_with("find.")
             }
 
             /// Whether it is about running a program in a debugger.
@@ -100,6 +110,11 @@ commands! {
     Paste, "edit.paste", "Paste", [];
     SelectAll, "edit.select_all", "Select All", [];
     Find, "edit.find", "Find", ["mod+f"];
+    Replace, "edit.replace", "Replace", ["mod+h"];
+    FindCase, "find.case", "Match Case", ["alt+c"];
+    FindWord, "find.word", "Match Whole Word", ["alt+w"];
+    FindRegex, "find.regex", "Use Regular Expression", ["alt+r"];
+    ReplaceAll, "find.replace_all", "Replace All", ["mod+alt+enter"];
     FindNext, "edit.find_next", "Find Next", ["f3"];
     FindPrevious, "edit.find_previous", "Find Previous", ["shift+f3"];
     GoToLine, "edit.go_to_line", "Go to Line", ["ctrl+g"];

@@ -24,7 +24,7 @@ use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 
 use crate::debug::{Debug, Prepared, SessionId};
 use crate::files::{Changes, Files, TREE};
-use crate::find::Find;
+use crate::find::{self, Find};
 use crate::git::{Base, Git};
 use crate::lines::Steps;
 use crate::lint::{Linters, Report};
@@ -513,9 +513,14 @@ impl App {
         let command = found.map(|&(_, command)| command);
         if self.picker.is_some() {
             use Command::{GoToFile, GoToLine, SearchFolder, ShowCommands};
+            let searching = self.is_searching_folder();
             return match command {
                 Some(command @ (GoToFile | GoToLine | SearchFolder | ShowCommands)) => {
                     self.run(command, tx);
+                    true
+                }
+                Some(command) if searching && command.is_for_find() => {
+                    self.run_find(command, tx);
                     true
                 }
                 // The others act on what is behind the picker.
@@ -535,6 +540,8 @@ impl App {
         }
         let text_focused = self.active_doc().is_some_and(|doc| doc.edit.focused);
         let command = command.filter(|command| text_focused || !command.is_for_text());
+        let finding = self.find.open && tx.focus_within(find::PLACE);
+        let command = command.filter(|command| finding || !command.is_for_find());
         if let Some(command) = command {
             self.menu.close();
             self.status_menus.close();
@@ -569,6 +576,7 @@ impl App {
                 self.active_doc().is_some_and(|doc| doc.viewer.is_none())
             }
             command if command.is_for_debugger() => self.can_debug(command),
+            command if command.is_for_find() => self.find.open,
             command if command.is_for_files() => self.can_run_files(command),
             CloseTab | NextTab | PreviousTab => self.active.is_some(),
             CloseOtherTabs | CloseTabsRight | CloseTabsLeft | CloseSavedTabs | CloseAllTabs
@@ -580,8 +588,8 @@ impl App {
             CloseTerminal => self.terminals.active().is_some(),
             TrustFolder => self.restricted().is_some(),
             TogglePreview => self.active_doc().is_some_and(viewer::has_preview),
-            Save | SaveAs | Undo | Redo | Cut | Copy | Paste | SelectAll | Find | FindNext
-            | FindPrevious | GoToLine | Complete | ShowParameters | Format | Rename
+            Save | SaveAs | Undo | Redo | Cut | Copy | Paste | SelectAll | Find | Replace
+            | FindNext | FindPrevious | GoToLine | Complete | ShowParameters | Format | Rename
             | FixProblem | GoToDefinition | FindReferences | NextProblem | ToggleComment => {
                 self.active_doc().is_some_and(|doc| doc.viewer.is_none())
             }
@@ -679,6 +687,7 @@ impl App {
                 self.focus_editor(tx);
             }
             Command::Find => self.open_find(tx),
+            Command::Replace => self.open_replace(tx),
             Command::FindNext => self.step_find(true, tx),
             Command::FindPrevious => self.step_find(false, tx),
             Command::GoToLine => {
@@ -738,6 +747,7 @@ impl App {
             }
             Command::Quit => tx.request_quit(),
             _ if command.is_for_debugger() => self.run_debug(command, tx),
+            _ if command.is_for_find() => self.run_find(command, tx),
             _ if command.is_for_files() => self.run_files(command, tx),
             // The commands for the text itself.
             _ => self.run_lines(command, tx),
@@ -1470,6 +1480,8 @@ impl App {
 
 /// The key of an invisible mark at the caret, to scroll to.
 pub const CARET_KEY: &str = "caret-mark";
+/// The same at the start of the selection.
+pub const START_KEY: &str = "selection-mark";
 
 /// The bytes of a line without its line break. A line past the end gives the last one.
 fn line_bounds(edit: &TextEdit, line: usize) -> Range<usize> {

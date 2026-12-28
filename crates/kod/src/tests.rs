@@ -1528,3 +1528,50 @@ fn changes_files_in_the_tree() {
     wait(&mut rt, "the tree", |app| !app.files.contains("src/b.txt"));
     assert!(!root.join("src/b.txt").exists());
 }
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn replaces_what_it_finds() {
+    let (_dir, _path, mut rt) = open_file("let a = 1;\nlet b = 2;\nLet c = 3;\nend");
+    let text = |rt: &Runtime<App>| rt.state.docs[0].edit.text.clone();
+    let before = text(&rt);
+    command(&mut rt, 'h');
+    rt.settle_all();
+    type_text(&mut rt, r"let (\w)");
+    assert!(rt.state.find.matches.is_empty());
+    press(&mut rt, Key::Text("r".into()), Mods::ALT);
+    assert_eq!(rt.state.find.matches.len(), 3);
+    press(&mut rt, Key::Text("c".into()), Mods::ALT);
+    assert_eq!(rt.state.find.matches.len(), 2);
+    press(&mut rt, Key::Tab, Mods::NONE);
+    rt.settle_all();
+    type_text(&mut rt, "$1:");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    assert_eq!(text(&rt), "a: = 1;\nlet b = 2;\nLet c = 3;\nend");
+    assert_eq!(rt.state.docs[0].edit.selected(), "let b");
+    press(&mut rt, Key::Text("c".into()), Mods::ALT);
+    click(&mut rt, "replace-all");
+    assert_eq!(text(&rt), "a: = 1;\nb: = 2;\nc: = 3;\nend");
+    assert!(rt.state.docs[0].dirty);
+    // Each is one step to undo.
+    rt.update(|app, tx| app.run(kod_core::command::Command::Undo, tx));
+    rt.update(|app, tx| app.run(kod_core::command::Command::Undo, tx));
+    assert_eq!(text(&rt), before);
+}
+
+#[test]
+fn searches_the_folder_with_options() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "main domain\nMain\n").unwrap();
+    let mut rt = open(&[dir.path()]);
+    wait(&mut rt, "the tree", |app| app.files.contains("a.txt"));
+    rt.update(|app, tx| app.run(kod_core::command::Command::SearchFolder, tx));
+    rt.settle_all();
+    type_text(&mut rt, "main");
+    let count = |app: &App| app.picker.as_ref().map(|picker| picker.choices.len());
+    wait(&mut rt, "the matches", |app| count(app) == Some(3));
+    click(&mut rt, "find.word");
+    wait(&mut rt, "the words", |app| count(app) == Some(2));
+    click(&mut rt, "find.case");
+    wait(&mut rt, "the case", |app| count(app) == Some(1));
+}

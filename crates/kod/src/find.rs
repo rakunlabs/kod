@@ -2,19 +2,57 @@
 
 use std::ops::Range;
 
-use kod_core::search::Query;
-use rune::{TextEdit, Tx};
+use kod_core::command::Command;
+use kod_core::search::{Options, Query};
+use rune::{El, Icon, Key, KeyEvent, Mods, TextDecoration, TextEdit, Tx, col, row, text};
+use rune_kit::{
+    ControlSize, FindBar, FindBarAppearance, IconButton, IconButtonVariant, Kit, TextInput,
+};
 
-use crate::app::{App, DocId};
+use crate::app::{App, DocId, START_KEY, editor_key};
+use crate::view::shortcut;
+
+/// The key of what holds the find bar.
+pub const PLACE: &str = "find-place";
+const FIND_KEY: &str = "find";
+const REPLACE_KEY: &str = "replace";
+const WIDTH: f32 = 460.0;
+
+static REPLACE: Icon = Icon {
+    name: "kod-replace",
+    view: 16.0,
+    body: r#"<path d="M2.5 2.5H7.5V7.5H2.5ZM9 5H11.5V8M9.5 6.5L11.5 8.5L13.5 6.5M8.5 10.5H13.5V13.5H8.5Z" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,
+};
+static REPLACE_ALL: Icon = Icon {
+    name: "kod-replace-all",
+    view: 16.0,
+    body: r#"<path d="M1.5 1.5H5.5V5.5H1.5ZM1.5 8.5H5.5V12.5H1.5ZM7.5 3.5H11.5V7M9.5 5.5L11.5 7.5L13.5 5.5M9.5 9.5H14.5V14.5H9.5Z" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,
+};
+static CLOSED: Icon = Icon {
+    name: "kod-replace-closed",
+    view: 16.0,
+    body: r#"<path d="M6 4L10 8L6 12" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,
+};
+static OPEN: Icon = Icon {
+    name: "kod-replace-open",
+    view: 16.0,
+    body: r#"<path d="M4 6L8 10L12 6" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,
+};
 
 #[derive(Default)]
 pub struct Find {
     pub open: bool,
     pub query: TextEdit,
+    /// Also for searching the folder.
+    pub options: Options,
+    pub replacing: bool,
+    pub replacement: TextEdit,
+    /// The query is not a regular expression.
+    mistake: bool,
     /// Matches in the active document, up to date after [`App::sync_find`].
     pub matches: Vec<Range<usize>>,
     /// What `matches` was computed from.
-    source: Option<(DocId, u64, String)>,
+    source: Option<(DocId, u64, String, Options)>,
 }
 
 impl App {
@@ -27,7 +65,81 @@ impl App {
         let end = self.find.query.text.len();
         self.find.query.set_selection(0, end);
         self.find.open = true;
-        tx.focus_when_shown("find", false);
+        tx.focus_when_shown(FIND_KEY, false);
+    }
+
+    pub fn open_replace(&mut self, tx: &mut Tx) {
+        self.open_find(tx);
+        self.find.replacing = self.find.open;
+    }
+
+    pub fn run_find(&mut self, command: Command, tx: &mut Tx) {
+        let options = &mut self.find.options;
+        match command {
+            Command::FindCase => options.case = !options.case,
+            Command::FindWord => options.word = !options.word,
+            Command::FindRegex => options.regex = !options.regex,
+            Command::ReplaceAll => return self.replace_all(),
+            _ => return,
+        }
+        if self.is_searching_folder() {
+            self.update_picker();
+        } else {
+            self.find_typed(tx);
+        }
+    }
+
+    /// Replaces the selected match and goes to the next one. If none is selected, only goes there.
+    fn replace_one(&mut self, tx: &mut Tx) {
+        self.sync_find();
+        let Some(index) = self.current_match() else {
+            return self.step_find(true, tx);
+        };
+        let found = self.find.matches[index].clone();
+        let query = Query::new(&self.find.query.text, self.find.options);
+        let (Ok(Some(query)), Some(doc)) = (query, self.active_doc()) else {
+            return;
+        };
+        let with = &self.find.replacement.text;
+        let new = query.replacement(&doc.edit.text, &found, with);
+        let id = doc.id;
+        if let Some(doc) = self.doc_mut(id) {
+            doc.edit.insert(&new);
+            doc.changed();
+        }
+        self.sync_find();
+        let after = found.start + new.len() + usize::from(found.is_empty());
+        self.show_match_from(after, tx);
+    }
+
+    fn replace_all(&mut self) {
+        self.sync_find();
+        let query = Query::new(&self.find.query.text, self.find.options);
+        let (Ok(Some(query)), Some(doc)) = (query, self.active_doc()) else {
+            return;
+        };
+        let (id, old, focus) = (doc.id, &doc.edit.text, doc.edit.focus);
+        let (mut new, mut done, mut caret) = (String::with_capacity(old.len()), 0, None);
+        for found in &self.find.matches {
+            if caret.is_none() && focus < found.end {
+                caret = Some(new.len() + focus.min(found.start) - done);
+            }
+            new.push_str(&old[done..found.start]);
+            new.push_str(&query.replacement(old, found, &self.find.replacement.text));
+            done = found.end;
+        }
+        let caret = caret.unwrap_or(new.len() + focus - done);
+        new.push_str(&old[done..]);
+        if new == *old {
+            return;
+        }
+        if let Some(doc) = self.doc_mut(id) {
+            doc.edit.clear_extra_carets();
+            doc.edit.set_selection(0, doc.edit.text.len());
+            doc.edit.insert(&new);
+            doc.edit.set_caret(caret);
+            doc.changed();
+        }
     }
 
     pub fn close_find(&mut self, tx: &mut Tx) {
@@ -41,16 +153,20 @@ impl App {
             return self.find.source.take().is_some();
         };
         let (id, revision, query) = (doc.id, doc.edit.content_revision(), &self.find.query.text);
-        if let Some((old_id, old_revision, old_query)) = &self.find.source
-            && (*old_id, *old_revision, old_query) == (id, revision, query)
+        let options = self.find.options;
+        if let Some((old_id, old_revision, old_query, old_options)) = &self.find.source
+            && (*old_id, *old_revision, *old_options) == (id, revision, options)
+            && old_query == query
         {
             return false;
         }
-        let matches = Query::new(query)
-            .map(|query| query.find_all(&doc.edit.text))
-            .unwrap_or_default();
-        self.find.source = Some((id, revision, query.clone()));
-        self.find.matches = matches;
+        let found = Query::new(query, options);
+        let mistake = found.is_err();
+        let found = found.ok().flatten();
+        let matches = found.map(|query| query.find_all(&doc.edit.text));
+        self.find.source = Some((id, revision, query.clone(), options));
+        self.find.mistake = mistake;
+        self.find.matches = matches.unwrap_or_default();
         true
     }
 
@@ -78,14 +194,16 @@ impl App {
         let Some(doc) = self.active_doc() else { return };
         let (start, end) = doc.edit.range();
         if forward {
-            self.show_match_from(end, tx);
+            // A pattern can match nothing at all, as `^` does.
+            let stuck = start == end && self.current_match().is_some();
+            self.show_match_from(end + usize::from(stuck), tx);
         } else {
             let before = self
                 .find
                 .matches
                 .iter()
                 .rev()
-                .find(|found| found.end <= start);
+                .find(|found| found.end <= start && found.start < start);
             self.show_match(before.or(self.find.matches.last()).cloned(), tx);
         }
     }
@@ -102,7 +220,127 @@ impl App {
         if let Some(doc) = self.doc_mut(id) {
             doc.edit.clear_extra_carets();
             doc.edit.set_selection(found.start, found.end);
-            self.reveal_caret(tx);
+            // The caret is at the end, so showing that could leave the start out of view.
+            tx.scroll_center_unless_visible_in_instant(editor_key(id), START_KEY);
         }
     }
+}
+
+fn with_shortcut(command: Command) -> String {
+    format!("{} ({})", command.title(), shortcut(command))
+}
+
+/// The buttons for how to search.
+pub fn option_buttons(options: Options, k: &Kit) -> [El; 3] {
+    let button = |label: &'static str, on: bool, command: Command| {
+        let color = if on { k.c.text_accent } else { k.c.text_muted };
+        let mut label = text(label).font(k.ty.small_medium).color(color);
+        if command == Command::FindWord {
+            label = label.text_decorations(vec![TextDecoration::underline(0..2)]);
+        }
+        let button = row()
+            .key(command.id())
+            .role("button")
+            .label(command.title())
+            .help(with_shortcut(command))
+            .checked(on)
+            .size(24.0, 22.0)
+            .center()
+            .hover(k.c.hover)
+            .preserve_focus_on_press(true)
+            .on_press(move |app: &mut App, tx: &mut Tx| app.run_find(command, tx))
+            .child(label);
+        if on { button.fill(k.c.pressed) } else { button }
+    };
+    [
+        button("Aa", options.case, Command::FindCase),
+        button("ab", options.word, Command::FindWord),
+        button(".*", options.regex, Command::FindRegex),
+    ]
+}
+
+pub fn bar(app: &App, k: &Kit) -> El {
+    let find = &app.find;
+    let mut bar = FindBar::new(&find.query)
+        .appearance(FindBarAppearance::Inline)
+        .placeholder("Find")
+        .show_search_icon(false)
+        .options(option_buttons(find.options, k))
+        .matches(app.current_match(), find.matches.len())
+        .on_edit(|app: &mut App| &mut app.find.query)
+        .on_change(|app: &mut App, tx| app.find_typed(tx))
+        .on_step(|app: &mut App, forward, tx| app.step_find(forward, tx))
+        .on_key(|app: &mut App, event: &KeyEvent, tx| {
+            let to_replacement =
+                app.find.replacing && event.key == Key::Tab && event.mods == Mods::NONE;
+            if to_replacement {
+                tx.focus(REPLACE_KEY, false);
+            }
+            to_replacement
+        })
+        .on_close(|app: &mut App, tx| app.close_find(tx));
+    if find.mistake {
+        bar = bar.status_text("Not a valid pattern");
+    }
+    let icon = |glyph, label: String| {
+        IconButton::new(glyph)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label(label)
+    };
+    let glyph = if find.replacing { &OPEN } else { &CLOSED };
+    let toggle = icon(glyph, "Show or Hide Replace".into())
+        .on_press(|app: &mut App| app.find.replacing = !app.find.replacing)
+        .build(k)
+        .key("find-toggle");
+    let mut rows = col().grow(1.0).min_w(0.0).child(bar.build(k).key(FIND_KEY));
+    if find.replacing {
+        let none = find.matches.is_empty();
+        let input = TextInput::new(&find.replacement)
+            .label("Replace")
+            .placeholder("Replace")
+            .plain()
+            .width(None)
+            .on_edit(|app: &mut App| &mut app.find.replacement)
+            .on_key(|app: &mut App, event: &KeyEvent, tx| {
+                match (&event.key, event.mods) {
+                    (Key::Enter, Mods::NONE) => app.replace_one(tx),
+                    (Key::Escape, Mods::NONE) => app.close_find(tx),
+                    (Key::Tab, Mods::SHIFT) => tx.focus(FIND_KEY, false),
+                    _ => return false,
+                }
+                true
+            })
+            .build(k)
+            .key(REPLACE_KEY);
+        let one = icon(&REPLACE, "Replace (Enter)".into())
+            .disabled(none)
+            .on_press(|app: &mut App, tx: &mut Tx| app.replace_one(tx))
+            .build(k)
+            .key("replace-one");
+        let all = icon(&REPLACE_ALL, with_shortcut(Command::ReplaceAll))
+            .disabled(none)
+            .on_press(|app: &mut App, _: &mut Tx| app.replace_all())
+            .build(k)
+            .key("replace-all");
+        rows = rows.child(
+            row()
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .gap(4.0)
+                .center_y()
+                .child(row().grow(1.0).min_w(0.0).child(input))
+                .child(one)
+                .child(all),
+        );
+    }
+    row()
+        .key(PLACE)
+        .pin(None, Some(8.0), Some(20.0), None)
+        .w(WIDTH)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(row().py(6.0).px(2.0).child(toggle))
+        .child(rows)
 }

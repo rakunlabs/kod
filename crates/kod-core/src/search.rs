@@ -20,25 +20,96 @@ pub const MAX_MATCHES: usize = 1000;
 /// How much of a long line a [`Match`] keeps.
 const MAX_LINE_CHARS: usize = 200;
 
-/// Text to search for. Case only matters when the text has an upper case letter.
+/// How to understand the text to search for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    pub case: bool,
+    pub word: bool,
+    pub regex: bool,
+}
+
+/// Text to search for.
 #[derive(Clone, Debug)]
-pub struct Query(Regex);
+pub struct Query {
+    regex: Regex,
+    literal: bool,
+}
 
 impl Query {
-    /// `None` when there is nothing to search for.
-    pub fn new(text: &str) -> Option<Self> {
+    /// `None` when there is nothing to search for, and an error when the pattern has a mistake.
+    pub fn new(text: &str, options: Options) -> Result<Option<Self>, String> {
         if text.is_empty() {
-            return None;
+            return Ok(None);
         }
-        RegexBuilder::new(&regex::escape(text))
-            .case_insensitive(!text.chars().any(char::is_uppercase))
+        let mut pattern = if options.regex {
+            text.to_owned()
+        } else {
+            regex::escape(text)
+        };
+        if options.word {
+            pattern = format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}");
+        }
+        let regex = RegexBuilder::new(&pattern)
+            .case_insensitive(!options.case)
+            .multi_line(true)
+            .crlf(true)
             .build()
-            .ok()
-            .map(Self)
+            .map_err(|e| e.to_string())?;
+        Ok(Some(Self {
+            regex,
+            literal: !options.regex,
+        }))
     }
 
     pub fn find_all(&self, text: &str) -> Vec<Range<usize>> {
-        self.0.find_iter(text).map(|found| found.range()).collect()
+        let found = self.regex.find_iter(text);
+        found.map(|found| found.range()).collect()
+    }
+
+    /// What replaces the match at `found`. In the replacement for a pattern, `$1` is what the
+    /// first group matched, `$&` the whole match, and `\n` and `\t` a line break and a tab.
+    pub fn replacement(&self, text: &str, found: &Range<usize>, with: &str) -> String {
+        if self.literal {
+            return with.to_owned();
+        }
+        let groups = self.regex.captures_at(text, found.start);
+        let group = |number| {
+            let group = groups.as_ref().and_then(|groups| groups.get(number));
+            group.map_or("", |group| group.as_str())
+        };
+        let count = self.regex.captures_len();
+        let mut out = String::new();
+        let mut rest = with.chars().peekable();
+        while let Some(c) = rest.next() {
+            let next = rest.peek().copied();
+            match (c, next) {
+                ('\\', Some('n')) => out.push('\n'),
+                ('\\', Some('t')) => out.push('\t'),
+                ('\\', Some('\\')) => out.push('\\'),
+                ('$', Some('$')) => out.push('$'),
+                ('$', Some('&')) => out.push_str(group(0)),
+                ('$', Some(digit @ '0'..='9')) => {
+                    let mut number = digit as usize - '0' as usize;
+                    rest.next();
+                    // `$12` is the group 12 only if there are so many.
+                    if let Some(digit) = rest.peek().and_then(|c| c.to_digit(10))
+                        && number * 10 + (digit as usize) < count
+                        && number > 0
+                    {
+                        number = number * 10 + digit as usize;
+                        rest.next();
+                    }
+                    out.push_str(group(number));
+                    continue;
+                }
+                _ => {
+                    out.push(c);
+                    continue;
+                }
+            }
+            rest.next();
+        }
+        out
     }
 }
 
@@ -114,7 +185,11 @@ pub fn search_folder(
 fn search_text(path: &str, text: &str, query: &Query) -> Vec<Match> {
     let mut matches = Vec::new();
     let (mut line, mut line_start) = (0, 0);
-    for found in query.0.find_iter(text).take(MAX_MATCHES + 1) {
+    let found = query
+        .regex
+        .find_iter(text)
+        .filter(|found| !found.is_empty());
+    for found in found.take(MAX_MATCHES + 1) {
         let before = &text[line_start..found.start()];
         line += before.matches('\n').count();
         if let Some(newline) = before.rfind('\n') {
@@ -189,14 +264,45 @@ mod tests {
 
     use super::*;
 
+    fn query(text: &str, options: Options) -> Query {
+        Query::new(text, options).unwrap().unwrap()
+    }
+
     #[test]
-    fn case_matters_only_with_an_upper_case_letter() {
-        let find = |query, text| Query::new(query).unwrap().find_all(text);
-        assert_eq!(find("app", "App app"), [0..3, 4..7]);
-        assert_eq!(find("App", "App app"), std::slice::from_ref(&(0..3)));
-        assert_eq!(find("a.b", "axb a.b"), std::slice::from_ref(&(4..7)));
-        assert_eq!(find("ğı", "xĞIğı").last(), Some(&(4..8)));
-        assert!(Query::new("").is_none());
+    fn follows_the_options() {
+        let none = Options::default();
+        let find = |text, options, within| query(text, options).find_all(within);
+        assert_eq!(find("App", none, "App app"), [0..3, 4..7]);
+        let case = Options { case: true, ..none };
+        assert_eq!(find("App", case, "App app"), std::slice::from_ref(&(0..3)));
+        assert_eq!(find("a.b", none, "axb a.b"), std::slice::from_ref(&(4..7)));
+        assert_eq!(find("ğı", none, "xĞIğı").last(), Some(&(4..8)));
+        let word = Options { word: true, ..none };
+        assert_eq!(find("a", word, "a ab b.a"), [0..1, 7..8]);
+        assert_eq!(find("$a", word, "$a $ab"), std::slice::from_ref(&(0..2)));
+        let regex = Options {
+            regex: true,
+            ..none
+        };
+        assert_eq!(find(r"^\w+$", regex, "ab\r\nc d\r\ne"), [0..2, 9..10]);
+        assert!(Query::new("", none).unwrap().is_none());
+        assert!(Query::new("(", regex).is_err());
+        assert!(Query::new("(", none).is_ok());
+    }
+
+    #[test]
+    fn fills_in_the_groups() {
+        let regex = Options {
+            regex: true,
+            ..Options::default()
+        };
+        let text = "x let ab = 1";
+        let replace = |with| query(r"let (\w)(\w)", regex).replacement(text, &(2..8), with);
+        assert_eq!(replace("$2$1s"), "bas");
+        assert_eq!(replace(r"[$&]$$1\n\t\\$9"), "[let ab]$1\n\t\\");
+        assert_eq!(replace("$12"), "a2");
+        let plain = query("let", Options::default());
+        assert_eq!(plain.replacement(text, &(2..5), r"$1\n"), r"$1\n");
     }
 
     #[test]
@@ -209,7 +315,9 @@ mod tests {
         fs::write(root.join("b.txt"), "nothing").unwrap();
         fs::write(root.join("c.bin"), b"needle\0").unwrap();
         let unsaved = HashMap::from([(root.join("b.txt"), "\n\nneedle".to_owned())]);
-        let result = search_folder(root, &Query::new("needle").unwrap(), &unsaved, || false);
+        let result = search_folder(root, &query("needle", Options::default()), &unsaved, || {
+            false
+        });
         let places: Vec<_> = result
             .matches
             .iter()
@@ -225,7 +333,9 @@ mod tests {
         );
         assert_eq!(result.matches[0].preview, "a needle, a Needle");
         assert!(!result.truncated);
-        let cancelled = search_folder(root, &Query::new("needle").unwrap(), &unsaved, || true);
+        let cancelled = search_folder(root, &query("needle", Options::default()), &unsaved, || {
+            true
+        });
         assert!(cancelled.matches.is_empty());
     }
 
@@ -235,7 +345,7 @@ mod tests {
         fs::write(dir.path().join("a"), "x\n".repeat(MAX_MATCHES * 2)).unwrap();
         let result = search_folder(
             dir.path(),
-            &Query::new("x").unwrap(),
+            &query("x", Options::default()),
             &HashMap::new(),
             || false,
         );

@@ -39,6 +39,7 @@ const EDIT_START: Entries = &[
 
 const EDIT: Entries = &[
     Some(Command::Find),
+    Some(Command::Replace),
     Some(Command::FindNext),
     Some(Command::FindPrevious),
     Some(Command::SearchFolder),

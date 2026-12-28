@@ -45,6 +45,9 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Ctrl+P` | Go to a file by name |
 | `Ctrl+Shift+P` `F1` | Show all commands |
 | `Ctrl+F` `F3` `Shift+F3` | Find in the file, next match, previous match |
+| `Ctrl+H` (`Cmd+Alt+F` on macOS) | Find and replace |
+| `Alt+C` `Alt+W` `Alt+R` | While searching: match case, whole words, regular expression |
+| `Ctrl+Alt+Enter` | While searching: replace all |
 | `Ctrl+Shift+F` | Search in the folder |
 | `Ctrl+G` | Go to a line |
 | `Alt` | Go to the menus |
@@ -123,6 +126,14 @@ lint = false
 `Choose Theme` in the View menu lists the themes and shows each one as you go through the list. With `auto_save`, kod saves a file a second after you stop typing (`"delay"`) or when you go to another window (`"focus"`). It never saves the settings file or a new file without a name by itself. `format_on_save` formats a file with its language server when you save it, but not when kod saves it by itself.
 
 The font can be one that is installed on the system. Or put its `.ttf` or `.otf` files in the `fonts` folder next to the settings file, then save the settings. The default is [OpenMono](https://openmono.com), which comes with kod.
+
+### Find and replace
+
+`Enter` in the replacement replaces the selected match and goes to the next one. With regular expressions, `$1` in the replacement is what the first group matched, `$&` the whole match, and `\n` and `\t` a line break and a tab. Searching the folder has the same options, but can't replace yet.
+
+### Files
+
+Right click the tree to create, rename, cut, copy, paste or delete files and folders. A name with `/` in it also creates the folders. `Ctrl` or `Shift` and a click select several. Drag files to move them, or hold `Ctrl` as you drop them to copy. You can also drop files from other programs. While the tree has the focus, `F2`, `Delete`, `Ctrl+X`, `Ctrl+C` and `Ctrl+V` work on files. Nothing replaces a file that exists. Deleted files go to the trash. Files in WSL have none on Windows, so kod asks before it deletes them for good.
 
 ### Tabs
 

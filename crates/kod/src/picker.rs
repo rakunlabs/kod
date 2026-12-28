@@ -73,6 +73,8 @@ pub struct Picker {
     pub active: usize,
     pub searching: bool,
     pub truncated: bool,
+    /// The query is not a regular expression.
+    pub mistake: bool,
 }
 
 impl App {
@@ -99,6 +101,7 @@ impl App {
             active: 0,
             searching: false,
             truncated: false,
+            mistake: false,
         });
         self.update_picker();
         tx.focus_when_shown("picker-query", false);
@@ -203,12 +206,20 @@ impl App {
         }
     }
 
+    pub fn is_searching_folder(&self) -> bool {
+        let picker = self.picker.as_ref();
+        picker.is_some_and(|picker| picker.kind == PickerKind::Search)
+    }
+
     fn search_folder(&mut self, query: &str) {
         let current = Arc::clone(&self.search_generation);
         let generation = current.fetch_add(1, Ordering::Relaxed) + 1;
-        let job = Query::new(query).zip(self.root.clone());
+        let query = Query::new(query, self.find.options);
+        let mistake = query.is_err();
+        let job = query.ok().flatten().zip(self.root.clone());
         if let Some(picker) = &mut self.picker {
             picker.searching = job.is_some();
+            picker.mistake = mistake;
             if job.is_none() {
                 picker.choices = Rc::new([]);
                 picker.truncated = false;

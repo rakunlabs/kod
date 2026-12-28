@@ -14,14 +14,15 @@ use rune_kit::code_editor::{GutterEvent, GutterLineFill, GutterPhase};
 use rune_kit::shell::{SplitView, TabItem, TabOrientation, TabOverflow, TabStrip};
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{
-    Button, ButtonVariant, CodeEditor, ControlSize, Dialog, FileNode, FindBar, HoverCard,
-    IconButton, IconButtonVariant, Kit, Markdown, Menubar, Placement, PopupItem, PopupList,
-    TextInput, TooltipAppearance, TooltipStyle, Tree, TreeItem, file_icon, root,
+    Button, ButtonVariant, CodeEditor, ControlSize, Dialog, FileNode, HoverCard, IconButton,
+    IconButtonVariant, Kit, Markdown, Menubar, Placement, PopupItem, PopupList, TextInput,
+    TooltipAppearance, TooltipStyle, Tree, TreeItem, file_icon, root,
 };
 
-use crate::app::{App, CARET_KEY, Doc, Prompt, editor_key};
+use crate::app::{App, CARET_KEY, Doc, Prompt, START_KEY, editor_key};
 use crate::debug;
 use crate::files;
+use crate::find;
 use crate::git;
 use crate::menu;
 use crate::minimap;
@@ -442,6 +443,7 @@ fn editor(
         .text_highlights(find_highlights(app, k))
         .text_highlights(stop_highlights(doc, k))
         .text_highlight(TextHighlight::caret(doc.edit.focus, Color::TRANSPARENT).key(CARET_KEY))
+        .text_highlight(TextHighlight::caret(doc.edit.range().0, Color::TRANSPARENT).key(START_KEY))
         .on_edit_opt(move |app: &mut App| app.doc_mut(id).map(|doc| &mut doc.edit))
         .text_decorations(problem_lines(doc, k))
         .gutter_line_fills(change_marks(doc, k))
@@ -485,7 +487,7 @@ fn editor(
     hover_card(app, doc, k, layer);
     let mut code = col().h_full().grow(1.0).min_w(0.0).child(editor);
     if app.find.open {
-        code = code.child(find_bar(app, k));
+        code = code.child(find::bar(app, k));
     }
     let area = row()
         .key("editor-area")
@@ -729,29 +731,14 @@ fn find_highlights(app: &App, k: &Kit) -> Vec<TextHighlight> {
         .iter()
         .enumerate()
         .skip(first)
-        .take(MAX_MARKED);
+        .take(MAX_MARKED)
+        .filter(|(_, found)| !found.is_empty());
     matches
         .map(|(index, found)| {
             k.find_highlight(found.clone(), current == Some(index))
                 .radius(0.0)
         })
         .collect()
-}
-
-fn find_bar(app: &App, k: &Kit) -> El {
-    let bar = FindBar::new(&app.find.query)
-        .placeholder("Find")
-        .matches(app.current_match(), app.find.matches.len())
-        .on_edit(|app: &mut App| &mut app.find.query)
-        .on_change(|app: &mut App, tx| app.find_typed(tx))
-        .on_step(|app: &mut App, forward, tx| app.step_find(forward, tx))
-        .on_close(|app: &mut App, tx| app.close_find(tx))
-        .build(k)
-        .key("find");
-    row()
-        .key("find-place")
-        .pin(None, Some(8.0), Some(20.0), None)
-        .child(bar)
 }
 
 fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
@@ -774,6 +761,7 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::Line => "Type a line number, such as 12 or 12:5",
         PickerKind::Rename => "Type the new name",
         PickerKind::Search if picker.query.text.is_empty() => "Type the text to find",
+        PickerKind::Search if picker.mistake => "Not a valid pattern",
         PickerKind::Search | PickerKind::Fonts if picker.searching => "Searching…",
         _ => "No matches",
     };
@@ -787,6 +775,16 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         .on_change(|app: &mut App, _| app.update_picker())
         .build(k)
         .key("picker-query");
+    let options = (picker.kind == PickerKind::Search).then(|| {
+        let buttons = find::option_buttons(app.find.options, k);
+        row().children(buttons)
+    });
+    let input = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(row().grow(1.0).min_w(0.0).child(input))
+        .children(options);
 
     let choices = picker.choices.clone();
     let (kit, source) = (k.clone(), picker.source.clone());

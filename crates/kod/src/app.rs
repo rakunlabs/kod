@@ -23,6 +23,7 @@ use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 
 use crate::find::Find;
 use crate::git::{Base, Git};
+use crate::lines::Steps;
 use crate::lsp::{Lsp, Mark, Reference, ServerId, Stops};
 use crate::minimap::Minimap;
 use crate::picker::{Choice, Picker, PickerKind};
@@ -82,6 +83,7 @@ pub struct Doc {
     pub marks: Vec<Mark>,
     /// The places to fill in after a completion.
     pub stops: Option<Stops>,
+    pub steps: Steps,
     /// Where the text differs from the version in git.
     pub changes: Rc<[Change]>,
     pub base: Base,
@@ -240,6 +242,8 @@ pub struct App {
     pub notice: Option<String>,
     pub prompt: Option<Prompt>,
     pub find: Find,
+    /// The line that was last copied without selecting it.
+    pub copied_line: Option<String>,
     pub picker: Option<Picker>,
     pub lsp: Lsp,
     pub git: Git,
@@ -294,6 +298,7 @@ impl App {
                 .map(|e| format!("Could not load a language pack: {e}")),
             prompt: None,
             find: Find::default(),
+            copied_line: None,
             picker: None,
             lsp: Lsp::default(),
             git: Git::default(),
@@ -455,6 +460,8 @@ impl App {
         if self.terminals.focused && !menus {
             return self.terminal_key(event, command, tx);
         }
+        let text_focused = self.active_doc().is_some_and(|doc| doc.edit.focused);
+        let command = command.filter(|command| text_focused || !command.is_for_text());
         if let Some(command) = command {
             self.menu.close();
             self.status_menus.close();
@@ -464,7 +471,7 @@ impl App {
         if self.menu.is_open() || self.status_menus.is_open() {
             return false;
         }
-        if self.typing_key(event) {
+        if self.typing_key(event) || self.line_clipboard_key(event, tx) {
             return true;
         }
         let escape = event.key == Key::Escape && event.mods == Mods::NONE;
@@ -484,6 +491,9 @@ impl App {
     pub fn can_run(&self, command: Command) -> bool {
         use Command::*;
         match command {
+            command if command.is_for_text() => {
+                self.active_doc().is_some_and(|doc| doc.viewer.is_none())
+            }
             CloseTab | NextTab | PreviousTab => self.active.is_some(),
             CloseTerminal => self.terminals.active().is_some(),
             TrustFolder => self.restricted().is_some(),
@@ -627,6 +637,8 @@ impl App {
             Command::ResetZoom => self.set_zoom(100),
             Command::OpenSettings => self.open_settings(tx),
             Command::Quit => tx.request_quit(),
+            // The commands for the text itself.
+            _ => self.run_lines(command, tx),
         }
     }
 
@@ -783,6 +795,7 @@ impl App {
             project,
             marks: Vec::new(),
             stops: None,
+            steps: Steps::default(),
             changes: Rc::new([]),
             base: Base::default(),
             minimap: Minimap::default(),

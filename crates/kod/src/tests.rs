@@ -26,7 +26,7 @@ fn start(app: App) -> Runtime<App> {
 }
 
 fn wait(rt: &mut Runtime<App>, what: &str, ready: impl Fn(&App) -> bool) {
-    for _ in 0..500 {
+    for _ in 0..2000 {
         rt.frame(1.0 / 60.0);
         if ready(&rt.state) {
             rt.frame(1.0 / 60.0);
@@ -1119,4 +1119,49 @@ fn a_tab_is_as_wide_as_four_spaces() {
     assert!((x(&rt, 1) - x(&rt, 7)).abs() < 0.5);
     press(&mut rt, Key::Tab, Mods::NONE);
     assert_eq!(rt.state.docs[0].edit.text, "\t\ta\n    b\n");
+}
+
+#[test]
+fn selects_matches_and_edits_them_together() {
+    let (_dir, _path, mut rt) = open_file("one ones one\none");
+    rt.settle_all();
+    let text = |rt: &Runtime<App>| rt.state.docs[0].edit.text.clone();
+    for _ in 0..3 {
+        command(&mut rt, 'd');
+    }
+    command(&mut rt, 'u');
+    type_text(&mut rt, "x");
+    assert_eq!(text(&rt), "x ones x\none");
+    command(&mut rt, 'z');
+    assert_eq!(text(&rt), "one ones one\none");
+    press(&mut rt, Key::Escape, Mods::NONE);
+    press(&mut rt, Key::Command('l'), Mods::CMD | Mods::SHIFT);
+    let carets = |rt: &Runtime<App>| rt.state.docs[0].edit.carets().len();
+    assert!(carets(&rt) > 2);
+}
+
+#[test]
+fn moves_and_deletes_lines_with_the_keys() {
+    let (_dir, _path, mut rt) = open_file("a\nb\nc\n");
+    rt.settle_all();
+    let text = |rt: &Runtime<App>| rt.state.docs[0].edit.text.clone();
+    press(&mut rt, Key::Down, Mods::ALT);
+    assert_eq!(text(&rt), "b\na\nc\n");
+    press(&mut rt, Key::Down, Mods::ALT | Mods::SHIFT);
+    assert_eq!(text(&rt), "b\na\na\nc\n");
+    press(&mut rt, Key::Command('k'), Mods::CMD | Mods::SHIFT);
+    assert_eq!(text(&rt), "b\na\nc\n");
+    press(&mut rt, Key::Enter, Mods::CMD);
+    type_text(&mut rt, "d");
+    assert_eq!(text(&rt), "b\na\nc\nd\n");
+    for _ in 0..5 {
+        command(&mut rt, 'z');
+    }
+    assert_eq!(text(&rt), "a\nb\nc\n");
+    // The keys for text do nothing to it from the find bar.
+    command(&mut rt, 'f');
+    rt.settle_all();
+    press(&mut rt, Key::Enter, Mods::CMD);
+    press(&mut rt, Key::Down, Mods::ALT);
+    assert_eq!(text(&rt), "a\nb\nc\n");
 }

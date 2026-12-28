@@ -514,7 +514,7 @@ impl App {
             });
             return true;
         }
-        if let Some(command) = command {
+        if let Some(command) = command.filter(|command| !command.is_for_text()) {
             use Command::*;
             let always = matches!(
                 command,

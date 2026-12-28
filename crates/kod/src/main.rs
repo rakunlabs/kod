@@ -6,6 +6,7 @@ mod app;
 mod background;
 mod find;
 mod git;
+mod lines;
 mod lsp;
 mod menu;
 mod minimap;

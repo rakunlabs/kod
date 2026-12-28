@@ -60,6 +60,19 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Shift+Alt+F` | Format the file |
 | `Alt+click` | Add a cursor |
 | `Ctrl+/` | Comment or uncomment lines |
+| `Ctrl+D` | Select the word, then add the next place with the same text |
+| `Ctrl+Shift+L` | Select every place with the same text |
+| `Ctrl+U` | Undo the last of these selections |
+| `Ctrl+Alt+Up` `Ctrl+Alt+Down` | Add a cursor above, below |
+| `Shift+Alt+I` | Add a cursor to the end of every selected line |
+| `Ctrl+L` | Select the line |
+| `Alt+Up` `Alt+Down` | Move the line up, down |
+| `Shift+Alt+Up` `Shift+Alt+Down` | Copy the line up, down |
+| `Ctrl+Shift+K` | Delete the line |
+| `Ctrl+Enter` `Ctrl+Shift+Enter` | Insert a line below, above |
+| `Ctrl+]` `Ctrl+[` | Indent, outdent the line |
+| `Ctrl+Shift+\` | Go to the matching bracket |
+| `Ctrl+X` `Ctrl+C` with nothing selected | Cut or copy the line |
 | `Ctrl+B` | Show or hide the sidebar |
 | `Ctrl+=` `Ctrl+-` `Ctrl+0` | Zoom in, zoom out, reset the zoom |
 | `Ctrl+wheel` | Zoom |
@@ -68,6 +81,8 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `` Ctrl+` `` `Ctrl+J` | Show, go to or hide the terminal |
 | `` Ctrl+Shift+` `` | New terminal |
 | `Ctrl+,` | Open the settings |
+
+The command list also has commands to join, sort and trim lines, to remove duplicate ones, to change the case of text, and to skip a match while selecting with `Ctrl+D`.
 
 Click the zoom, the indentation or the line endings in the status bar to change them. The zoom is kept for the next time. The other two are for the open file only: new lines follow the indentation you choose, and converting the lines already there is a separate choice in the same menu.
 

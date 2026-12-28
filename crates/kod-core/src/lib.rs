@@ -3,6 +3,7 @@
 pub mod command;
 pub mod file;
 pub mod git;
+pub mod lines;
 pub mod search;
 pub mod text;
 pub mod workspace;

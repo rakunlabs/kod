@@ -668,26 +668,29 @@ fn bytes_of(
         .collect()
 }
 
-/// Makes `edits` as one undo step. Their ranges must not overlap.
+/// Makes `edits` as one undo step, and keeps the selection. Their ranges must not overlap.
 fn apply_edits(edit: &mut TextEdit, mut edits: Vec<(Range<usize>, String)>) {
     edits.sort_by_key(|(range, _)| std::cmp::Reverse((range.start, range.end)));
-    let mut caret = edit.focus;
+    let mut ends = [edit.anchor, edit.focus];
     edit.clear_extra_carets();
     edit.undo_group(|edit| {
         for (range, text) in edits {
             if edit.text[range.clone()] == text {
                 continue;
             }
-            if range.end <= caret {
-                caret = caret - range.len() + text.len();
-            } else if range.start < caret {
-                caret = range.start + text.floor_char_boundary(caret - range.start);
+            for end in &mut ends {
+                if range.end <= *end {
+                    *end = *end - range.len() + text.len();
+                } else if range.start < *end {
+                    *end = range.start + text.floor_char_boundary(*end - range.start);
+                }
             }
             edit.set_selection(range.start, range.end);
             edit.insert(&text);
         }
     });
-    edit.set_caret(edit.text.floor_char_boundary(caret));
+    let [anchor, focus] = ends.map(|end| edit.text.floor_char_boundary(end));
+    edit.set_selection(anchor, focus);
 }
 
 fn is_word_char(c: char) -> bool {
@@ -738,6 +741,9 @@ mod tests {
         assert_eq!(edit.focus, "use x;\na\nfoo".len());
         edit.undo();
         assert_eq!(edit.text, "a\nfo\nz");
+        edit.set_selection(2, 4);
+        apply_edits(&mut edit, vec![(0..0, "x\n".into())]);
+        assert_eq!(edit.selected(), "fo");
     }
 
     #[test]

@@ -28,6 +28,13 @@ macro_rules! commands {
                 }
             }
 
+            /// Whether it is for the text of a document. Its keys do something else, or nothing,
+            /// while the terminal or a text field has the focus.
+            pub fn is_for_text(self) -> bool {
+                use Command::*;
+                matches!(self, SelectNext | SkipNext | SelectAllMatches | UndoSelection | AddCaretAbove | AddCaretBelow | CaretsAtLineEnds | SelectLine | GoToBracket | MoveLineUp | MoveLineDown | CopyLineUp | CopyLineDown | DeleteLine | InsertLineBelow | InsertLineAbove | JoinLines | IndentLines | OutdentLines | SortLines | SortLinesDown | RemoveDuplicateLines | TrimLineEnds | UpperCase | LowerCase | TitleCase)
+            }
+
             /// The shortcut to show next to the title.
             pub fn shown_key(self) -> Option<&'static str> {
                 match self {
@@ -78,6 +85,32 @@ commands! {
     NextProblem, "go.next_problem", "Next Problem", ["f8"];
     RestartServers, "lsp.restart", "Restart Language Servers", [];
     ToggleComment, "edit.toggle_comment", "Toggle Comment", ["mod+/"];
+    SelectNext, "select.next", "Select Next Match", ["mod+d"];
+    SkipNext, "select.skip", "Skip This Match", [];
+    SelectAllMatches, "select.all_matches", "Select All Matches", ["mod+shift+l"];
+    UndoSelection, "select.undo", "Undo Last Selection", ["mod+u"];
+    AddCaretAbove, "select.caret_above", "Add Cursor Above", ["mod+alt+up"];
+    AddCaretBelow, "select.caret_below", "Add Cursor Below", ["mod+alt+down"];
+    CaretsAtLineEnds, "select.line_ends", "Add Cursors to Line Ends", ["shift+alt+i"];
+    SelectLine, "select.line", "Select Line", ["mod+l"];
+    GoToBracket, "go.bracket", "Go to Bracket", ["mod+shift+\\"];
+    MoveLineUp, "line.move_up", "Move Line Up", ["alt+up"];
+    MoveLineDown, "line.move_down", "Move Line Down", ["alt+down"];
+    CopyLineUp, "line.copy_up", "Copy Line Up", ["shift+alt+up"];
+    CopyLineDown, "line.copy_down", "Copy Line Down", ["shift+alt+down"];
+    DeleteLine, "line.delete", "Delete Line", ["mod+shift+k"];
+    InsertLineBelow, "line.insert_below", "Insert Line Below", ["mod+enter"];
+    InsertLineAbove, "line.insert_above", "Insert Line Above", ["mod+shift+enter"];
+    JoinLines, "line.join", "Join Lines", [];
+    IndentLines, "line.indent", "Indent Lines", ["mod+]"];
+    OutdentLines, "line.outdent", "Outdent Lines", ["mod+["];
+    SortLines, "line.sort", "Sort Lines Ascending", [];
+    SortLinesDown, "line.sort_descending", "Sort Lines Descending", [];
+    RemoveDuplicateLines, "line.remove_duplicates", "Remove Duplicate Lines", [];
+    TrimLineEnds, "line.trim", "Trim Spaces at Line Ends", [];
+    UpperCase, "text.upper", "Upper Case", [];
+    LowerCase, "text.lower", "Lower Case", [];
+    TitleCase, "text.title", "Title Case", [];
     ToggleSidebar, "view.toggle_sidebar", "Toggle Sidebar", ["mod+b"];
     TrustFolder, "workspace.trust", "Trust This Folder", [];
     RefreshFiles, "workspace.refresh", "Refresh File Tree", ["f5"];

@@ -48,6 +48,26 @@ const EDIT: Entries = &[
     Some(Command::FixProblem),
 ];
 
+const SELECTION: Entries = &[
+    Some(Command::SelectNext),
+    Some(Command::SkipNext),
+    Some(Command::SelectAllMatches),
+    Some(Command::UndoSelection),
+    None,
+    Some(Command::AddCaretAbove),
+    Some(Command::AddCaretBelow),
+    Some(Command::CaretsAtLineEnds),
+    Some(Command::SelectLine),
+    None,
+    Some(Command::MoveLineUp),
+    Some(Command::MoveLineDown),
+    Some(Command::CopyLineUp),
+    Some(Command::CopyLineDown),
+    Some(Command::DeleteLine),
+    Some(Command::JoinLines),
+    Some(Command::SortLines),
+];
+
 const VIEW: Entries = &[
     Some(Command::ShowCommands),
     None,
@@ -73,6 +93,7 @@ const GO: Entries = &[
     None,
     Some(Command::GoToDefinition),
     Some(Command::FindReferences),
+    Some(Command::GoToBracket),
     Some(Command::GoBack),
     Some(Command::NextProblem),
 ];
@@ -90,6 +111,7 @@ pub fn items(enabled: impl Fn(Command) -> bool) -> Vec<MenuItem<App>> {
         ("File", 'f', own, FILE_END),
         ("Edit", 'e', own, EDIT_START),
         ("Edit", 'e', true, EDIT),
+        ("Selection", 's', true, SELECTION),
         ("View", 'v', true, VIEW),
         ("Go", 'g', true, GO),
         ("Terminal", 't', true, TERMINAL),

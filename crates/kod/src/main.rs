@@ -82,7 +82,11 @@ fn build(state: App) -> rune::App<App> {
     .on_ime(|app, event, _| app.on_ime(event))
     .on_close_request(|app, _| app.on_close_request())
     .on_quit_request(|app, _| app.on_quit_request())
-    .titlebar(Titlebar::new(view::TITLE_BAR_HEIGHT).own_frame(true));
+    .titlebar(
+        Titlebar::new(view::TITLE_BAR_HEIGHT)
+            .own_frame(true)
+            .controls(!view::OWN_WINDOW_BUTTONS),
+    );
     if cfg!(target_os = "macos") {
         menu::items(|_| true)
             .into_iter()

@@ -163,4 +163,4 @@ To release, set the version in `Cargo.toml`, commit it with `Cargo.lock`, and pu
 
 [MIT](LICENSE)
 
-The themes are from [OpenCode](https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode. The font [OpenMono](https://github.com/anomalyco/openmono) is under the [SIL Open Font License](assets/fonts/OpenMono-OFL.txt).
+The default theme, `Kod`, is the `OpenCode` theme with a lighter dark background. The themes are from [OpenCode](https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode. The font [OpenMono](https://github.com/anomalyco/openmono) is under the [SIL Open Font License](assets/fonts/OpenMono-OFL.txt).

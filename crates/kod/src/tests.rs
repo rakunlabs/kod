@@ -934,3 +934,35 @@ fn runs_commands_in_a_terminal() {
     wait(&mut rt, "the end", |app| app.terminals.active().is_none());
     assert!(!rt.state.terminals.open && !rt.state.terminals.focused);
 }
+
+#[test]
+fn nothing_has_round_corners() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.rs");
+    fs::write(&path, "fn long() {}\n".repeat(300)).unwrap();
+    for n in 0..100 {
+        fs::write(dir.path().join(format!("{n}.txt")), "").unwrap();
+    }
+    let mut rt = open(&[dir.path(), &path]);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    let check = |rt: &mut Runtime<App>, what: &str| {
+        rt.settle_all();
+        let elements = rt.elements();
+        // Rune reports 4 for every mark in a text, whatever it draws.
+        let round = elements
+            .iter()
+            .filter(|e| e.radius > 0.0 && e.role != "mark");
+        let round: Vec<_> = round.map(|e| (&e.path, e.radius)).collect();
+        assert!(round.is_empty(), "{what}: {round:?}");
+        elements.iter().any(|e| e.key.as_deref() == Some("thumb"))
+    };
+    assert!(check(&mut rt, "the editor"), "no scroll bar");
+    command(&mut rt, 'f');
+    type_text(&mut rt, "long");
+    check(&mut rt, "find");
+    command(&mut rt, 'p');
+    check(&mut rt, "go to file");
+    press(&mut rt, Key::Escape, Mods::NONE);
+    click(&mut rt, "indent-button");
+    check(&mut rt, "a menu");
+}

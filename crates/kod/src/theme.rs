@@ -1,16 +1,39 @@
 //! The color themes. They are OpenCode's, from `packages/ui/src/theme` in
 //! github.com/anomalyco/opencode, MIT License, Copyright (c) 2025 opencode.
 //! `assets/themes.json` has the colors its code gives for each of them.
+//! `Kod` is the `OpenCode` theme on a lighter background when it is dark.
 
 use std::sync::OnceLock;
 
-use rune::{Color, Shadow, TextStyle};
+use rune::{Color, Icon, Shadow, TextStyle};
 use rune_kit::syntax::{Syntax, SyntaxTheme};
-use rune_kit::{Kit, StateColors};
+use rune_kit::{Kit, Radius, StateColors};
 use serde::{Deserialize, Deserializer, de};
 
-pub const DEFAULT: &str = "OpenCode";
+pub const DEFAULT: &str = "Kod";
 const THEMES: &str = include_str!("../../../assets/themes.json");
+
+/// A thin cross like the one Windows draws to close a window.
+pub static CLOSE: Icon = Icon {
+    name: "kod-close",
+    view: 16.0,
+    body: r#"<path d="M3.5 3.5L12.5 12.5M12.5 3.5L3.5 12.5" stroke="currentColor" stroke-linecap="butt"/>"#,
+};
+pub static MAXIMIZE: Icon = Icon {
+    name: "kod-maximize",
+    view: 16.0,
+    body: r#"<path d="M3.5 3.5H12.5V12.5H3.5Z" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,
+};
+pub static RESTORE: Icon = Icon {
+    name: "kod-restore",
+    view: 16.0,
+    body: r#"<path d="M3.5 5.5H10.5V12.5H3.5ZM5.5 5.5V3.5H12.5V10.5H10.5" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,
+};
+pub static MINIMIZE: Icon = Icon {
+    name: "kod-minimize",
+    view: 16.0,
+    body: r#"<path d="M3 8.5H13" stroke="currentColor" stroke-linecap="butt"/>"#,
+};
 
 #[derive(Deserialize)]
 pub struct Theme {
@@ -116,10 +139,8 @@ impl Theme {
         let from = self.colors(dark);
         let mut k = Kit::neutral(dark);
         k.ty.mono = code;
-        // Rows and other things to pick from have square corners.
-        k.radius.xs = 0.0;
-        k.radius.sm = 0.0;
-        k.radius.md = 0.0;
+        k.radius = Radius::square();
+        k.glyph.close = &CLOSE;
         let c = &mut k.c;
 
         c.page = from.base.0;

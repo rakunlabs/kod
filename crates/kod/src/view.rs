@@ -6,8 +6,8 @@ use kod_core::wsl;
 use kod_lang::{IndentStyle, Language};
 use kod_lsp::Severity;
 use rune::{
-    Align, Color, Cx, El, Keybind, MultiCaretClick, ScrollSpec, Side, TextDecoration,
-    TextHighlight, Tx, col, el, row, text,
+    Align, CloseResponse, Color, Cx, El, Keybind, MultiCaretClick, ScrollSpec, Side,
+    TextDecoration, TextHighlight, Tx, col, el, icon, row, text,
 };
 use rune_kit::code_editor::GutterLineFill;
 use rune_kit::code_editor::IndentStyle as EditorIndent;
@@ -16,7 +16,7 @@ use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, ControlSize, Dialog, FileNode, FindBar, HoverCard,
     IconButton, IconButtonVariant, Kit, Markdown, Menubar, Placement, PopupItem, PopupList,
-    TextInput, Tree, TreeItem, file_icon, root,
+    TextInput, TooltipAppearance, TooltipStyle, Tree, TreeItem, file_icon, root,
 };
 
 use crate::app::{App, CARET_KEY, Doc, Prompt, editor_key};
@@ -31,6 +31,9 @@ use crate::theme;
 use crate::viewer;
 
 pub const TITLE_BAR_HEIGHT: f32 = 36.0;
+/// The buttons that Rune draws on Linux are round. On Windows, its buttons show the layouts that
+/// windows can snap to.
+pub const OWN_WINDOW_BUTTONS: bool = cfg!(not(any(windows, target_os = "macos")));
 const TAB_BAR_HEIGHT: f32 = 32.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
 /// The minimap needs an editor at least this wide.
@@ -48,6 +51,8 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     };
     let theme = &theme::all()[app.theme()];
     let k = theme.kit(dark, app.config.style);
+    let tooltip = TooltipStyle::from_kit(&k, TooltipAppearance::Compact);
+    cx.help_look(tooltip.radius(0.0).help_look());
     cx.zoom(app.zoom.factor());
     cx.titlebar_height(TITLE_BAR_HEIGHT * app.zoom.factor());
     let mut layer = Vec::new();
@@ -93,7 +98,31 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     if let Some(prompt) = app.prompt {
         prompt_dialog(app, prompt, &k, &mut layer);
     }
-    root(window, layer)
+    let mut window = root(window, layer);
+    square_scroll_bars(&mut window);
+    window
+}
+
+/// The kit has no setting for the corners of its scroll bars. It adds the bars when the path of
+/// their area is known, so this has to change them after that.
+fn square_scroll_bars(within: &mut El) {
+    for child in &mut within.children {
+        let area = child.key_ref();
+        if area.is_some_and(|key| key.ends_with("-scroll-area")) {
+            let bars = std::mem::replace(child, el());
+            *child = bars.bind_path(|_, added| {
+                added.children.iter_mut().for_each(square_thumbs);
+            });
+        }
+        square_scroll_bars(child);
+    }
+}
+
+fn square_thumbs(bar: &mut El) {
+    if bar.key_ref() == Some("thumb") {
+        *bar = std::mem::replace(bar, el()).radius(0.0);
+    }
+    bar.children.iter_mut().for_each(square_thumbs);
 }
 
 fn title_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -128,7 +157,50 @@ fn title_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .label("Menu")
         .control_size(ControlSize::Small)
         .build(k, layer);
-    bar.child(menus).child(title)
+    let bar = bar.child(menus).child(title);
+    // Without a height, the system draws a title bar of its own.
+    if OWN_WINDOW_BUTTONS && insets.height > 0.0 {
+        bar.pr(0.0).child(window_buttons(cx.is_maximized(), k))
+    } else {
+        bar
+    }
+}
+
+fn window_buttons(maximized: bool, k: &Kit) -> El {
+    let button = |key, label, glyph, hover| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .w(46.0)
+            .h_full()
+            .center()
+            .hover(hover)
+            .child(icon(glyph, 16.0).color(k.c.text_base))
+    };
+    let (label, glyph) = if maximized {
+        ("Restore", &theme::RESTORE)
+    } else {
+        ("Maximize", &theme::MAXIMIZE)
+    };
+    let red = Color::srgb_u8(0xc4, 0x2b, 0x1c);
+    row()
+        .h_full()
+        .child(
+            button("minimize", "Minimize", &theme::MINIMIZE, k.c.hover)
+                .on_press(|_: &mut App, tx: &mut Tx| tx.minimize()),
+        )
+        .child(
+            button("maximize", label, glyph, k.c.hover)
+                .on_press(|_: &mut App, tx: &mut Tx| tx.toggle_maximized()),
+        )
+        .child(button("close", "Close", &theme::CLOSE, red).on_press(
+            |app: &mut App, tx: &mut Tx| {
+                if app.on_close_request() == CloseResponse::Close {
+                    tx.close_window();
+                }
+            },
+        ))
 }
 
 fn sidebar(app: &App, k: &Kit) -> El {
@@ -147,7 +219,8 @@ fn sidebar(app: &App, k: &Kit) -> El {
                 let (letter, color) = git::badge(state, &kit);
                 let item = item.label_color(color);
                 if node.dir {
-                    item.dot(color)
+                    let mark = el().size(5.0, 5.0).mr(3.0).fill(color).a11y_hidden();
+                    item.trailing(mark)
                 } else {
                     item.trailing(text(letter).font(kit.ty.small_medium).color(color))
                 }
@@ -461,7 +534,10 @@ fn find_highlights(app: &App, k: &Kit) -> Vec<TextHighlight> {
         .skip(first)
         .take(MAX_MARKED);
     matches
-        .map(|(index, found)| k.find_highlight(found.clone(), current == Some(index)))
+        .map(|(index, found)| {
+            k.find_highlight(found.clone(), current == Some(index))
+                .radius(0.0)
+        })
         .collect()
 }
 

@@ -206,7 +206,7 @@ pub fn indent_menu(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) -> El {
             menu = menu.item(
                 MenuItem::new(indent_label(indent))
                     .key(format!("indent-{style:?}-{width}"))
-                    .radio(indent == current)
+                    .checked(indent == current)
                     .on_select_tx(move |app: &mut App, tx| app.set_indent(indent, tx)),
             );
         }
@@ -243,7 +243,7 @@ pub fn ending_menu(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) -> El {
         menu = menu.item(
             MenuItem::new(name)
                 .key(format!("ending-{name}"))
-                .radio(!doc.mixed_endings && doc.format.crlf == crlf)
+                .checked(!doc.mixed_endings && doc.format.crlf == crlf)
                 .on_select_tx(move |app: &mut App, tx| app.set_crlf(crlf, tx)),
         );
     }
@@ -269,7 +269,7 @@ pub fn zoom_menu(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         menu = menu.item(
             MenuItem::new(format!("{percent}%"))
                 .key(format!("zoom-{percent}"))
-                .radio(app.zoom.percent == percent)
+                .checked(app.zoom.percent == percent)
                 .on_select_tx(move |app: &mut App, _| app.set_zoom(percent)),
         );
     }

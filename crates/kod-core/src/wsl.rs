@@ -1,6 +1,6 @@
 //! Folders inside WSL, as Windows sees them: `\\wsl.localhost\<distro>\...`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The WSL distribution `path` is in, when it is a Windows path to one.
 pub fn distro(path: &Path) -> Option<&str> {
@@ -27,6 +27,17 @@ pub fn linux_path(path: &Path) -> Option<(&str, String)> {
     Some((distro, rest.to_owned()))
 }
 
+/// A path that a program next to `near` gave. One of Linux becomes one that Windows can open.
+pub fn from_program(near: &Path, path: &str) -> PathBuf {
+    match distro(near) {
+        Some(distro) => {
+            let path = path.replace('/', r"\");
+            format!(r"\\wsl.localhost\{distro}{path}").into()
+        }
+        None => path.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -47,5 +58,11 @@ mod tests {
         assert_eq!(distro("/home/ray"), None);
         let path = Path::new(r"\\wsl.localhost\Ubuntu\home\ray");
         assert_eq!(linux_path(path), Some(("Ubuntu", "/home/ray".into())));
+        let expected = PathBuf::from(r"\\wsl.localhost\Ubuntu\a\.git");
+        assert_eq!(from_program(path, "/a/.git"), expected);
+        assert_eq!(
+            from_program(Path::new("/x"), "/a/.git"),
+            PathBuf::from("/a/.git")
+        );
     }
 }

@@ -14,6 +14,8 @@ use imara_diff::{Algorithm, Diff, InternedInput};
 
 use crate::wsl;
 
+pub use repo::{Operation, Stash};
+
 const MAX_COMMITS: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,6 +42,9 @@ pub struct Status {
     pub ahead: usize,
     pub behind: usize,
     pub changes: Changes,
+    /// What git has started and not finished.
+    pub operation: Option<Operation>,
+    pub stashes: Vec<Stash>,
 }
 
 /// Every changed file of the repository. One can be both staged and changed.
@@ -89,16 +94,23 @@ pub struct Change {
 
 /// `None` when the folder is not in a repository or git is not installed.
 pub fn status(folder: &Path) -> Option<Status> {
-    let prefix = text(run(folder, &["rev-parse", "--show-prefix"])?);
-    let prefix = prefix.trim_end_matches('\n');
+    let about = ["rev-parse", "--show-prefix", "--absolute-git-dir"];
+    let about = text(run(folder, &about)?);
+    let (prefix, dir) = about.split_once('\n')?;
     let args = [
         "status",
         "--porcelain=v2",
         "--branch",
         "--untracked-files=all",
+        "--show-stash",
         "-z",
     ];
-    let mut status = parse_status(&text(run(folder, &args)?), prefix);
+    let output = text(run(folder, &args)?);
+    let mut status = parse_status(&output, prefix);
+    status.operation = Operation::of(&wsl::from_program(folder, dir.trim_end_matches('\n')));
+    if output.contains("# stash ") {
+        status.stashes = repo::stashes(folder);
+    }
     status.top = repo::top(folder, prefix);
     Some(status)
 }
@@ -445,17 +457,19 @@ fn ask(folder: &Path, args: &[&str]) -> Option<String> {
 /// Runs git. An error is what git says about it.
 fn try_run(folder: &Path, args: &[&str], input: Option<&str>) -> Result<Vec<u8>, String> {
     // Nobody could answer a question about a password.
-    const QUIET: (&str, &str) = ("GIT_TERMINAL_PROMPT", "0");
+    // Nor write a message in an editor: git keeps the one it has.
+    const QUIET: [(&str, &str); 2] = [("GIT_TERMINAL_PROMPT", "0"), ("GIT_EDITOR", ":")];
     let mut command = match wsl::linux_path(folder) {
         Some((distro, path)) => {
             let mut command = Command::new("wsl.exe");
             command.args(["--distribution", distro, "--cd", &path, "--exec", "env"]);
-            command.arg(format!("{}={}", QUIET.0, QUIET.1)).arg("git");
+            command.args(QUIET.map(|(name, value)| format!("{name}={value}")));
+            command.arg("git");
             command
         }
         None => {
             let mut command = Command::new("git");
-            command.current_dir(folder).env(QUIET.0, QUIET.1);
+            command.current_dir(folder).envs(QUIET);
             command
         }
     };

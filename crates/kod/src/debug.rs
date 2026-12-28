@@ -338,6 +338,7 @@ impl App {
             Command::StepOver | Command::StepInto | Command::StepOut => stopped,
             Command::StopDebugging => session.is_some() || self.debug.waiting.is_some(),
             Command::RestartDebugging => self.debug.last.is_some(),
+            Command::RemoveBreakpoints => self.debug.breakpoints.count() > 0,
             Command::PauseProgram => session.is_some_and(|session| session.state == State::Running),
             Command::ToggleBreakpoint | Command::BreakpointCondition => {
                 self.active_doc().is_some_and(|doc| doc.has_debugger())
@@ -385,6 +386,11 @@ impl App {
                 }
             }
             Command::BreakpointCondition => self.ask_condition(tx),
+            Command::RemoveBreakpoints => self.remove_breakpoints(),
+            Command::ShowBreakpoints => {
+                self.debug.open = true;
+                self.terminals.hide();
+            }
             Command::ToggleDebugPanel => {
                 self.debug.open = !self.debug.open;
                 if self.debug.open {

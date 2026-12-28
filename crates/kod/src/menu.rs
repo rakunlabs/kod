@@ -135,10 +135,22 @@ const GIT: Entries = &[
     None,
     Some(Command::SwitchBranch),
     Some(Command::NewBranch),
+    Some(Command::MergeBranch),
+    Some(Command::RebaseOnto),
+    None,
+    Some(Command::GoOn),
+    Some(Command::SkipCommit),
+    Some(Command::Abort),
+    Some(Command::NextConflict),
+    None,
+    Some(Command::Stash),
+    Some(Command::ApplyStash),
+    Some(Command::PopStash),
     None,
     Some(Command::GitFetch),
     Some(Command::GitPull),
     Some(Command::GitPush),
+    Some(Command::ForcePush),
 ];
 
 const DEBUG: Entries = &[
@@ -156,6 +168,8 @@ const DEBUG: Entries = &[
     None,
     Some(Command::ToggleBreakpoint),
     Some(Command::BreakpointCondition),
+    Some(Command::ShowBreakpoints),
+    Some(Command::RemoveBreakpoints),
     None,
     Some(Command::ToggleDebugPanel),
 ];

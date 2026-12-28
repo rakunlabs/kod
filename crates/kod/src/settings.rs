@@ -83,6 +83,7 @@ pub struct Settings {
     pub line_ends: bool,
     pub line_author: bool,
     pub run_buttons: bool,
+    pub merge_versions: bool,
     pub temporary_tabs: bool,
     pub auto_save: AutoSave,
     pub format_on_save: bool,
@@ -109,6 +110,7 @@ impl Default for Settings {
             line_ends: true,
             line_author: false,
             run_buttons: true,
+            merge_versions: true,
             temporary_tabs: true,
             auto_save: AutoSave::Off,
             format_on_save: false,
@@ -485,7 +487,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 21);
+        assert_eq!(shown.len(), 22);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()

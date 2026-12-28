@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use kod_core::git::{self, Change, Changes, FileState, Status};
+use kod_core::git::{self, Change, Changes, FileState, Operation, Stash, Status};
 use rune::Color;
 use rune_kit::Kit;
 
@@ -31,6 +31,10 @@ pub struct Repo {
     pub ahead: usize,
     pub behind: usize,
     pub changes: Changes,
+    /// The branch on a remote.
+    pub upstream: Option<String>,
+    pub operation: Option<Operation>,
+    pub stashes: Vec<Stash>,
 }
 
 /// The version of a file that git has.
@@ -82,6 +86,9 @@ impl App {
                 ahead: status.ahead,
                 behind: status.behind,
                 changes,
+                upstream: status.upstream.clone(),
+                operation: status.operation,
+                stashes: status.stashes.clone(),
             });
             let status = status.unwrap_or_default();
             self.git.head = status.head;

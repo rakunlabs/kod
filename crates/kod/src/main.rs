@@ -6,6 +6,7 @@ mod app;
 mod background;
 mod colors;
 mod columns;
+mod conflicts;
 mod crumbs;
 mod debug;
 mod files;

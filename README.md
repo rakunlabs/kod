@@ -83,6 +83,7 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Ctrl+X` `Ctrl+C` with nothing selected | Cut or copy the line |
 | `Ctrl+B` | Show or hide the sidebar |
 | `Ctrl+Shift+E` `Ctrl+Shift+G` | Show the files or git in the sidebar |
+| `Alt+F5` `Shift+Alt+F5` | Go to the next or previous conflict |
 | `Alt+PageUp` `Alt+PageDown` | In a comparison, go to the older or newer change of the file |
 | `Ctrl+=` `Ctrl+-` `Ctrl+0` | Zoom in, zoom out, reset the zoom |
 | `Ctrl+wheel` | Zoom |
@@ -136,6 +137,7 @@ indent_colors = false
 line_ends = false
 line_author = true
 run_buttons = false
+merge_versions = false
 temporary_tabs = false
 auto_save = "delay"    # or "focus", "off"
 format_on_save = true
@@ -194,7 +196,11 @@ In a git repository, bars next to the line numbers and in the minimap show which
 
 `Open Changes` compares a file with what is staged, or shows its last commit if nothing has changed. The arrows, or `Alt+PageUp` and `Alt+PageDown`, go through all commits that changed the file. Each is compared with the version before it, or with the file as it is now.
 
-`Git Graph` shows the commits of all branches. Click one to see its message and files, and a file to see what changed.
+`Git Graph` shows the commits of all branches. Click one to see its message and files, and a file to see what changed. Names of branches and tags that have no room are behind a number such as `+9`: point at it, or click the commit, to see them all. A right click on a commit can cherry-pick or revert it, start a branch there, or rebase the current branch onto it.
+
+`Merge Branch` and `Rebase onto Branch` are in the `Git` menu. When git stops because of conflicts, the panel has buttons to continue, to skip the commit, or to abort. A file with conflicts shows both versions side by side above its text. Take one of them or both, there or in the text, or write something else. `Save and Stage` then tells git that the file is resolved. In a rebase, `Current` is the branch you rebase onto, and `Incoming` is your own commit. `Force Push` replaces the branch on the remote after a rebase, unless it has commits you haven't fetched.
+
+The button next to `Amend` stashes all changes, also new files. The panel lists the stashes: click one to see its files, and use its buttons to bring the changes back or delete it.
 
 The `Git` menu of a right click also stages or discards only the change at the cursor, shows who last changed the line, and opens the line on the site of the remote, such as GitHub. This needs the `git` command, and for files in WSL, git inside WSL.
 
@@ -272,7 +278,7 @@ Some servers and linters run code from the project, such as build scripts. So ko
 
 ### Debugging
 
-Open a file of the program and press `F5`. Click beside a line number to set a breakpoint. The panel shows the calls, the variables and what the program prints, and evaluates what you type in it. While the program is stopped, point at a name in the text to see its value. A program can't read what you type yet.
+Open a file of the program and press `F5`. Click beside a line number to set a breakpoint. `Show Breakpoints` in the Debug menu, or their number in the status bar, lists them all: click one to go there, turn it off with its box, or remove it. The panel shows the calls, the variables and what the program prints, and evaluates what you type in it. While the program is stopped, point at a name in the text to see its value. A program can't read what you type yet.
 
 | Language | Needs | Runs |
 |---|---|---|

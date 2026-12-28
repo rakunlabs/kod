@@ -46,6 +46,11 @@ macro_rules! commands {
                 self.id().starts_with("find.")
             }
 
+            /// Whether it is for a file with conflicts.
+            pub fn is_for_conflicts(self) -> bool {
+                self.id().starts_with("conflict.")
+            }
+
             /// Whether it is about running a program in a debugger.
             pub fn is_for_debugger(self) -> bool {
                 self.id().starts_with("debug.")
@@ -186,9 +191,29 @@ commands! {
     DiscardChange, "git.discard_change", "Discard Change at Cursor", [];
     SwitchBranch, "git.switch", "Switch Branch", [];
     NewBranch, "git.new_branch", "New Branch", [];
+    MergeBranch, "git.merge", "Merge Branch", [];
+    RebaseOnto, "git.rebase", "Rebase onto Branch", [];
+    GoOn, "git.continue", "Continue After Conflicts", [];
+    SkipCommit, "git.skip", "Skip This Commit", [];
+    Abort, "git.abort", "Abort Merge or Rebase", [];
+    Stash, "git.stash", "Stash Changes", [];
+    ApplyStash, "git.stash_apply", "Apply Latest Stash", [];
+    PopStash, "git.stash_pop", "Pop Latest Stash", [];
+    CherryPick, "git.cherry_pick", "Cherry-Pick Commit", [];
+    RevertCommit, "git.revert", "Revert Commit", [];
+    RebaseHere, "git.rebase_here", "Rebase onto Commit", [];
+    BranchHere, "git.branch_here", "New Branch at Commit", [];
+    CopyCommitId, "git.copy_id", "Copy Commit ID", [];
+    NextConflict, "conflict.next", "Next Conflict", ["alt+f5"];
+    PreviousConflict, "conflict.previous", "Previous Conflict", ["shift+alt+f5"];
+    TakeCurrent, "conflict.current", "Take Current Version", [];
+    TakeIncoming, "conflict.incoming", "Take Incoming Version", [];
+    TakeBoth, "conflict.both", "Take Both Versions", [];
+    ToggleVersions, "conflict.versions", "Toggle Versions Side by Side", [];
     GitFetch, "git.fetch", "Fetch", [];
     GitPull, "git.pull", "Pull", [];
     GitPush, "git.push", "Push", [];
+    ForcePush, "git.force_push", "Force Push", [];
     OlderChange, "git.older", "Older Change", ["alt+pageup"];
     NewerChange, "git.newer", "Newer Change", ["alt+pagedown"];
     OpenChanges, "git.changes", "Open Changes", [];
@@ -210,6 +235,8 @@ commands! {
     StepOut, "debug.out", "Step Out", ["shift+f11"];
     ToggleBreakpoint, "debug.breakpoint", "Toggle Breakpoint", ["f9"];
     BreakpointCondition, "debug.condition", "Breakpoint Condition", ["shift+f9"];
+    ShowBreakpoints, "debug.breakpoints", "Show Breakpoints", [];
+    RemoveBreakpoints, "debug.remove_breakpoints", "Remove All Breakpoints", [];
     ToggleDebugPanel, "debug.panel", "Toggle Debug Panel", ["mod+shift+d"];
     ChooseTheme, "view.theme", "Choose Theme", [];
     ChooseLanguage, "file.language", "Choose Language", [];

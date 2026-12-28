@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use kod_core::command::Command;
 use kod_core::git::Commit;
 use kod_core::git::graph::{self, Details, Line, Node, Part, Ref, Touched};
 use rune::{Color, El, Shape, Tx, col, el, row, text};
@@ -12,11 +13,16 @@ use crate::git;
 use crate::history::Start;
 use crate::picker::{PickerKind, Source};
 use crate::scm::full_path;
+use crate::tabs::{ContextMenu, Target};
 use crate::viewer::Viewer;
 
 const ROW: f32 = 26.0;
 const COLUMN: f32 = 14.0;
 const DOT: f32 = 8.0;
+const GAP: f32 = 8.0;
+const LABEL_PAD: f32 = 5.0;
+/// Longer names of branches and tags are cut.
+const MAX_LABEL: f32 = 180.0;
 /// Lines further to the right are cut off.
 const MAX_COLUMNS: usize = 16;
 /// So many commits are read at once.
@@ -85,7 +91,49 @@ impl App {
         self.graph.known = true;
         let nodes = nodes.unwrap_or_default();
         if *self.graph.nodes != *nodes {
+            // The menu would be about another commit.
+            self.context
+                .take_if(|menu| matches!(menu.on, Target::Commit(_)));
             self.graph.nodes = nodes.into();
+        }
+    }
+
+    /// The index of the commit that is chosen in the graph.
+    pub fn selected_commit(&self) -> Option<usize> {
+        let doc = self.active_doc()?;
+        let id = self.graph.selected.as_ref()?;
+        let shown = matches!(doc.viewer, Some(Viewer::Graph));
+        let mut nodes = self.graph.nodes.iter();
+        nodes.position(|node| shown && node.id == *id)
+    }
+
+    pub fn can_run_on_commit(&self, command: Command, at: usize) -> bool {
+        if command == Command::CopyCommitId {
+            return true;
+        }
+        let repo = self.git.repo.as_ref();
+        let node = self.graph.nodes.get(at);
+        // The current branch has it already.
+        let is_head = node.is_some_and(is_head);
+        let changes = matches!(command, Command::CherryPick | Command::RebaseHere);
+        repo.is_some_and(|repo| repo.operation.is_none()) && !(changes && is_head)
+    }
+
+    pub fn run_on_commit(&mut self, command: Command, at: usize, tx: &mut Tx) {
+        let Some(node) = self.graph.nodes.get(at) else {
+            return;
+        };
+        let (id, is_merge) = (node.id.clone(), node.parents.len() > 1);
+        match command {
+            Command::CherryPick => self.pick(id, is_merge, false),
+            Command::RevertCommit => self.pick(id, is_merge, true),
+            Command::RebaseHere => self.ask_rebase(id),
+            Command::BranchHere => {
+                let source = Source::Name(id.as_str().into());
+                self.open_picker_with(PickerKind::NewBranch, source, "", tx);
+            }
+            Command::CopyCommitId => tx.copy(id),
+            _ => {}
         }
     }
 
@@ -124,6 +172,10 @@ impl App {
         };
         self.open_diff(path, Start::Commit(commit), tx);
     }
+}
+
+fn is_head(node: &Node) -> bool {
+    node.refs.iter().any(|name| matches!(name, Ref::Head(_)))
 }
 
 fn color(index: usize, k: &Kit) -> Color {
@@ -176,7 +228,7 @@ fn drawing(node: &Node, k: &Kit) -> El {
     let square = |size: f32| [x - size / 2.0, middle - size / 2.0, size, size];
     shape = shape.rect(square(DOT), color(node.color, k));
     // The current commit is hollow.
-    if node.refs.iter().any(|name| matches!(name, Ref::Head(_))) {
+    if is_head(node) {
         shape = shape.rect(square(DOT - 3.0), k.c.page);
     }
     let width = node.width.clamp(1, MAX_COLUMNS) as f32 * COLUMN + 8.0;
@@ -187,22 +239,56 @@ fn drawing(node: &Node, k: &Kit) -> El {
         .a11y_hidden()
 }
 
-fn label(name: &Ref, k: &Kit) -> El {
+fn about(name: &Ref, k: &Kit) -> (String, Color) {
     let (name, ink) = match name {
         Ref::Head(name) => (name, k.c.text_accent),
         Ref::Branch(name) => (name, k.c.success.fg),
         Ref::Remote(name) => (name, k.c.text_muted),
         Ref::Tag(name) => (name, k.c.warning.fg),
     };
-    row()
-        .px(5.0)
-        .h(17.0)
-        .center_y()
-        .border(1.0, ink.alpha(0.5))
-        .child(text(name.clone()).font(k.ty.small).color(ink).nowrap())
+    (name.clone(), ink)
 }
 
-fn commit_row(node: &Node, selected: bool, k: &Kit) -> El {
+fn label((name, ink): (String, Color), k: &Kit) -> El {
+    row()
+        .px(LABEL_PAD)
+        .h(17.0)
+        .shrink_by(0.0)
+        .max_w(MAX_LABEL)
+        .center_y()
+        .border(1.0, ink.alpha(0.5))
+        .child(text(name).font(k.ty.small).color(ink).truncate().min_w(0.0))
+}
+
+/// How many names have room. The first one always has, as it is cut if it is long.
+fn fitting(widths: impl Iterator<Item = f32>, room: f32) -> usize {
+    let ends = widths.scan(0.0, |used, width| {
+        *used += width.min(MAX_LABEL) + GAP;
+        Some(*used)
+    });
+    ends.take_while(|used| *used <= room).count().max(1)
+}
+
+/// The names of a commit that have room, and how many more there are.
+fn labels(node: &Node, room: f32, k: &Kit) -> Vec<El> {
+    let widths = node.refs.iter().map(|name| {
+        let (name, _) = about(name, k);
+        rune::text::advance(&name, k.ty.small) + 2.0 * LABEL_PAD + 2.0
+    });
+    let count = fitting(widths, room).min(node.refs.len());
+    let shown = node.refs[..count].iter();
+    let mut labels: Vec<_> = shown.map(|name| label(about(name, k), k)).collect();
+    let more = &node.refs[count..];
+    if !more.is_empty() {
+        let names = more.iter().map(|name| about(name, k).0);
+        let names = names.collect::<Vec<_>>().join("\n");
+        let more = label((format!("+{}", more.len()), k.c.text_muted), k);
+        labels.push(more.key("more-names").help(names));
+    }
+    labels
+}
+
+fn commit_row(at: usize, node: &Node, selected: bool, width: f32, k: &Kit) -> El {
     let id = node.id.clone();
     let faint = |label: &str| {
         text(label.to_owned())
@@ -220,8 +306,11 @@ fn commit_row(node: &Node, selected: bool, k: &Kit) -> El {
         .center_y()
         .hover(k.c.hover)
         .on_press(move |app: &mut App| app.select_commit(id.clone()))
+        .on_secondary_press(move |app: &mut App, press, _| {
+            app.context = Some(ContextMenu::new(press, Target::Commit(at)));
+        })
         .child(drawing(node, k))
-        .children(node.refs.iter().map(|name| label(name, k)))
+        .children(labels(node, width * 0.3, k))
         .child(
             text(node.title.clone())
                 .font(k.ty.small)
@@ -240,7 +329,7 @@ fn commit_row(node: &Node, selected: bool, k: &Kit) -> El {
     if selected { row.fill(k.c.pressed) } else { row }
 }
 
-pub fn view(app: &App, height: f32, k: &Kit) -> El {
+pub fn view(app: &App, [width, height]: [f32; 2], k: &Kit) -> El {
     let nodes = Rc::clone(&app.graph.nodes);
     if nodes.is_empty() {
         let note = if app.graph.known {
@@ -268,7 +357,7 @@ pub fn view(app: &App, height: f32, k: &Kit) -> El {
                 None => "graph-more".into(),
             },
             move |_: &App, at| match nodes.get(at) {
-                Some(node) => commit_row(node, chosen.as_ref() == Some(&node.id), &kit),
+                Some(node) => commit_row(at, node, chosen.as_ref() == Some(&node.id), width, &kit),
                 None => row().w_full().h(ROW).center().child(
                     Button::new("Load More")
                         .variant(ButtonVariant::Ghost)
@@ -357,6 +446,11 @@ fn details(app: &App, node: &Node, height: f32, k: &Kit) -> El {
             .px(12.0)
             .pb(8.0),
     );
+    if !node.refs.is_empty() {
+        let all = node.refs.iter().map(|name| label(about(name, k), k));
+        let names = row().key("commit-names").w_full().flex_wrap().gap(6.0);
+        body = body.child(names.px(12.0).pb(8.0).children(all));
+    }
     let files = known.iter().flat_map(|details| &details.files);
     for file in files {
         let (letter, ink) = git::badge(file.state, k);
@@ -399,4 +493,18 @@ fn details(app: &App, node: &Node, height: f32, k: &Kit) -> El {
         .child(el().w_full().h(1.0).fill(k.c.border_base))
         .child(header)
         .child(k.scroll_bar(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_names_leave_room_for_the_title() {
+        let of = |widths: &[f32], room| fitting(widths.iter().copied(), room);
+        assert_eq!(of(&[40.0; 10], 200.0), 4);
+        assert_eq!(of(&[40.0; 2], 200.0), 2);
+        assert_eq!(of(&[500.0; 3], 100.0), 1);
+        assert_eq!(of(&[500.0; 3], 400.0), 2);
+    }
 }

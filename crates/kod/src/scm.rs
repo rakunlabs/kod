@@ -6,15 +6,16 @@ use std::rc::Rc;
 
 use kod_core::command::Command;
 use kod_core::file::{LoadError, Loaded};
+use kod_core::git::graph::Touched;
 use kod_core::git::repo::{self, Branch};
-use kod_core::git::{Entry, FileState, with_change};
+use kod_core::git::{Commit, Entry, FileState, Operation, Stash, with_change};
 use rune::{El, Icon, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit, TextArea,
     file_icon,
 };
 
-use crate::app::{App, DocId, Message, Prompt};
+use crate::app::{App, Doc, DocId, Message, Prompt};
 use crate::git;
 use crate::history::Start;
 use crate::picker::{PickerKind, Source};
@@ -45,6 +46,8 @@ icons! {
     OPEN, "kod-open", "M9.5 13.5H3.5V2.5H9.5L12.5 5.5V8";
     FETCH, "kod-fetch", "M13 5A5.5 5.5 0 0 0 3 6M3 2.5V6H6.5M3 11A5.5 5.5 0 0 0 13 10M13 13.5V10H9.5";
     PULL, "kod-pull", "M8 2V12M4 8L8 12L12 8M3 14H13";
+    STASH, "kod-stash", "M2.5 9V13.5H13.5V9M8 2V9.5M5 6.5L8 9.5L11 6.5";
+    UNSTASH, "kod-unstash", "M2.5 9V13.5H13.5V9M8 10V2.5M5 5.5L8 2.5L11 5.5";
     PUSH, "kod-push", "M8 14V4M4 8L8 4L12 8M3 2H13";
 }
 
@@ -81,6 +84,15 @@ pub struct Scm {
     pub amend: bool,
     /// What [`Prompt::Discard`] is about.
     pub asked: Vec<Entry>,
+    /// What [`Prompt::Rebase`] is about: a branch or a commit.
+    pub onto: Option<String>,
+    /// What [`Prompt::DeleteStash`] is about.
+    pub asked_stash: Option<Stash>,
+    /// A document to stage once it is saved.
+    pub resolving: Option<DocId>,
+    /// The id of the stash that is open in the list, and its files once they are known. Each has
+    /// the commit that it is in.
+    open_stash: Option<(String, Vec<(String, Touched)>)>,
     /// They run one after the other, as git locks the repository.
     jobs: VecDeque<Job>,
     /// The label, `files` and `commits` of the job that runs.
@@ -94,6 +106,10 @@ impl Default for Scm {
             message: TextEdit::new(""),
             amend: false,
             asked: Vec::new(),
+            onto: None,
+            asked_stash: None,
+            resolving: None,
+            open_stash: None,
             jobs: VecDeque::new(),
             running: None,
         }
@@ -140,14 +156,39 @@ impl App {
             Command::UnstageFile => !self.own_entries(true).is_empty(),
             Command::StageAll => !changes.changed.is_empty() || !changes.untracked.is_empty(),
             Command::UnstageAll => !changes.staged.is_empty(),
+            Command::GoOn => repo.operation.is_some() && changes.conflicts.is_empty(),
+            Command::SkipCommit => repo.operation.is_some_and(Operation::can_skip),
+            Command::Abort => repo.operation.is_some(),
+            Command::MergeBranch | Command::RebaseOnto => repo.operation.is_none(),
+            Command::Stash => {
+                let lists = [&changes.staged, &changes.changed, &changes.untracked];
+                changes.conflicts.is_empty() && lists.iter().any(|list| !list.is_empty())
+            }
+            Command::ApplyStash | Command::PopStash => !repo.stashes.is_empty(),
+            Command::ForcePush => repo.upstream.is_some(),
             _ => true,
         }
     }
 
     /// What git says about the active file.
     fn own_entries(&self, staged: bool) -> Vec<Entry> {
-        let path = self.active_doc().and_then(|doc| doc.path.as_deref());
-        let (Some(path), Some(repo)) = (path, &self.git.repo) else {
+        self.active_doc()
+            .map_or(Vec::new(), |doc| self.entries_of(doc, staged))
+    }
+
+    /// Git says that the file has conflicts.
+    pub fn git_waits_for(&self, doc: &Doc) -> bool {
+        let mut entries = self.entries_of(doc, false).into_iter();
+        entries.any(|entry| entry.state == FileState::Conflict)
+    }
+
+    pub fn stage_doc(&mut self, id: DocId) {
+        let entries = self.doc(id).map(|doc| self.entries_of(doc, false));
+        self.stage(entries.unwrap_or_default());
+    }
+
+    fn entries_of(&self, doc: &Doc, staged: bool) -> Vec<Entry> {
+        let (Some(path), Some(repo)) = (doc.path.as_deref(), &self.git.repo) else {
             return Vec::new();
         };
         let changes = &repo.changes;
@@ -172,10 +213,25 @@ impl App {
             Command::GitFetch => self.git_do("Fetching", false, repo::fetch),
             Command::GitPull => self.git_do("Pulling", true, repo::pull),
             Command::GitPush => self.git_do("Pushing", false, repo::push),
-            Command::SwitchBranch => {
-                if let Some(repo) = &self.git.repo {
-                    let top = repo.top.clone();
-                    self.spawn(move || Message::Branches(repo::branches(&top)));
+            Command::ForcePush => self.prompt = Some(Prompt::ForcePush),
+            Command::SwitchBranch => self.ask_branch(PickerKind::Branches),
+            Command::MergeBranch => self.ask_branch(PickerKind::Merge),
+            Command::RebaseOnto => self.ask_branch(PickerKind::Rebase),
+            Command::Abort => self.prompt = Some(Prompt::Abort),
+            Command::GoOn | Command::SkipCommit => {
+                let operation = self.git.repo.as_ref().and_then(|repo| repo.operation);
+                if let Some(operation) = operation {
+                    self.git_do("Going on", true, move |top| match command {
+                        Command::SkipCommit => operation.skip(top),
+                        _ => operation.go_on(top),
+                    });
+                }
+            }
+            Command::Stash => self.open_picker(PickerKind::Stash, tx),
+            Command::ApplyStash | Command::PopStash => {
+                let newest = self.git.repo.as_ref().and_then(|repo| repo.stashes.first());
+                if let Some(stash) = newest.cloned() {
+                    self.unstash(stash, command == Command::PopStash);
                 }
             }
             Command::NewBranch => self.open_picker(PickerKind::NewBranch, tx),
@@ -357,11 +413,115 @@ impl App {
         }
     }
 
-    pub fn branches_came(&mut self, branches: Vec<Branch>, tx: &mut Tx) {
+    fn ask_branch(&mut self, kind: PickerKind) {
+        if let Some(repo) = &self.git.repo {
+            let top = repo.top.clone();
+            self.spawn(move || {
+                let mut branches = repo::branches(&top, kind != PickerKind::Branches);
+                branches.retain(|branch| !branch.current || kind == PickerKind::Branches);
+                Message::Branches(kind, branches)
+            });
+        }
+    }
+
+    pub fn branches_came(&mut self, kind: PickerKind, branches: Vec<Branch>, tx: &mut Tx) {
         if !self.has_dialog() {
             let source = Source::Branches(branches.into());
-            self.open_picker_with(PickerKind::Branches, source, "", tx);
+            self.open_picker_with(kind, source, "", tx);
         }
+    }
+
+    pub fn merge(&mut self, branch: String) {
+        self.git_do("Merging", true, move |top| repo::merge(top, &branch));
+    }
+
+    /// `onto` is a branch or a commit.
+    pub fn ask_rebase(&mut self, onto: String) {
+        self.scm.onto = Some(onto);
+        self.prompt = Some(Prompt::Rebase);
+    }
+
+    pub fn rebase_asked(&mut self) {
+        if let Some(onto) = self.scm.onto.take() {
+            self.git_do("Rebasing", true, move |top| repo::rebase(top, &onto));
+        }
+    }
+
+    pub fn pick(&mut self, id: String, is_merge: bool, undo: bool) {
+        let label = if undo { "Reverting" } else { "Cherry-picking" };
+        self.git_do(label, true, move |top| repo::pick(top, &id, is_merge, undo));
+    }
+
+    pub fn abort_operation(&mut self) {
+        if let Some(operation) = self.git.repo.as_ref().and_then(|repo| repo.operation) {
+            self.git_do("Aborting", true, move |top| operation.abort(top));
+        }
+    }
+
+    pub fn force_push(&mut self) {
+        self.git_do("Pushing", false, repo::force_push);
+    }
+
+    pub fn stash(&mut self, message: String) {
+        self.git_do("Stashing", true, move |top| repo::stash(top, &message));
+    }
+
+    fn unstash(&mut self, stash: Stash, delete: bool) {
+        self.git_do("Applying", true, move |top| {
+            if delete {
+                stash.pop(top)
+            } else {
+                stash.apply(top)
+            }
+        });
+    }
+
+    fn ask_delete_stash(&mut self, stash: Stash) {
+        self.scm.asked_stash = Some(stash);
+        self.prompt = Some(Prompt::DeleteStash);
+    }
+
+    pub fn delete_asked_stash(&mut self) {
+        if let Some(stash) = self.scm.asked_stash.take() {
+            self.git_do("Deleting", false, move |top| stash.delete(top));
+        }
+    }
+
+    /// Shows the files of a stash in the list, or hides them.
+    fn toggle_stash(&mut self, stash: Stash) {
+        let open = self.scm.open_stash.take();
+        let Some(repo) = &self.git.repo else { return };
+        if open.is_some_and(|(id, _)| id == stash.id) {
+            return;
+        }
+        let top = repo.top.clone();
+        self.scm.open_stash = Some((stash.id.clone(), Vec::new()));
+        self.spawn(move || Message::StashFiles {
+            files: stash.files(&top),
+            id: stash.id,
+        });
+    }
+
+    pub fn stash_files_came(&mut self, id: &str, files: Vec<(String, Touched)>) {
+        if let Some((open, known)) = &mut self.scm.open_stash
+            && open == id
+        {
+            *known = files;
+        }
+    }
+
+    fn open_stashed(&mut self, stash: &Stash, id: String, file: &Touched, tx: &mut Tx) {
+        let Some(repo) = &self.git.repo else { return };
+        let path = full_path(&repo.top, &file.path);
+        let commit = Commit {
+            id,
+            author: "Stash".into(),
+            date: stash.date.clone(),
+            title: stash.title.clone(),
+            path: file.path.clone(),
+            from: file.from.clone(),
+        };
+        self.open_diff(path, Start::Commit(commit), tx);
     }
 
     pub fn switch_branch(&mut self, branch: Branch) {
@@ -474,6 +634,10 @@ pub fn switches(app: &App, k: &Kit) -> El {
 enum Row {
     Title(Group, usize),
     File(Group, Entry),
+    Stashes(usize),
+    Stash(Stash),
+    /// The commit that has the file, and the file.
+    Stashed(Stash, String, Touched),
 }
 
 pub fn panel(app: &App, k: &Kit) -> El {
@@ -587,6 +751,11 @@ pub fn panel(app: &App, k: &Kit) -> El {
         .on_toggle(App::toggle_amend)
         .build(k)
         .key("amend");
+    let stash = small_button(&STASH, Command::Stash.title())
+        .disabled(!app.can_run_scm(Command::Stash))
+        .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::Stash, tx))
+        .build(k)
+        .key("scm-stash");
     let unsaved = app.docs.iter().filter(|doc| {
         let path = doc.path.as_deref();
         doc.dirty && path.is_some_and(|path| path.starts_with(&repo.top))
@@ -602,6 +771,29 @@ pub fn panel(app: &App, k: &Kit) -> El {
         .pt(8.0)
         .gap(6.0)
         .child(remote)
+        .children(repo.operation.map(|operation| {
+            let button = |command: Command, label: &str| {
+                Button::new(label)
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .disabled(app.scm.running.is_some() || !app.can_run_scm(command))
+                    .on_press(move |app: &mut App, tx: &mut Tx| app.run(command, tx))
+                    .build(k)
+                    .key(command.id())
+            };
+            let skip = operation.can_skip();
+            let buttons = row()
+                .gap(4.0)
+                .child(button(Command::GoOn, "Continue"))
+                .children(skip.then(|| button(Command::SkipCommit, "Skip")))
+                .child(button(Command::Abort, "Abort"));
+            col()
+                .key("scm-operation")
+                .w_full()
+                .gap(6.0)
+                .child(small(operation.title()).color(k.c.warning.fg))
+                .child(buttons)
+        }))
         .child(message)
         .child(
             row()
@@ -609,7 +801,9 @@ pub fn panel(app: &App, k: &Kit) -> El {
                 .gap(12.0)
                 .center_y()
                 .child(commit)
-                .child(amend),
+                .child(amend)
+                .child(el().grow(1.0))
+                .child(stash),
         )
         .children(unsaved.map(|note| faint(&note).color(k.c.warning.fg)));
 
@@ -627,6 +821,16 @@ pub fn panel(app: &App, k: &Kit) -> El {
         }
     }
     let nothing = rows.is_empty();
+    if !repo.stashes.is_empty() {
+        rows.push(Row::Stashes(repo.stashes.len()));
+    }
+    for stash in &repo.stashes {
+        rows.push(Row::Stash(stash.clone()));
+        let open = app.scm.open_stash.as_ref();
+        let files = open.filter(|(id, _)| *id == stash.id);
+        let files = files.into_iter().flat_map(|(_, files)| files);
+        rows.extend(files.map(|(id, file)| Row::Stashed(stash.clone(), id.clone(), file.clone())));
+    }
     let rows: Rc<[Row]> = rows.into();
     let (keys, kit) = (Rc::clone(&rows), k.clone());
     let list = col().key("scm-rows").w_full().virtual_rows(
@@ -635,10 +839,16 @@ pub fn panel(app: &App, k: &Kit) -> El {
         move |_: &App, at| match &keys[at] {
             Row::Title(group, _) => format!("scm-{group:?}").into(),
             Row::File(group, entry) => format!("scm-{group:?}-{}", entry.path).into(),
+            Row::Stashes(_) => "stashes".into(),
+            Row::Stash(stash) => format!("stash-{}", stash.id).into(),
+            Row::Stashed(_, id, file) => format!("stashed-{id}-{}", file.path).into(),
         },
         move |_: &App, at| match &rows[at] {
             Row::Title(group, count) => title_row(*group, *count, &kit),
             Row::File(group, entry) => file_row(*group, entry, &kit),
+            Row::Stashes(count) => list_title("Stashes", *count, &kit),
+            Row::Stash(stash) => stash_row(stash, &kit),
+            Row::Stashed(stash, id, file) => stashed_row(stash, id, file, &kit),
         },
     );
     let list = col()
@@ -705,6 +915,82 @@ fn title_row(group: Group, count: usize, k: &Kit) -> El {
         })],
         Group::Changed | Group::Untracked => vec![discard(), stage()],
     };
+    list_title(group.title(), count, k).children(buttons)
+}
+
+fn stash_row(stash: &Stash, k: &Kit) -> El {
+    let button = |glyph, label: &str, id: &str, act: fn(&mut App, Stash)| {
+        let own = stash.clone();
+        small_button(glyph, label)
+            .on_press(move |app: &mut App, _: &mut Tx| act(app, own.clone()))
+            .build(k)
+            .key(format!("stash-{id}-{}", stash.id))
+    };
+    let buttons = [
+        button(&DISCARD, "Delete Stash", "delete", App::ask_delete_stash),
+        button(&UNSTASH, "Apply and Keep", "apply", |app, stash| {
+            app.unstash(stash, false);
+        }),
+        button(&PUSH, "Apply and Delete", "pop", |app, stash| {
+            app.unstash(stash, true);
+        }),
+    ];
+    let own = stash.clone();
+    row()
+        .role("button")
+        .label(stash.title.clone())
+        .w_full()
+        .h(ROW)
+        .pl(14.0)
+        .pr(8.0)
+        .gap(6.0)
+        .center_y()
+        .hover(k.c.hover)
+        .hover_group()
+        .on_press(move |app: &mut App, _: &mut Tx| app.toggle_stash(own.clone()))
+        .child(rune::icon(&STASH, 14.0).color(k.c.text_muted))
+        .child(
+            text(stash.title.clone())
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .help(format!("{}\n{}", stash.title, stash.date))
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(row().group_opacity(0.0, 1.0).children(buttons))
+}
+
+fn stashed_row(stash: &Stash, id: &str, file: &Touched, k: &Kit) -> El {
+    let (letter, color) = git::badge(file.state, k);
+    let name = file.path.rsplit('/').next().unwrap_or_default();
+    let (own, commit, touched) = (stash.clone(), id.to_owned(), file.clone());
+    row()
+        .role("button")
+        .label(file.path.clone())
+        .w_full()
+        .h(ROW)
+        .pl(34.0)
+        .pr(8.0)
+        .gap(6.0)
+        .center_y()
+        .hover(k.c.hover)
+        .on_press(move |app: &mut App, tx: &mut Tx| {
+            app.open_stashed(&own, commit.clone(), &touched, tx);
+        })
+        .child(rune::icon(file_icon(name), 14.0))
+        .child(
+            text(file.path.clone())
+                .font(k.ty.small)
+                .color(color)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(text(letter).font(k.ty.small_medium).color(color).w(12.0))
+}
+
+fn list_title(title: &'static str, count: usize, k: &Kit) -> El {
     row()
         .w_full()
         .h(ROW)
@@ -712,18 +998,13 @@ fn title_row(group: Group, count: usize, k: &Kit) -> El {
         .pr(8.0)
         .gap(6.0)
         .center_y()
-        .child(
-            text(group.title())
-                .font(k.ty.small_medium)
-                .color(k.c.text_base),
-        )
+        .child(text(title).font(k.ty.small_medium).color(k.c.text_base))
         .child(
             text(count.to_string())
                 .font(k.ty.small)
                 .color(k.c.text_faint),
         )
         .child(el().grow(1.0))
-        .children(buttons)
 }
 
 fn file_row(group: Group, entry: &Entry, k: &Kit) -> El {

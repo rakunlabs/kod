@@ -2336,3 +2336,172 @@ fn a_large_file_waits_for_typing_to_pause() {
     wait(&mut rt, "the mark", |app| !app.docs[0].changes.is_empty());
     assert_eq!(rt.state.docs[0].changes[0].lines, 0..1);
 }
+
+/// Two branches that change the same line of `a.txt`. The current one is `work`.
+#[cfg(test)]
+fn diverged() -> tempfile::TempDir {
+    let dir = repository(&[("a.txt", "start\nold\nend\n")]);
+    let commit = |text: &str, title: &str| {
+        fs::write(dir.path().join("a.txt"), text).unwrap();
+        run_git(dir.path(), &["commit", "-qam", title]);
+    };
+    run_git(dir.path(), &["switch", "-qc", "other"]);
+    commit("start\ntheirs\nend\n", "Theirs");
+    run_git(dir.path(), &["switch", "-q", "work"]);
+    commit("start\nours\nend\n", "Ours");
+    dir
+}
+
+#[test]
+fn merges_and_resolves_conflicts() {
+    use kod_core::command::Command;
+    let dir = diverged();
+    let path = dir.path().join("a.txt");
+    let mut rt = open(&[dir.path(), &path]);
+    wait(&mut rt, "git", |app| {
+        app.active.is_some() && app.git.head == "work"
+    });
+    rt.update(|app, tx| app.run(Command::ShowGit, tx));
+    rt.update(|app, tx| app.run(Command::MergeBranch, tx));
+    wait(&mut rt, "the branches", |app| app.picker.is_some());
+    rt.settle_all();
+    press(&mut rt, Key::Enter, Mods::NONE);
+    let operation = |app: &App| app.git.repo.as_ref().and_then(|repo| repo.operation);
+    wait(&mut rt, "the conflict", |app| {
+        operation(app).is_some()
+            && app.docs[0].conflicts.len() == 1
+            && app.docs[0].conflicts.has_versions()
+    });
+    assert!(rt.state.notice.take().unwrap().contains("conflicts"));
+    assert!(!rt.state.can_run(Command::GoOn));
+    // Both the text and the versions above it can choose.
+    rt.settle_all();
+    assert!(rt.find("take-Incoming-0").is_some());
+    click(&mut rt, "version-Both-0");
+    assert_eq!(rt.state.docs[0].edit.text, "start\nours\ntheirs\nend\n");
+    rt.update(|app, tx| app.run(Command::Undo, tx));
+    wait(&mut rt, "the conflict", |app| {
+        app.docs[0].conflicts.len() == 1
+    });
+    click(&mut rt, "take-Incoming-0");
+    assert_eq!(rt.state.docs[0].edit.text, "start\ntheirs\nend\n");
+    click(&mut rt, "resolve");
+    wait(&mut rt, "staging", |app| app.can_run(Command::GoOn));
+    click(&mut rt, "git.continue");
+    wait(&mut rt, "the merge", |app| operation(app).is_none());
+    assert_eq!(rt.state.notice, None);
+    assert!(rt.find("conflict-bar").is_none());
+
+    // The same for a rebase, which is given up.
+    run_git(dir.path(), &["reset", "-q", "--hard", "HEAD^"]);
+    rt.update(|app, _| app.refresh_files());
+    rt.update(|app, _| app.ask_rebase("other".into()));
+    assert_eq!(rt.state.prompt, Some(Prompt::Rebase));
+    click(&mut rt, "prompt-accept");
+    wait(&mut rt, "the rebase", |app| operation(app).is_some());
+    rt.state.notice = None;
+    click(&mut rt, "git.abort");
+    click(&mut rt, "prompt-accept");
+    wait(&mut rt, "the end", |app| operation(app).is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "start\nours\nend\n");
+}
+
+#[test]
+fn stashes_and_picks_commits() {
+    use kod_core::command::Command;
+    let dir = repository(&[("a.txt", "a\n")]);
+    run_git(dir.path(), &["switch", "-qc", "other"]);
+    fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+    run_git(dir.path(), &["add", "."]);
+    run_git(dir.path(), &["commit", "-qm", "Add b"]);
+    for tag in 0..12 {
+        run_git(dir.path(), &["tag", &format!("v0.{tag}.0")]);
+    }
+    run_git(dir.path(), &["switch", "-q", "work"]);
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "changed\n").unwrap();
+    let mut rt = open(&[dir.path(), &path]);
+    wait(&mut rt, "git", |app| {
+        app.active.is_some() && app.can_run(Command::Stash)
+    });
+    rt.update(|app, tx| app.run(Command::ShowGit, tx));
+    rt.settle_all();
+    click(&mut rt, "scm-stash");
+    rt.settle_all();
+    type_text(&mut rt, "Later");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    let stashes = |app: &App| app.git.repo.as_ref().map_or(0, |repo| repo.stashes.len());
+    wait(&mut rt, "the stash", |app| {
+        stashes(app) == 1 && app.docs[0].edit.text == "a\n"
+    });
+    let stash = rt.state.git.repo.as_ref().unwrap().stashes[0].clone();
+    assert_eq!(stash.title, "Later");
+    click(&mut rt, &format!("stash-{}", stash.id));
+    let file = format!("stashed-{}-a.txt", stash.id);
+    for _ in 0..300 {
+        rt.frame(1.0 / 60.0);
+        if rt.find(&file).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    click(&mut rt, &file);
+    wait(&mut rt, "the difference", |app| {
+        app.shown_texts() == Some(&["a\n".into(), "changed\n".into()])
+    });
+    click(&mut rt, &format!("stash-pop-{}", stash.id));
+    wait(&mut rt, "the changes", |app| {
+        stashes(app) == 0 && app.docs[0].edit.text == "changed\n"
+    });
+
+    rt.update(|app, tx| app.run(Command::GitGraph, tx));
+    wait(&mut rt, "the graph", |app| app.graph.len() == 2);
+    rt.settle_all();
+    // The tags that have no room are in one label.
+    assert!(rt.find("more-names").is_some());
+    let at = (0..2).find(|&at| rt.state.can_run_on_commit(Command::CherryPick, at));
+    rt.update(|app, tx| app.run_on_commit(Command::CherryPick, at.unwrap(), tx));
+    wait(&mut rt, "the commit", |app| app.graph.len() == 3);
+    assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "b\n");
+    assert_eq!(rt.state.notice, None);
+}
+
+#[test]
+fn lists_the_breakpoints() {
+    use kod_core::command::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (dir.path().join("a.go"), dir.path().join("b.go"));
+    for path in [&first, &second] {
+        fs::write(path, "one\ntwo\nthree\n").unwrap();
+    }
+    let mut rt = open(&[&first]);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    let first_id = rt.state.docs[0].id;
+    rt.update(|app, _| app.toggle_breakpoint(first_id, 2));
+    rt.update(|app, _| app.open_file(second.clone(), None));
+    wait(&mut rt, "the file", |app| app.docs.len() == 2);
+    let second_id = rt.state.docs[1].id;
+    rt.update(|app, _| app.toggle_breakpoint(second_id, 1));
+    rt.settle_all();
+    click(&mut rt, "breakpoints");
+    rt.settle_all();
+    let point = format!("point-{}-2", first.display());
+    click(&mut rt, &point);
+    wait(&mut rt, "the line", |app| {
+        let doc = app.active_doc().unwrap();
+        doc.id == first_id && doc.edit.line_of_byte(doc.edit.focus) == 2
+    });
+    click(&mut rt, &format!("point-on-{}-2", first.display()));
+    let sent = |app: &App, path: &Path| {
+        let sent = app.debug.breakpoints.request(path, &kod_rpc::Paths::Local);
+        sent["breakpoints"].as_array().unwrap().len()
+    };
+    assert_eq!(sent(&rt.state, &first), 0);
+    click(&mut rt, &format!("point-remove-{}-2", first.display()));
+    assert_eq!(rt.state.debug.breakpoints.count(), 1);
+    rt.update(|app, tx| app.run(Command::RemoveBreakpoints, tx));
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    assert_eq!(rt.state.debug.breakpoints.count(), 0);
+    assert!(rt.find("breakpoints").is_none());
+}

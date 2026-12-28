@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use kod_core::command::Command;
 use kod_core::file::{self, Format, LoadError, Loaded, SaveError, Stamp};
-use kod_core::git::graph::{Details, Node};
+use kod_core::git::graph::{Details, Node, Touched};
 use kod_core::git::repo::Branch;
 use kod_core::git::{Author, Change, Commit, Status};
 use kod_core::runnable::Found;
@@ -26,6 +26,7 @@ use rune_kit::shell::{PaneState, TabDragState, TabReorder};
 use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 
 use crate::columns::Columns;
+use crate::conflicts::Conflicts;
 use crate::debug::{Debug, Prepared, SessionId};
 use crate::files::{Changes, Files, TREE};
 use crate::find::{self, Find};
@@ -127,6 +128,7 @@ pub struct Doc {
     /// The text for which a wait was started, and the last one that stayed the same during it.
     pub rest: (Option<u64>, Option<u64>),
     pub runs: Runnables,
+    pub conflicts: Conflicts,
     /// For a file such as CSV.
     pub columns: Option<Columns>,
     /// The text that is going to be saved by itself.
@@ -232,6 +234,14 @@ pub enum Prompt {
     Replace,
     /// Whether to lose the changes of [`Scm::asked`].
     Discard,
+    /// Whether to lose what was done since a merge or rebase began.
+    Abort,
+    /// Whether to put the current branch on [`Scm::onto`].
+    Rebase,
+    /// Whether to replace the branch on the remote.
+    ForcePush,
+    /// Whether to lose [`Scm::asked_stash`].
+    DeleteStash,
     /// The file changed on disk since it was opened.
     Overwrite(DocId),
     /// Whether [`Trust::asking`] may run code.
@@ -312,7 +322,12 @@ pub enum Message {
     },
     /// What the last commit says.
     LastCommit(Option<String>),
-    Branches(Vec<Branch>),
+    /// For a picker that chooses one of them.
+    Branches(PickerKind, Vec<Branch>),
+    StashFiles {
+        id: String,
+        files: Vec<(String, Touched)>,
+    },
     Graph {
         count: usize,
         nodes: Option<Vec<Node>>,
@@ -648,7 +663,8 @@ impl App {
                 Message::GitDone(result) => self.git_done(result),
                 Message::Reread { id, result } => self.reread(id, result),
                 Message::LastCommit(message) => self.last_message_came(message),
-                Message::Branches(branches) => self.branches_came(branches, tx),
+                Message::Branches(kind, branches) => self.branches_came(kind, branches, tx),
+                Message::StashFiles { id, files } => self.stash_files_came(&id, files),
                 Message::Graph { count, nodes } => self.graph_came(count, nodes),
                 Message::CommitDetails { id, details } => self.details_came(&id, details),
                 Message::Authors { id, lines } => self.authors_came(id, lines),
@@ -682,6 +698,7 @@ impl App {
         changed |= self.sync_typing();
         changed |= self.sync_find();
         changed |= self.sync_peek();
+        changed |= self.sync_conflicts(tx);
         self.sync_rest();
         changed |= self.sync_debug();
         changed |= self.sync_runs();
@@ -770,6 +787,7 @@ impl App {
                 self.active_doc().is_some_and(|doc| doc.viewer.is_none())
             }
             command if command.is_for_debugger() => self.can_debug(command),
+            command if command.is_for_conflicts() => self.can_run_conflicts(),
             command if command.is_for_find() => self.find.open,
             command if command.is_for_files() => self.can_run_files(command),
             CloseTab | NextTab | PreviousTab => self.active.is_some(),
@@ -792,7 +810,11 @@ impl App {
             NewerChange => self.can_step_change(false),
             StageChange | DiscardChange => self.can_use_git(),
             StageFile | UnstageFile | StageAll | UnstageAll | Commit | GitFetch | GitPull
-            | GitPush | SwitchBranch | NewBranch => self.can_run_scm(command),
+            | GitPush | ForcePush | SwitchBranch | NewBranch | MergeBranch | RebaseOnto | GoOn
+            | SkipCommit | Abort | Stash | ApplyStash | PopStash => self.can_run_scm(command),
+            CherryPick | RevertCommit | RebaseHere | BranchHere | CopyCommitId => self
+                .selected_commit()
+                .is_some_and(|at| self.can_run_on_commit(command, at)),
             ShowGit | ShowFiles | GitGraph => self.root.is_some(),
             OpenChanges | FileHistory | OpenOnWeb | CopyWebLink => self.can_use_git(),
             command if What::of(command).is_some() => {
@@ -941,14 +963,31 @@ impl App {
             | Command::GitFetch
             | Command::GitPull
             | Command::GitPush
+            | Command::ForcePush
             | Command::SwitchBranch
-            | Command::NewBranch => {
+            | Command::NewBranch
+            | Command::MergeBranch
+            | Command::RebaseOnto
+            | Command::GoOn
+            | Command::SkipCommit
+            | Command::Abort
+            | Command::Stash
+            | Command::ApplyStash
+            | Command::PopStash => {
                 if self.can_run_scm(command) {
                     self.run_scm(command, tx);
                 } else {
                     self.notice = Some("There is nothing for git to do here".into());
                 }
             }
+            Command::CherryPick
+            | Command::RevertCommit
+            | Command::RebaseHere
+            | Command::BranchHere
+            | Command::CopyCommitId => match self.selected_commit() {
+                Some(at) => self.run_on_commit(command, at, tx),
+                None => self.notice = Some("Choose a commit in the Git Graph first".into()),
+            },
             Command::ShowGit => self.show_side(Side::Git, tx),
             Command::ShowFiles => self.show_side(Side::Files, tx),
             Command::GitGraph => self.open_graph(tx),
@@ -994,6 +1033,7 @@ impl App {
             }
             Command::Quit => tx.request_quit(),
             _ if command.is_for_debugger() => self.run_debug(command, tx),
+            _ if command.is_for_conflicts() => self.run_conflicts(command, tx),
             _ if command.is_for_find() => self.run_find(command, tx),
             _ if command.is_for_files() => self.run_files(command, tx),
             _ => match What::of(command) {
@@ -1208,6 +1248,7 @@ impl App {
             authors: Authors::default(),
             rest: (None, None),
             runs: Runnables::default(),
+            conflicts: Conflicts::default(),
             columns: None,
             auto_saving: None,
             len: loaded.text.len(),
@@ -1676,7 +1717,8 @@ impl App {
             return;
         };
         let revision = doc.edit.content_revision();
-        if doc.is_large() && doc.rest.0 != Some(revision) {
+        let waits = doc.is_large() || !doc.conflicts.is_empty();
+        if waits && doc.rest.0 != Some(revision) {
             // The first look at a file doesn't have to wait.
             let delay = if doc.rest.0.is_none() {
                 Duration::ZERO
@@ -1793,6 +1835,8 @@ impl App {
             Some(Prompt::CloseTabs) => self.closing.clear(),
             Some(Prompt::Replace) => self.find.plan.clear(),
             Some(Prompt::Discard) => self.scm.asked.clear(),
+            Some(Prompt::Rebase) => self.scm.onto = None,
+            Some(Prompt::DeleteStash) => self.scm.asked_stash = None,
             Some(Prompt::Trust) => self.answer_trust(false, tx),
             _ => {}
         }
@@ -1813,6 +1857,10 @@ impl App {
             Some(Prompt::Move) => self.move_asked(),
             Some(Prompt::Replace) => self.replace_planned_files(tx),
             Some(Prompt::Discard) => self.discard_asked(),
+            Some(Prompt::Abort) => self.abort_operation(),
+            Some(Prompt::Rebase) => self.rebase_asked(),
+            Some(Prompt::ForcePush) => self.force_push(),
+            Some(Prompt::DeleteStash) => self.delete_asked_stash(),
             Some(Prompt::Overwrite(id)) => {
                 if let Some(path) = self.doc(id).and_then(|doc| doc.path.clone()) {
                     self.write(id, path, true);
@@ -1833,7 +1881,16 @@ impl App {
                 }
             }
             Some(Prompt::Quit) => tx.quit(),
-            Some(Prompt::Delete { .. } | Prompt::Move | Prompt::Replace | Prompt::Discard) => {}
+            Some(
+                Prompt::Delete { .. }
+                | Prompt::Move
+                | Prompt::Replace
+                | Prompt::Discard
+                | Prompt::Abort
+                | Prompt::Rebase
+                | Prompt::ForcePush
+                | Prompt::DeleteStash,
+            ) => {}
             Some(Prompt::Overwrite(id)) => self.reload(id),
             Some(Prompt::Trust) => self.answer_trust(false, tx),
             None => {}

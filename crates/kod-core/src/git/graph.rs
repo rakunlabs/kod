@@ -83,7 +83,7 @@ fn parse(output: &str) -> Vec<Node> {
                 .collect(),
             author: next()?,
             date: next()?,
-            refs: parse_refs(&next()?),
+            refs: in_order(parse_refs(&next()?)),
             title: next()?,
             ..Node::default()
         })
@@ -115,6 +115,30 @@ fn parse_refs(refs: &str) -> Vec<Ref> {
         (name == "HEAD").then(|| Ref::Head(name.to_owned()))
     });
     refs.collect()
+}
+
+/// The most useful names first: branches, and then tags from the newest version to the oldest.
+fn in_order(mut refs: Vec<Ref>) -> Vec<Ref> {
+    // `v0.10` is newer than `v0.9`.
+    fn version(name: &str) -> Vec<(u64, &str)> {
+        let parts = name.split_inclusive(|c: char| !c.is_ascii_digit());
+        let parts = parts.map(|part| {
+            let digits = part.trim_end_matches(|c: char| !c.is_ascii_digit());
+            (digits.parse().unwrap_or(0), &part[digits.len()..])
+        });
+        parts.collect()
+    }
+    let kind = |name: &Ref| match name {
+        Ref::Head(_) => 0,
+        Ref::Branch(_) => 1,
+        Ref::Remote(_) => 2,
+        Ref::Tag(_) => 3,
+    };
+    refs.sort_by(|a, b| match (a, b) {
+        (Ref::Tag(a), Ref::Tag(b)) => version(b).cmp(&version(a)),
+        _ => kind(a).cmp(&kind(b)),
+    });
+    refs
 }
 
 /// Gives each commit its column and the lines of its row. Children have to come first.
@@ -348,6 +372,13 @@ mod tests {
         ];
         assert_eq!(parse_refs(refs), expected);
         assert_eq!(parse_refs("HEAD"), [Ref::Head("HEAD".into())]);
+        let tags = ["v0.9.0", "v0.10.0", "v0.10.1"].map(|tag| Ref::Tag(tag.into()));
+        let mut all = tags.to_vec();
+        all.push(Ref::Branch("x".into()));
+        let ordered = in_order(all);
+        assert_eq!(ordered[0], Ref::Branch("x".into()));
+        let [old, new, newest] = tags;
+        assert_eq!(ordered[1..], [newest, new, old]);
         let files = parse_files("\0\nM\0a b\0R090\0old\0new\0D\0c\0");
         let shown: Vec<_> = files
             .iter()

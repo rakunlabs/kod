@@ -159,6 +159,13 @@ pub const ENTRIES: &[Entry] = &[
         control: Control::Switch,
     },
     Entry {
+        name: "merge_versions",
+        group: "Text",
+        title: "Versions of conflicts",
+        help: "Show both versions side by side above a file with conflicts.",
+        control: Control::Switch,
+    },
+    Entry {
         name: "terminal_font",
         group: "Terminal",
         title: "Terminal font",

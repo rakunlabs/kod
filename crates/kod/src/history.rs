@@ -25,12 +25,12 @@ const AUTHORS_DELAY: std::time::Duration = std::time::Duration::from_millis(400)
 
 const BAR: f32 = 34.0;
 
-static OLDER: Icon = Icon {
+pub static OLDER: Icon = Icon {
     name: "kod-older",
     view: 16.0,
     body: r#"<path d="M9.5 3.5L5 8L9.5 12.5" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,
 };
-static NEWER: Icon = Icon {
+pub static NEWER: Icon = Icon {
     name: "kod-newer",
     view: 16.0,
     body: r#"<path d="M6.5 3.5L11 8L6.5 12.5" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,

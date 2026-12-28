@@ -6,7 +6,7 @@ use rune::{
 };
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
 
-use super::{Kind, MAX_ELEMENTS, Session, State, short_name};
+use super::{Kind, MAX_ELEMENTS, Session, State, breakpoints, short_name};
 use crate::app::App;
 use crate::view::shortcut;
 
@@ -71,15 +71,19 @@ pub fn panel(app: &App, room: f32, cx: &mut Cx<App>, k: &Kit) -> Option<El> {
         });
     let width = cx.layout_size("debug-panel").map_or(800.0, |size| size[0]);
     let line = || el().w(1.0).h_full().fill(k.c.border_muted);
+    let points = if debug.session.is_some() { 0.2 } else { 0.35 };
     let mut body = row().w_full().grow(1.0).min_h(0.0);
     if let Some(session) = &debug.session {
         body = body
-            .child(calls(session, k).w(width * 0.25))
+            .child(calls(session, k).w(width * 0.2))
             .child(line())
-            .child(variables(session, k).w(width * 0.37))
+            .child(variables(session, k).w(width * 0.3))
             .child(line());
     }
-    let body = body.child(console(app, k).grow(1.0).min_w(0.0));
+    let body = body
+        .child(console(app, k).grow(1.0).min_w(0.0))
+        .child(line())
+        .child(breakpoints::list(app, k).w(width * points));
     let panel = col()
         .key("debug-panel")
         .w_full()

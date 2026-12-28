@@ -39,6 +39,12 @@ pub enum PickerKind {
     History,
     Branches,
     NewBranch,
+    /// The branch to merge into the current one.
+    Merge,
+    /// The branch to put the current one on.
+    Rebase,
+    /// The message for changes that are put aside.
+    Stash,
     Rename,
     Actions,
     /// When a breakpoint stops.
@@ -86,6 +92,8 @@ pub enum Choice {
     Branch(usize),
     /// The name of a new one.
     NewBranch(String),
+    /// The message, or nothing.
+    Stash(String),
     /// The new name.
     Rename(String),
     /// An index in [`Source::Offers`].
@@ -210,14 +218,15 @@ impl App {
                 let found = search::fuzzy(&rows, &query, rows.len());
                 found.into_iter().map(Choice::Commit).collect()
             }
-            PickerKind::Branches => {
+            PickerKind::Branches | PickerKind::Merge | PickerKind::Rebase => {
                 let Source::Branches(list) = &picker.source else {
                     return;
                 };
                 let names: Vec<_> = list.iter().map(|branch| &branch.name).collect();
                 let found = search::fuzzy(&names, &query, names.len()).into_iter();
                 let name = branch_name(&query);
-                let new = !name.is_empty() && !names.contains(&&name);
+                let creates = picker.kind == PickerKind::Branches;
+                let new = creates && !name.is_empty() && !names.contains(&&name);
                 let found = found.map(Choice::Branch);
                 found
                     .chain(new.then_some(Choice::NewBranch(name)))
@@ -241,6 +250,7 @@ impl App {
                 let new = (!name.is_empty() && !same).then(|| Choice::Rename(name.into()));
                 new.into_iter().collect()
             }
+            PickerKind::Stash => vec![Choice::Stash(query.trim().into())].into(),
             PickerKind::Condition => vec![Choice::Condition(query.trim().into())].into(),
             PickerKind::Ex => Ex::parse(&query).map(Choice::Ex).into_iter().collect(),
             PickerKind::Pattern { .. } => {
@@ -418,7 +428,12 @@ impl App {
                 if let Source::Branches(list) = source
                     && !list[index].current
                 {
-                    self.switch_branch(list[index].clone());
+                    let branch = list[index].clone();
+                    match kind {
+                        PickerKind::Merge => self.merge(branch.name),
+                        PickerKind::Rebase => self.ask_rebase(branch.name),
+                        _ => self.switch_branch(branch),
+                    }
                 }
             }
             Choice::NewBranch(name) => {
@@ -428,6 +443,7 @@ impl App {
                 };
                 self.create_branch(name, from);
             }
+            Choice::Stash(message) => self.stash(message),
             Choice::Rename(name) => self.rename(name),
             Choice::Ex(command) => self.run_ex(command, tx),
             Choice::Pattern(pattern) => {

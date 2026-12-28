@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 
 use kod_core::git::follow_lines;
 use kod_rpc::Paths;
-use rune::{Icon, Tx};
-use rune_kit::Kit;
+use rune::{El, Icon, Tx, col, row, text};
 use rune_kit::code_editor::GutterMarker;
+use rune_kit::{Checkbox, ControlSize, IconButton, IconButtonVariant, Kit};
 use serde_json::{Map, Value, json};
 
 use super::Purpose;
-use crate::app::{App, Doc, DocId};
+use crate::app::{App, Doc, DocId, Place};
 use crate::files::moved_path;
 use crate::picker::{PickerKind, Source};
 
@@ -37,11 +37,15 @@ static HERE: Icon = Icon {
     body: r#"<path d="M4 3L12.5 8L4 13Z" fill="currentColor"/>"#,
 };
 
+const ROW: f32 = 22.0;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Breakpoint {
     line: usize,
     /// It only stops when this is true.
     condition: Option<String>,
+    /// The program doesn't stop there for now.
+    off: bool,
     /// The debugger's number for it.
     id: Option<i64>,
     /// Whether the debugger has a place for it. `None` when there is no debugger.
@@ -69,6 +73,7 @@ impl Breakpoints {
                 Some(Breakpoint {
                     line: usize::try_from(point["line"].as_u64()?).ok()?,
                     condition: point["condition"].as_str().map(str::to_owned),
+                    off: point["off"] == true,
                     ..Breakpoint::default()
                 })
             });
@@ -83,9 +88,15 @@ impl Breakpoints {
 
     fn to_state(&self) -> Value {
         let files = self.0.iter().map(|(path, file)| {
-            let points = file.points.iter().map(|point| match &point.condition {
-                Some(condition) => json!({ "line": point.line, "condition": condition }),
-                None => json!({ "line": point.line }),
+            let points = file.points.iter().map(|point| {
+                let mut state = json!({ "line": point.line });
+                if let Some(condition) = &point.condition {
+                    state["condition"] = condition.as_str().into();
+                }
+                if point.off {
+                    state["off"] = true.into();
+                }
+                state
             });
             (path.to_string_lossy().into_owned(), points.collect())
         });
@@ -102,6 +113,10 @@ impl Breakpoints {
         self.0 = moved.collect();
     }
 
+    pub fn count(&self) -> usize {
+        self.0.values().map(|file| file.points.len()).sum()
+    }
+
     pub fn files(&self) -> impl Iterator<Item = &Path> {
         self.0.keys().map(PathBuf::as_path)
     }
@@ -109,7 +124,7 @@ impl Breakpoints {
     /// What to send for a file. It replaces all of its breakpoints.
     pub fn request(&self, file: &Path, paths: &Paths) -> Value {
         let points = self.0.get(file).into_iter().flat_map(|file| &file.points);
-        let points = points.map(|point| {
+        let points = points.filter(|point| !point.off).map(|point| {
             let mut wanted = json!({ "line": point.line + 1 });
             if let Some(condition) = &point.condition {
                 wanted["condition"] = condition.as_str().into();
@@ -129,7 +144,8 @@ impl Breakpoints {
     pub fn confirmed(&mut self, file: &Path, body: &Value) {
         let answers = body["breakpoints"].as_array().into_iter().flatten();
         if let Some(file) = self.0.get_mut(file) {
-            for (point, answer) in file.points.iter_mut().zip(answers) {
+            let sent = file.points.iter_mut().filter(|point| !point.off);
+            for (point, answer) in sent.zip(answers) {
                 point.id = answer["id"].as_i64();
                 point.verified = Some(answer["verified"] == true);
             }
@@ -215,6 +231,12 @@ impl App {
         self.sync_breakpoints();
         let file = self.debug.breakpoints.0.entry(path.clone()).or_default();
         file.text = Some(text);
+        self.change_points(path, change);
+    }
+
+    /// Changes the breakpoints of a file, which doesn't have to be open.
+    fn change_points(&mut self, path: PathBuf, change: impl FnOnce(&mut Vec<Breakpoint>)) {
+        let file = self.debug.breakpoints.0.entry(path.clone()).or_default();
         change(&mut file.points);
         if let Some(session) = &mut self.debug.session {
             let arguments = self.debug.breakpoints.request(&path, &session.paths);
@@ -225,6 +247,13 @@ impl App {
             .0
             .retain(|_, file| !file.points.is_empty());
         self.keep_breakpoints();
+    }
+
+    pub fn remove_breakpoints(&mut self) {
+        let files: Vec<_> = self.debug.breakpoints.files().map(Path::to_owned).collect();
+        for path in files {
+            self.change_points(path, Vec::clear);
+        }
     }
 
     /// Keeps the breakpoints for the next start.
@@ -274,17 +303,23 @@ pub fn marks(app: &App, doc: &Doc, k: &Kit) -> Vec<GutterMarker> {
         .map(|point| {
             let known = point.verified != Some(false);
             let glyph = match point.condition {
+                _ if point.off => &UNKNOWN,
                 _ if !known => &UNKNOWN,
                 Some(_) => &CONDITION,
                 None => &BREAKPOINT,
             };
             let help = match &point.condition {
+                _ if point.off => "This breakpoint is off".to_owned(),
                 _ if !known => "The debugger has no code for this line".to_owned(),
                 Some(condition) => format!("Stops when {condition}"),
                 None => "Breakpoint".to_owned(),
             };
             GutterMarker::new(format!("break-{}", point.line), point.line, glyph)
-                .color(k.c.danger.icon)
+                .color(if point.off {
+                    k.c.text_faint
+                } else {
+                    k.c.danger.icon
+                })
                 .label("Breakpoint")
                 .help(help)
         })
@@ -300,6 +335,133 @@ pub fn marks(app: &App, doc: &Doc, k: &Kit) -> Vec<GutterMarker> {
         marks.push(here.color(color).label("The program is here").priority(1));
     }
     marks
+}
+
+/// All breakpoints, those of the open folder first. A click goes to the line.
+pub fn list(app: &App, k: &Kit) -> El {
+    let root = app.root.as_deref();
+    let files = app.debug.breakpoints.0.iter();
+    let mut files: Vec<_> = files.collect();
+    files.sort_by_key(|(path, _)| !root.is_some_and(|root| path.starts_with(root)));
+    let small = |label: String| text(label).font(k.ty.small).color(k.c.text_faint);
+    let mut rows = Vec::new();
+    for (path, file) in files {
+        let shown = root.and_then(|root| path.strip_prefix(root).ok());
+        let shown = shown.unwrap_or(path).display().to_string();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        for point in &file.points {
+            rows.push(point_row(path, file, point, &name, &shown, k));
+        }
+    }
+    let nothing = rows.is_empty().then(|| {
+        small("Click beside a line number to set one".into())
+            .wrap()
+            .px(10.0)
+    });
+    let clear = small_button(k.glyph.close, "Remove All Breakpoints")
+        .on_press(|app: &mut App, _: &mut Tx| app.remove_breakpoints())
+        .build(k)
+        .key("points-clear");
+    let header = row()
+        .w_full()
+        .h(ROW)
+        .pl(10.0)
+        .pr(6.0)
+        .center_y()
+        .child(small("Breakpoints".into()).grow(1.0))
+        .children(nothing.is_none().then_some(clear));
+    col()
+        .key("debug-points")
+        .h_full()
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(header)
+        .children(nothing)
+        .children(rows)
+}
+
+fn small_button(glyph: &'static Icon, label: &str) -> IconButton {
+    IconButton::new(glyph)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label(label)
+}
+
+fn point_row(path: &Path, file: &File, point: &Breakpoint, name: &str, shown: &str, k: &Kit) -> El {
+    let line = point.line;
+    let id = format!("{}-{line}", path.display());
+    let code = file
+        .text
+        .as_ref()
+        .and_then(|(_, text)| text.lines().nth(line));
+    let about = match (&point.condition, code) {
+        (Some(condition), _) => format!("if {condition}"),
+        (None, Some(code)) => {
+            let code = code.trim();
+            code[..code.floor_char_boundary(200)].to_owned()
+        }
+        _ => String::new(),
+    };
+    let (switched, removed, opened) = (path.to_owned(), path.to_owned(), path.to_owned());
+    let on = Checkbox::new(!point.off)
+        .hide_label()
+        .label(format!("Stop at {name}:{}", line + 1))
+        .on_toggle(move |app: &mut App| {
+            app.change_points(switched.clone(), |points| {
+                if let Some(point) = points.iter_mut().find(|point| point.line == line) {
+                    point.off = !point.off;
+                    (point.id, point.verified) = (None, None);
+                }
+            });
+        })
+        .build(k)
+        .key(format!("point-on-{id}"));
+    let remove = small_button(k.glyph.close, "Remove Breakpoint")
+        .on_press(move |app: &mut App, _: &mut Tx| {
+            app.change_points(removed.clone(), |points| {
+                points.retain(|point| point.line != line);
+            });
+        })
+        .build(k)
+        .key(format!("point-remove-{id}"));
+    let ink = if point.off {
+        k.c.text_faint
+    } else {
+        k.c.text_base
+    };
+    row()
+        .key(format!("point-{id}"))
+        .role("button")
+        .label(format!("{shown}:{}", line + 1))
+        .w_full()
+        .h(ROW)
+        .pl(10.0)
+        .pr(6.0)
+        .gap(6.0)
+        .center_y()
+        .hover(k.c.hover)
+        .hover_group()
+        .on_press(move |app: &mut App, _: &mut Tx| {
+            app.open_file(opened.clone(), Some(Place::new(line, 0..0)));
+        })
+        .child(on)
+        .child(
+            text(format!("{name}:{}", line + 1))
+                .font(k.ty.small)
+                .color(ink)
+                .nowrap()
+                .help(format!("{shown}:{}", line + 1)),
+        )
+        .child(
+            text(about)
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(row().group_opacity(0.0, 1.0).child(remove))
 }
 
 #[cfg(test)]
@@ -326,5 +488,16 @@ mod tests {
         assert_eq!(verified(&all), [Some(true), Some(true)]);
         all.forget_session();
         assert_eq!(verified(&all), [None, None]);
+        // One that is off is kept but not sent, and the answers are for the others.
+        let state = json!({ "/a": [{ "line": 2, "off": true }, { "line": 5 }] });
+        let mut all = Breakpoints::from_state(&state);
+        assert_eq!((all.to_state(), all.count()), (state, 2));
+        let sent = all.request(Path::new("/a"), &Paths::Local);
+        assert_eq!(sent["breakpoints"], json!([{ "line": 6 }]));
+        all.confirmed(
+            Path::new("/a"),
+            &json!({ "breakpoints": [{ "verified": true }]}),
+        );
+        assert_eq!(verified(&all), [None, Some(true)]);
     }
 }

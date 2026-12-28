@@ -2,7 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Entry, ask, text, try_run};
+use std::fs;
+
+use super::graph::{Touched, details};
+use super::{Entry, FileState, ask, text, try_run};
+use crate::conflict;
 
 type Done = Result<(), String>;
 
@@ -31,8 +35,15 @@ fn paths_of(entries: &[Entry]) -> Vec<String> {
     paths.collect()
 }
 
-/// Puts files as they are now in the next commit.
+/// Puts files as they are now in the next commit. That also says that their conflicts are
+/// resolved, so it fails when some are left.
 pub fn stage(top: &Path, entries: &[Entry]) -> Done {
+    for entry in entries.iter().filter(|e| e.state == FileState::Conflict) {
+        let text = fs::read_to_string(top.join(&entry.path)).unwrap_or_default();
+        if !conflict::find(&text).is_empty() {
+            return Err(format!("{} still has conflicts", entry.path));
+        }
+    }
     on_paths(top, &["add", "-A"], &paths_of(entries))
 }
 
@@ -69,7 +80,198 @@ pub fn fetch(top: &Path) -> Done {
 }
 
 pub fn pull(top: &Path) -> Done {
-    try_run(top, &["pull", "--no-edit", "-q"], None).map(drop)
+    or_conflicts(top, &["pull", "--no-edit", "-q"])
+}
+
+/// Something that git goes on with after conflicts are resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Merge,
+    CherryPick,
+    Revert,
+    /// The commit it is at, and how many there are.
+    Rebase(Option<(usize, usize)>),
+}
+
+impl Operation {
+    /// Looks in the folder where git keeps the repository.
+    pub(super) fn of(dir: &Path) -> Option<Self> {
+        let number = |name: &str| {
+            let text = fs::read_to_string(dir.join(name)).ok()?;
+            text.trim().parse().ok()
+        };
+        let has = |name: &str| dir.join(name).exists();
+        // A rebase uses some of the others.
+        if has("rebase-merge") {
+            let done = number("rebase-merge/msgnum").zip(number("rebase-merge/end"));
+            Some(Self::Rebase(done))
+        } else if has("rebase-apply/rebasing") {
+            let done = number("rebase-apply/next").zip(number("rebase-apply/last"));
+            Some(Self::Rebase(done))
+        } else if has("CHERRY_PICK_HEAD") {
+            Some(Self::CherryPick)
+        } else if has("REVERT_HEAD") {
+            Some(Self::Revert)
+        } else {
+            has("MERGE_HEAD").then_some(Self::Merge)
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+            Self::Rebase(_) => "rebase",
+        }
+    }
+
+    pub fn title(self) -> String {
+        match self {
+            Self::Merge => "Merging".into(),
+            Self::CherryPick => "Cherry-picking".into(),
+            Self::Revert => "Reverting".into(),
+            Self::Rebase(None) => "Rebasing".into(),
+            Self::Rebase(Some((at, count))) => format!("Rebasing, {at} of {count}"),
+        }
+    }
+
+    /// Whether it can go on without the commit it is at.
+    pub fn can_skip(self) -> bool {
+        self != Self::Merge
+    }
+
+    pub fn go_on(self, top: &Path) -> Done {
+        or_conflicts(top, &[self.name(), "--continue"])
+    }
+
+    pub fn skip(self, top: &Path) -> Done {
+        or_conflicts(top, &[self.name(), "--skip"])
+    }
+
+    /// Makes everything as it was before.
+    pub fn abort(self, top: &Path) -> Done {
+        try_run(top, &[self.name(), "--abort"], None).map(drop)
+    }
+}
+
+/// Runs git, and says it in a simple way if there are conflicts.
+fn or_conflicts(top: &Path, args: &[&str]) -> Done {
+    try_run(top, args, None).map(drop).map_err(|e| {
+        let left = ask(top, &["ls-files", "--unmerged"]);
+        if left.is_some_and(|left| !left.is_empty()) {
+            "Some files have conflicts. Resolve and stage them first.".into()
+        } else {
+            e
+        }
+    })
+}
+
+/// Brings the commits of another branch into the current one.
+pub fn merge(top: &Path, branch: &str) -> Done {
+    or_conflicts(top, &["merge", "--no-edit", "-q", branch])
+}
+
+/// Puts the commits that only the current branch has on top of `onto`, a branch or a commit.
+pub fn rebase(top: &Path, onto: &str) -> Done {
+    or_conflicts(top, &["rebase", "-q", onto])
+}
+
+/// Makes the change of a commit again on the current branch, or if `undo`, takes it back. That of a
+/// merge is what it brought into its first parent.
+pub fn pick(top: &Path, id: &str, is_merge: bool, undo: bool) -> Done {
+    let mut args = if undo {
+        vec!["revert", "--no-edit"]
+    } else {
+        vec!["cherry-pick"]
+    };
+    if is_merge {
+        args.extend(["-m", "1"]);
+    }
+    args.push(id);
+    or_conflicts(top, &args)
+}
+
+/// Changes that were put aside.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stash {
+    /// The commit that has them.
+    pub id: String,
+    /// Such as `stash@{0}`. It changes when another one goes.
+    name: String,
+    /// Such as `2026-12-28 14:05`.
+    pub date: String,
+    /// The message, or the commit that they were made on.
+    pub title: String,
+}
+
+/// The newest first.
+pub fn stashes(top: &Path) -> Vec<Stash> {
+    let format = "--format=%H%x1f%gd%x1f%cd%x1f%gs%x1e";
+    let date = "--date=format-local:%Y-%m-%d %H:%M";
+    // With a date, `%gd` would have that in place of the number.
+    let args = ["stash", "list", format, date];
+    let output = ask(top, &args).unwrap_or_default();
+    let stashes = output.split('\x1e').enumerate().filter_map(|(at, stash)| {
+        let mut fields = stash.trim_start().splitn(4, '\x1f');
+        let id = fields.next().filter(|id| !id.is_empty())?.to_owned();
+        let date = fields.nth(1)?.to_owned();
+        let title = fields.next()?;
+        // `On main: the message`
+        let message = title.strip_prefix("On ").and_then(|t| t.split_once(": "));
+        Some(Stash {
+            id,
+            name: format!("stash@{{{at}}}"),
+            date,
+            title: message.map_or(title, |(_, message)| message).to_owned(),
+        })
+    });
+    stashes.collect()
+}
+
+/// Puts all changes aside, also new files.
+pub fn stash(top: &Path, message: &str) -> Done {
+    let mut args = vec!["stash", "push", "-q", "--include-untracked"];
+    if !message.is_empty() {
+        args.extend(["-m", message]);
+    }
+    try_run(top, &args, None).map(drop)
+}
+
+impl Stash {
+    /// Brings the changes back and keeps the stash.
+    pub fn apply(&self, top: &Path) -> Done {
+        or_conflicts(top, &["stash", "apply", "-q", &self.id])
+    }
+
+    /// Brings the changes back. The stash stays if there are conflicts.
+    pub fn pop(&self, top: &Path) -> Done {
+        self.apply(top)?;
+        self.delete(top)
+    }
+
+    pub fn delete(&self, top: &Path) -> Done {
+        if ask(top, &["rev-parse", &self.name]).as_ref() != Some(&self.id) {
+            return Err("The stashes have changed. Try again.".into());
+        }
+        try_run(top, &["stash", "drop", "-q", &self.name], None).map(drop)
+    }
+
+    /// The files in it, each with the commit that has it.
+    pub fn files(&self, top: &Path) -> Vec<(String, Touched)> {
+        let of = |id: String| {
+            let files = details(top, &id).map(|details| details.files);
+            let files = files.unwrap_or_default().into_iter();
+            files.map(move |file| (id.clone(), file))
+        };
+        // New files are in a commit of their own.
+        let new = ask(
+            top,
+            &["rev-parse", "--verify", "-q", &format!("{}^3", self.id)],
+        );
+        let new = new.into_iter().flat_map(of);
+        of(self.id.clone()).chain(new).collect()
+    }
 }
 
 /// Pushes the branch. The first time, it goes to the first remote under the same name.
@@ -86,6 +288,11 @@ pub fn push(top: &Path) -> Done {
     try_run(top, &["push", "-q", "-u", remote, "HEAD"], None).map(drop)
 }
 
+/// Replaces the branch on its remote, unless that has commits that were never fetched.
+pub fn force_push(top: &Path) -> Done {
+    try_run(top, &["push", "-q", "--force-with-lease"], None).map(drop)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Branch {
     /// Such as `main`, or `origin/main` for one that is only on a remote.
@@ -94,8 +301,9 @@ pub struct Branch {
     pub current: bool,
 }
 
-/// The branches, those with the newest commits first. Remote ones that are here too are left out.
-pub fn branches(top: &Path) -> Vec<Branch> {
+/// The branches, those with the newest commits first. Remote ones that are here too are left out,
+/// unless `all` is set.
+pub fn branches(top: &Path, all: bool) -> Vec<Branch> {
     let args = [
         "for-each-ref",
         "--sort=-committerdate",
@@ -103,10 +311,10 @@ pub fn branches(top: &Path) -> Vec<Branch> {
         "refs/heads",
         "refs/remotes",
     ];
-    parse_branches(&ask(top, &args).unwrap_or_default())
+    parse_branches(&ask(top, &args).unwrap_or_default(), all)
 }
 
-fn parse_branches(output: &str) -> Vec<Branch> {
+fn parse_branches(output: &str, all: bool) -> Vec<Branch> {
     let own = |line: &str| {
         let line = line.trim_start_matches([' ', '*']);
         line.strip_prefix("refs/heads/").map(str::to_owned)
@@ -122,7 +330,7 @@ fn parse_branches(output: &str) -> Vec<Branch> {
         }
         let name = line.trim_start().strip_prefix("refs/remotes/")?;
         let (_, short) = name.split_once('/')?;
-        let shown = short != "HEAD" && !here.iter().any(|own| own == short);
+        let shown = short != "HEAD" && (all || !here.iter().any(|own| own == short));
         shown.then(|| Branch {
             name: name.to_owned(),
             remote: true,
@@ -253,6 +461,90 @@ mod tests {
         assert!(commit(top, "", false, false).is_err());
     }
 
+    /// Two branches that change the same line. The current one is `main`.
+    fn diverged() -> tempfile::TempDir {
+        let dir = repository();
+        let top = dir.path();
+        run(top, &["switch", "-qc", "main"]).unwrap();
+        let write = |text: &str| fs::write(top.join("a"), text).unwrap();
+        write("a\n");
+        commit(top, "First", true, false).unwrap();
+        create_branch(top, "work", None).unwrap();
+        write("work\n");
+        commit(top, "Work", true, false).unwrap();
+        run(top, &["switch", "-q", "main"]).unwrap();
+        write("main\n");
+        commit(top, "Main", true, false).unwrap();
+        dir
+    }
+
+    #[test]
+    fn goes_on_after_conflicts() {
+        type Start = fn(&Path) -> Done;
+        let starts: [(Start, Operation); 3] = [
+            (|top| merge(top, "work"), Operation::Merge),
+            (|top| pick(top, "work", false, false), Operation::CherryPick),
+            (|top| rebase(top, "work"), Operation::Rebase(Some((1, 1)))),
+        ];
+        for (start, operation) in starts {
+            let dir = diverged();
+            let top = dir.path();
+            assert!(start(top).unwrap_err().contains("conflicts"));
+            let now = status(top).unwrap();
+            assert_eq!(now.operation, Some(operation));
+            let conflicts = now.changes.conflicts;
+            assert!(stage(top, &conflicts).unwrap_err().contains("still"));
+            assert!(operation.go_on(top).unwrap_err().contains("conflicts"));
+            operation.abort(top).unwrap();
+            assert_eq!(status(top).unwrap().operation, None);
+            assert_eq!(fs::read_to_string(top.join("a")).unwrap(), "main\n");
+
+            start(top).unwrap_err();
+            fs::write(top.join("a"), "both\n").unwrap();
+            stage(top, &conflicts).unwrap();
+            operation.go_on(top).unwrap();
+            let now = status(top).unwrap();
+            assert_eq!((now.operation, now.changes), (None, Default::default()));
+            assert_eq!(fs::read_to_string(top.join("a")).unwrap(), "both\n");
+        }
+        let dir = diverged();
+        rebase(dir.path(), "work").unwrap_err();
+        Operation::Rebase(None).skip(dir.path()).unwrap();
+        assert_eq!(last_message(dir.path()).unwrap(), "Work");
+        pick(dir.path(), "HEAD", false, true).unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("a")).unwrap(), "a\n");
+    }
+
+    #[test]
+    fn puts_changes_aside() {
+        let dir = diverged();
+        let top = dir.path();
+        assert_eq!(status(top).unwrap().stashes, []);
+        fs::write(top.join("a"), "x\n").unwrap();
+        fs::write(top.join("new"), "n\n").unwrap();
+        stash(top, "Some: thing").unwrap();
+        fs::write(top.join("a"), "y\n").unwrap();
+        stash(top, "").unwrap();
+        let now = status(top).unwrap();
+        assert_eq!(now.changes, Default::default());
+        let [second, first] = &now.stashes[..] else {
+            panic!("{:?}", now.stashes);
+        };
+        assert_eq!(first.title, "Some: thing");
+        assert!(second.title.contains("main"), "{second:?}");
+        let files = first.files(top);
+        let names: Vec<_> = files.iter().map(|(_, file)| &*file.path).collect();
+        assert_eq!(names, ["a", "new"]);
+        second.delete(top).unwrap();
+        // It has another number now.
+        assert!(first.delete(top).is_err());
+        let first = &status(top).unwrap().stashes[0];
+        first.pop(top).unwrap();
+        assert_eq!(fs::read_to_string(top.join("new")).unwrap(), "n\n");
+        let now = status(top).unwrap();
+        assert_eq!((now.stashes.len(), now.changes.changed.len()), (0, 1));
+    }
+
     #[test]
     fn switches_branches_and_pushes() {
         let dir = repository();
@@ -274,7 +566,28 @@ mod tests {
         assert_eq!(now.upstream.as_deref(), Some("origin/work"));
         push(top).unwrap();
         assert_eq!(status(top).unwrap().ahead, 0);
-        let all = branches(top);
+        // Another clone changes the branch, and then both have commits of their own.
+        let other = tempfile::tempdir().unwrap();
+        let other = other.path();
+        run(other, &["clone", "-q", "-b", "work", address, "."]).unwrap();
+        for (key, value) in [("user.name", "Bob"), ("user.email", "b@b.c")] {
+            run(other, &["config", key, value]).unwrap();
+        }
+        fs::write(other.join("b"), "b").unwrap();
+        commit(other, "Third", true, false).unwrap();
+        push(other).unwrap();
+        fetch(top).unwrap();
+        assert_eq!(status(top).unwrap().behind, 1);
+        pull(top).unwrap();
+        assert_eq!(status(top).unwrap().behind, 0);
+        commit(top, "Third again", false, true).unwrap();
+        assert!(push(top).is_err());
+        force_push(top).unwrap();
+        fs::write(other.join("b"), "c").unwrap();
+        commit(other, "Fourth", true, true).unwrap();
+        // It doesn't know what the first one has pushed.
+        assert!(force_push(other).is_err());
+        let all = branches(top, false);
         assert!(all.iter().all(|branch| !branch.remote), "{all:?}");
         let other = all.iter().find(|branch| !branch.current).unwrap();
         switch(top, other).unwrap();
@@ -284,7 +597,7 @@ mod tests {
     #[test]
     fn lists_remote_branches_that_are_not_here() {
         let output = "*refs/heads/main\n refs/remotes/origin/HEAD\n refs/remotes/origin/main\n refs/remotes/origin/a/b";
-        let names: Vec<_> = parse_branches(output)
+        let names: Vec<_> = parse_branches(output, false)
             .into_iter()
             .map(|branch| (branch.name, branch.remote, branch.current))
             .collect();
@@ -293,5 +606,6 @@ mod tests {
             ("origin/a/b".to_owned(), true, false),
         ];
         assert_eq!(names, expected);
+        assert_eq!(parse_branches(output, true)[1].name, "origin/main");
     }
 }

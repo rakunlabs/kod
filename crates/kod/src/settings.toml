@@ -54,6 +54,9 @@
 # Show buttons that run and debug tests and programs next to them.
 # run_buttons = true
 
+# Show both versions side by side above a file with conflicts.
+# merge_versions = true
+
 # Show a file you only look at in a temporary tab, with a slanted name. The next file
 # replaces it. Changing the file or double clicking its tab keeps it.
 # temporary_tabs = true

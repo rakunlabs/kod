@@ -13,6 +13,7 @@ use rune_kit::syntax::SyntaxTheme;
 
 use crate::app::{App, Doc, editor_key, scroll_key};
 use crate::colors;
+use crate::conflicts;
 use crate::runs;
 
 /// The space that the editor leaves around the text, and next to the line numbers.
@@ -166,7 +167,8 @@ pub fn draw(editor: &mut El, app: &App, doc: &Doc, scroll: f32, height: f32, k: 
     if settings.line_author {
         layer = layer.children(author(app, doc, k));
     }
-    let buttons = runs::buttons(app, doc, lines, k);
+    let mut buttons = runs::buttons(app, doc, lines.clone(), k);
+    buttons.extend(conflicts::buttons(app, doc, lines, k));
     if let Some(pane) = find(editor, "code-pane") {
         // The text is the last one.
         let at = pane.children.len().saturating_sub(1);

@@ -22,6 +22,7 @@ use rune_kit::{
 use crate::app::{App, CARET_KEY, Doc, Prompt, START_KEY, editor_key};
 use crate::colors;
 use crate::columns;
+use crate::conflicts;
 use crate::crumbs;
 use crate::debug;
 use crate::files;
@@ -79,14 +80,15 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
 
     let mut main = col().key("main").w_full().h_full().fill(k.c.page);
     let syntax = theme.syntax(dark, &k);
+    let room = cx.layout_size("main").map_or(600.0, |size| size[1]);
     main = match app.active_doc() {
         Some(doc) => main
             .child(tab_bar(app, cx, &k, &mut layer))
             .children(crumbs::bar(app, doc, &k))
+            .children(conflicts::panel(app, doc, room, syntax, &k))
             .child(editor(app, doc, syntax, cx, &k, &mut layer)),
         None => main.child(welcome(&k)),
     };
-    let room = cx.layout_size("main").map_or(600.0, |size| size[1]);
     main = main.children(debug::panel(app, room, cx, &k));
     main = main.children(terminal::panel(app, &syntax, room, cx, &k));
 
@@ -511,6 +513,7 @@ fn editor(
         })
         .on_change(move |app: &mut App, _| app.edited(id))
         .line_fills(here)
+        .line_fills(conflicts::fills(doc, k))
         .line_fills_include_gutter(true);
     if let Some(columns) = &doc.columns {
         let separator = columns.separator;
@@ -853,6 +856,9 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         },
         PickerKind::Branches => ("Switch Branch", "Branch, or the name of a new one"),
         PickerKind::NewBranch => ("New Branch", "Name"),
+        PickerKind::Merge => ("Merge Branch", "Branch to merge into the current one"),
+        PickerKind::Rebase => ("Rebase onto Branch", "Branch to put the current one on"),
+        PickerKind::Stash => ("Stash Changes", "Message, if you like"),
         PickerKind::History => ("File History", "Commit, author or date"),
         PickerKind::Rename => ("Rename", "New name"),
         PickerKind::Actions => ("Fix or Change", "Change"),
@@ -993,6 +999,8 @@ fn picker_row(index: usize, choice: &Choice, source: &Source, k: &Kit) -> PopupI
             PopupItem::new(id, branch.name.clone()).trailing(detail(about.into()))
         }
         Choice::NewBranch(name) => PopupItem::new(id, format!("Create branch {name}")),
+        Choice::Stash(message) if message.is_empty() => PopupItem::new(id, "Stash all changes"),
+        Choice::Stash(message) => PopupItem::new(id, format!("Stash as {message}")),
         Choice::Condition(condition) if condition.is_empty() => {
             PopupItem::new(id, "Always stop here")
         }
@@ -1143,6 +1151,25 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             .help("Switch Branch")
             .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::SwitchBranch, tx));
         left = left.child(branch);
+    }
+    if let Some(operation) = app.git.repo.as_ref().and_then(|repo| repo.operation) {
+        let operation = label(operation.title())
+            .color(k.c.warning.fg)
+            .key("operation")
+            .role("button")
+            .help("Show Git")
+            .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::ShowGit, tx));
+        left = left.child(operation);
+    }
+    let count = app.debug.breakpoints.count();
+    if count > 0 {
+        let plural = if count == 1 { "" } else { "s" };
+        let points = label(format!("{count} breakpoint{plural}"))
+            .key("breakpoints")
+            .role("button")
+            .help("Show Breakpoints")
+            .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::ShowBreakpoints, tx));
+        right = right.child(points);
     }
     if let Some(doc) = doc {
         for server in app
@@ -1317,6 +1344,43 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
                 "What is not staged will be lost. This can't be undone.".into(),
                 "",
                 "Discard",
+            )
+        }
+        Prompt::Abort => (
+            "Go back to how it was before?".into(),
+            "What you have resolved since then will be lost. This can't be undone.".into(),
+            "",
+            "Abort",
+        ),
+        Prompt::Rebase => {
+            let onto = app.scm.onto.as_deref().unwrap_or_default();
+            let is_id = onto.len() >= 40 && onto.bytes().all(|b| b.is_ascii_hexdigit());
+            let onto = if is_id { &onto[..8] } else { onto };
+            (
+                format!("Rebase {} onto {onto}?", app.git.head),
+                "Its own commits are made again and get new ids. If you have pushed them, you \
+                 need Force Push after this."
+                    .into(),
+                "",
+                "Rebase",
+            )
+        }
+        Prompt::ForcePush => (
+            format!("Force push {}?", app.git.head),
+            "This replaces the branch on the remote. Others who use it will have to update \
+             theirs. git refuses if the remote has commits that you haven't fetched."
+                .into(),
+            "",
+            "Force Push",
+        ),
+        Prompt::DeleteStash => {
+            let stash = app.scm.asked_stash.as_ref();
+            let title = stash.map_or("", |stash| &stash.title);
+            (
+                format!("Delete the stash {title}?"),
+                "The changes in it will be lost.".into(),
+                "",
+                "Delete",
             )
         }
         Prompt::Overwrite(id) => (

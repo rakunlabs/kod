@@ -36,6 +36,8 @@ pub enum Target {
     Files,
     /// The text of the active document.
     Text(DocId),
+    /// A commit in the graph, by its index.
+    Commit(usize),
 }
 
 enum Item {
@@ -124,6 +126,16 @@ const FILES_MENU: &[Option<Command>] = &[
     Some(Command::DeleteFiles),
     None,
     Some(Command::RevealFile),
+];
+
+const COMMIT_MENU: &[Option<Command>] = &[
+    Some(Command::BranchHere),
+    None,
+    Some(Command::CherryPick),
+    Some(Command::RevertCommit),
+    Some(Command::RebaseHere),
+    None,
+    Some(Command::CopyCommitId),
 ];
 
 impl App {
@@ -274,6 +286,7 @@ pub fn context_menu(app: &App, k: &Kit, layer: &mut Vec<El>) {
     let entries = match on {
         Target::Tab(_) => TAB_MENU,
         Target::Files => FILES_MENU,
+        Target::Commit(_) => COMMIT_MENU,
         Target::Text(_) => &[],
     };
     for entry in entries {
@@ -314,6 +327,7 @@ fn command_item(app: &App, command: Command, on: Target) -> MenuItem {
     let enabled = match on {
         Target::Tab(id) => app.can_run_on_tab(command, id),
         Target::Files => app.can_run_files(command),
+        Target::Commit(at) => app.can_run_on_commit(command, at),
         Target::Text(_) => app.can_run(command),
     };
     MenuItem::new(command.title())
@@ -325,6 +339,7 @@ fn command_item(app: &App, command: Command, on: Target) -> MenuItem {
             match on {
                 Target::Tab(id) => app.run_on_tab(command, id, tx),
                 Target::Files => app.run_files(command, tx),
+                Target::Commit(at) => app.run_on_commit(command, at, tx),
                 Target::Text(_) => app.run(command, tx),
             }
         })

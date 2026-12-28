@@ -375,7 +375,7 @@ pub fn view(app: &App, doc: &Doc, viewer: &Viewer, [width, height]: [f32; 2], k:
     let id = doc.id;
     match viewer {
         Viewer::Settings => settings::page(app, height, k),
-        Viewer::Graph => graph::view(app, height, k),
+        Viewer::Graph => graph::view(app, [width, height], k),
         Viewer::Changes { .. } => history::view(app, id, height, k),
         Viewer::Image { image, size } => {
             let room = [(width - 32.0).max(1.0), (height - 32.0).max(1.0)];

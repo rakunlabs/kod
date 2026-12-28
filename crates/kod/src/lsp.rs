@@ -28,7 +28,6 @@ pub type ServerId = u64;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// How long the pointer has to rest before a card opens or closes.
 const HOVER_DELAY: Duration = Duration::from_millis(300);
-const MAX_BACK: usize = 100;
 
 pub struct Server {
     id: ServerId,
@@ -96,15 +95,22 @@ impl Server {
     }
 }
 
-/// A problem that a server found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Server(ServerId),
+    /// By its command.
+    Linter(String),
+}
+
+/// A problem that a server or a linter found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark {
-    server: ServerId,
+    pub origin: Origin,
     pub range: Range<usize>,
     pub severity: Severity,
     pub message: String,
     /// The problem as the server wrote it.
-    raw: Value,
+    pub raw: Value,
 }
 
 enum Purpose {
@@ -177,8 +183,6 @@ pub struct Lsp {
     hover_target: Option<(DocId, usize)>,
     /// Counts pointer moves, so that an outdated timer can tell.
     hover_generation: u64,
-    /// Where the caret was before each jump.
-    back: Vec<(DocId, usize)>,
 }
 
 impl Lsp {
@@ -314,6 +318,7 @@ impl App {
         for doc in &mut self.docs {
             doc.marks.clear();
         }
+        self.restart_linters();
     }
 
     /// Stops the servers that no document needs.
@@ -341,7 +346,7 @@ impl App {
                 server.state = State::Stopped(reason);
                 self.lsp.pending.retain(|pending| pending.server != id);
                 for doc in &mut self.docs {
-                    doc.marks.retain(|mark| mark.server != id);
+                    doc.marks.retain(|mark| mark.origin != Origin::Server(id));
                 }
             }
             Event::Diagnostics { path, items } => {
@@ -351,9 +356,9 @@ impl App {
                     path_of.is_some_and(|own| server.paths.same(own, &path))
                 });
                 let Some(doc) = doc else { return };
-                doc.marks.retain(|mark| mark.server != id);
+                doc.marks.retain(|mark| mark.origin != Origin::Server(id));
                 doc.marks.extend(items.into_iter().map(|item| Mark {
-                    server: id,
+                    origin: Origin::Server(id),
                     range: item.range.to_bytes(&doc.edit.text, encoding),
                     severity: item.severity,
                     message: item.message,
@@ -613,24 +618,6 @@ impl App {
         )
     }
 
-    fn remember_place(&mut self) {
-        if let Some(doc) = self.active_doc() {
-            let place = (doc.id, doc.edit.focus);
-            self.lsp.back.push(place);
-            let extra = self.lsp.back.len().saturating_sub(MAX_BACK);
-            self.lsp.back.drain(..extra);
-        }
-    }
-
-    pub fn go_back(&mut self, tx: &mut Tx) {
-        while let Some((id, byte)) = self.lsp.back.pop() {
-            if self.doc(id).is_some() {
-                self.show_bytes(id, byte..byte, tx);
-                return;
-            }
-        }
-    }
-
     /// Goes to the first problem after the caret, or around to the first one.
     pub fn next_problem(&mut self, tx: &mut Tx) {
         let Some(doc) = self.active_doc() else { return };
@@ -717,7 +704,7 @@ fn word_start(text: &str, byte: usize) -> usize {
     text[..byte].trim_end_matches(is_word_char).len()
 }
 
-fn word_at(text: &str, byte: usize) -> Range<usize> {
+pub fn word_at(text: &str, byte: usize) -> Range<usize> {
     let byte = text.floor_char_boundary(byte);
     let rest = &text[byte..];
     let after = rest.len() - rest.trim_start_matches(is_word_char).len();

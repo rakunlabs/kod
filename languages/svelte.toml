@@ -7,3 +7,8 @@ root = ["package.json"]
 [[lsp]]
 command = "svelteserver"
 args = ["--stdio"]
+
+[[linter]]
+command = "node_modules/.bin/eslint"
+args = ["--no-color", "${file}"]
+pattern = '^\s+(?P<line>\d+):(?P<column>\d+)\s+(?P<severity>error|warning)\s+(?P<message>.+)$'

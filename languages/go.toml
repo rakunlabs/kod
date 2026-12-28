@@ -16,3 +16,17 @@ command = "dlv"
 args = ["dap", "--listen=127.0.0.1:0"]
 listens = true
 launch = { mode = "debug", program = "${fileDir}", cwd = "${root}", outputMode = "remote" }
+
+[[linter]]
+command = "golangci-lint"
+args = [
+    "run",
+    "--allow-serial-runners",
+    "--show-stats=false",
+    "--path-mode=abs",
+    "--output.text.path=stdout",
+    "--output.text.print-issued-lines=false",
+    "--output.text.colors=false",
+    "${fileDir}",
+]
+pattern = '^(?P<file>.+?):(?P<line>\d+):(?:(?P<column>\d+):)? (?P<message>.+)$'

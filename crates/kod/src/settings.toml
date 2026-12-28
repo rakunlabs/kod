@@ -30,3 +30,6 @@
 # Format a file with its language server when you save it. Files that save by themselves
 # are not formatted.
 # format_on_save = false
+
+# Check files with the linters of their language when you open and save them.
+# lint = true

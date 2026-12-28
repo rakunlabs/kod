@@ -7,3 +7,8 @@ indent = { style = "space", width = 2 }
 [[lsp]]
 command = "yaml-language-server"
 args = ["--stdio"]
+
+[[linter]]
+command = "yamllint"
+args = ["--format=parsable", "${file}"]
+pattern = '^(?P<file>.+?):(?P<line>\d+):(?:(?P<column>\d+):)? \[(?P<severity>\w+)\] (?P<message>.+)$'

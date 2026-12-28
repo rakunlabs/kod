@@ -182,7 +182,9 @@ impl App {
                 let range =
                     |bytes| kod_lsp::Range::from_bytes(&doc.edit.text, bytes, server.encoding());
                 let near = |mark: &&super::Mark| {
-                    mark.server == server.id && mark.range.start <= end && start <= mark.range.end
+                    mark.origin == super::Origin::Server(server.id)
+                        && mark.range.start <= end
+                        && start <= mark.range.end
                 };
                 let problems = doc.marks.iter().filter(near).map(|mark| {
                     // The text may have moved since the server found the problem.

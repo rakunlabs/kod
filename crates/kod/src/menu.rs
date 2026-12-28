@@ -88,13 +88,15 @@ const VIEW: Entries = &[
 ];
 
 const GO: Entries = &[
+    Some(Command::GoBack),
+    Some(Command::GoForward),
+    None,
     Some(Command::GoToFile),
     Some(Command::GoToLine),
     None,
     Some(Command::GoToDefinition),
     Some(Command::FindReferences),
     Some(Command::GoToBracket),
-    Some(Command::GoBack),
     Some(Command::NextProblem),
 ];
 

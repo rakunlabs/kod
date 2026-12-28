@@ -1254,3 +1254,92 @@ fn debugs_real_programs() {
         assert!(rt.state.debug.printed("3"), "{file}: no output");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn marks_what_linters_find() {
+    let dir = tempfile::tempdir().unwrap();
+    let packs = dir.path().join("packs");
+    fs::create_dir(&packs).unwrap();
+    let pack = r#"
+name = "Checked"
+extensions = ["checked"]
+[[linter]]
+command = "grep"
+args = ["-Hn", "bad", "${file}"]
+pattern = '^(?P<file>.+?):(?P<line>\d+):(?P<message>.+)$'
+[[linter]]
+command = "./no-such-linter"
+pattern = '(?P<line>)(?P<message>)'
+"#;
+    fs::write(packs.join("checked.toml"), pack).unwrap();
+    let path = dir.path().join("a.checked");
+    fs::write(&path, "x\n  bad one\n").unwrap();
+    let mut app = App::new(vec![path.clone()], Some(&packs));
+    app.trust.folders.push("/".into());
+    let mut rt = start(app);
+    let marks = |app: &App| {
+        let marks = app.docs.first().map(|doc| doc.marks.clone());
+        let marks = marks.unwrap_or_default().into_iter();
+        marks
+            .map(|mark| (mark.range, mark.message))
+            .collect::<Vec<_>>()
+    };
+    wait(&mut rt, "the problem", |app| !marks(app).is_empty());
+    assert_eq!(marks(&rt.state), [(4..11, "bad one".to_owned())]);
+    assert!(rt.state.linters.failed.is_empty());
+    rt.settle_all();
+    type_text(&mut rt, "bad");
+    command(&mut rt, 's');
+    wait(&mut rt, "the new problem", |app| marks(app).len() == 2);
+    assert_eq!(marks(&rt.state)[0].0, 0..4);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn goes_back_and_forward_through_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+    fs::write(&a, "line\n".repeat(50)).unwrap();
+    fs::write(&b, "other\n".repeat(50)).unwrap();
+    let mut rt = open(&[&a]);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    rt.settle_all();
+    let place = |app: &App| {
+        let doc = app.active_doc()?;
+        Some((doc.name(), doc.edit.line_of_byte(doc.edit.focus)))
+    };
+    let at = |name: &str, line| Some((name.to_owned(), line));
+    let go = |rt: &mut Runtime<App>, line: &str| {
+        press(rt, Key::Text("g".into()), Mods::CTRL);
+        rt.settle_all();
+        type_text(rt, line);
+        press(rt, Key::Enter, Mods::NONE);
+    };
+    go(&mut rt, "4");
+    go(&mut rt, "40");
+    rt.state.open_file(b.clone(), None);
+    wait(&mut rt, "the other file", |app| {
+        place(app) == at("b.txt", 0)
+    });
+    press(&mut rt, Key::Left, Mods::ALT);
+    assert_eq!(place(&rt.state), at("a.txt", 39));
+    press(&mut rt, Key::Left, Mods::ALT);
+    assert_eq!(place(&rt.state), at("a.txt", 3));
+    press(&mut rt, Key::Left, Mods::ALT);
+    assert_eq!(place(&rt.state), at("a.txt", 3), "there is nothing before");
+    press(&mut rt, Key::Right, Mods::ALT);
+    assert_eq!(place(&rt.state), at("a.txt", 39));
+    // A file that was closed opens again.
+    let id = rt.state.docs[1].id;
+    rt.state.docs.retain(|doc| doc.id != id);
+    press(&mut rt, Key::Right, Mods::ALT);
+    wait(&mut rt, "the closed file", |app| {
+        place(app) == at("b.txt", 0)
+    });
+    rt.settle_all();
+    rt.button_down(500.0, 300.0, rune::PointerButton::Back);
+    rt.button_up(500.0, 300.0, rune::PointerButton::Back);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(place(&rt.state), at("a.txt", 39));
+}

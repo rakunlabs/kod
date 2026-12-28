@@ -24,6 +24,7 @@ macro_rules! commands {
                 match self {
                     // Alt+Left moves by a word there.
                     Command::GoBack if cfg!(target_os = "macos") => &["ctrl+-"],
+                    Command::GoForward if cfg!(target_os = "macos") => &["ctrl+shift+-"],
                     $(Command::$variant => &[$($key),*],)*
                 }
             }
@@ -87,6 +88,7 @@ commands! {
     GoToDefinition, "go.definition", "Go to Definition", ["f12"];
     FindReferences, "go.references", "Find References", ["shift+f12"];
     GoBack, "go.back", "Go Back", ["alt+left"];
+    GoForward, "go.forward", "Go Forward", ["alt+right"];
     NextProblem, "go.next_problem", "Next Problem", ["f8"];
     RestartServers, "lsp.restart", "Restart Language Servers", [];
     ToggleComment, "edit.toggle_comment", "Toggle Comment", ["mod+/"];

@@ -6,8 +6,8 @@ use kod_core::wsl;
 use kod_lang::{IndentStyle, Language};
 use kod_lsp::Severity;
 use rune::{
-    Align, CloseResponse, Color, Cx, El, Keybind, LineFill, MultiCaretClick, ScrollSpec, Side,
-    Span, TextDecoration, TextHighlight, Tx, col, el, icon, row, text,
+    Align, CloseResponse, Color, Cx, El, Keybind, LineFill, MultiCaretClick, PointerButton,
+    ScrollSpec, Side, Span, TextDecoration, TextHighlight, Tx, col, el, icon, row, text,
 };
 use rune_kit::code_editor::IndentStyle as EditorIndent;
 use rune_kit::code_editor::{GutterEvent, GutterLineFill, GutterPhase};
@@ -86,6 +86,14 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
 
     let mut window = col()
         .on_wheel(|app: &mut App, wheel, _| app.zoom_wheel(wheel))
+        .on_button(|app: &mut App, button, tx| {
+            match button {
+                PointerButton::Back => app.run(Command::GoBack, tx),
+                PointerButton::Forward => app.run(Command::GoForward, tx),
+                _ => return false,
+            }
+            true
+        })
         .w_full()
         .h_full()
         .fill(k.c.page)
@@ -388,10 +396,14 @@ fn editor(
         .multi_caret_click(MultiCaretClick::Alt)
         .on_input_press(move |app: &mut App, press, _| {
             let follow = press.mods().primary() && press.clicks() == 1;
-            follow
-                && press
-                    .glyph_offset()
-                    .is_some_and(|byte| app.go_to_definition(byte))
+            let Some(byte) = press.glyph_offset().filter(|_| follow) else {
+                return false;
+            };
+            // Going back leads to what was clicked.
+            if let Some(doc) = app.doc_mut(id) {
+                doc.edit.set_caret(byte);
+            }
+            app.go_to_definition(byte)
         })
         .on_hover_offset(move |app: &mut App, byte, _| app.hovered(id, byte))
         .on_change(move |app: &mut App, _| app.edited(id))
@@ -917,6 +929,13 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 Some(reason) => name.color(k.c.warning.icon).help(reason),
                 None => name,
             });
+        }
+        let linters = doc.language.iter().flat_map(|language| &language.linter);
+        for linter in linters {
+            if let Some(reason) = app.linters.failed.get(&linter.command) {
+                let name = label(linter.command.clone()).color(k.c.warning.icon);
+                right = right.child(name.help(reason));
+            }
         }
         let count = |severity| {
             doc.marks

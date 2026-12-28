@@ -50,7 +50,7 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Alt` | Go to the menus |
 | `F12` `Ctrl+click` | Go to the definition |
 | `Shift+F12` | List where a name is used |
-| `Alt+Left` (`Ctrl+-` on macOS) | Go back |
+| `Alt+Left` `Alt+Right` (`Ctrl+-` `Ctrl+Shift+-` on macOS), or the side buttons of the mouse | Go back to where the cursor was, also in other files, and forward again |
 | `F8` | Go to the next problem |
 | `Ctrl+Space` | Show completions |
 | `Tab` `Shift+Tab` | After a completion, go to the next or previous place to fill in |
@@ -116,6 +116,7 @@ ligatures = false
 minimap = false
 auto_save = "delay"    # or "focus", "off"
 format_on_save = true
+lint = false
 ```
 
 `Choose Theme` in the View menu lists the themes and shows each one as you go through the list. With `auto_save`, kod saves a file a second after you stop typing (`"delay"`) or when you go to another window (`"focus"`). It never saves the settings file or a new file without a name by itself. `format_on_save` formats a file with its language server when you save it, but not when kod saves it by itself.
@@ -168,7 +169,33 @@ The status bar shows the server's name. If it is yellow, the server isn't runnin
 
 For files in WSL, the servers run inside WSL, so install them there.
 
-Some servers run code from the project, such as build scripts. So kod asks whether you trust a folder before it runs servers, git or a terminal there. If you say no, you can still read and edit the files, and `Restricted` in the status bar lets you change your mind. Trusting a folder includes everything in it. To stop trusting one, remove it from `state.json` next to the settings file.
+### Linters
+
+kod runs these on a file when you open and save it, and marks what they find like other problems:
+
+| Language | Linter |
+|---|---|
+| Go | [`golangci-lint`](https://golangci-lint.run) 2 |
+| Rust | `clippy`, through `rust-analyzer` |
+| JavaScript, TypeScript, Svelte | `eslint` from the project's `node_modules` |
+| Python | `ruff` |
+| Shell | `shellcheck` |
+| YAML | `yamllint` |
+
+One that is not installed does nothing. One that fails is yellow in the status bar, and pointing at it shows why. To use another, put it in the language's file. `pattern` is a regular expression for one problem, where `file`, `column` and `severity` are optional:
+
+```toml
+[[linter]]
+command = "mypy"
+args = ["--show-column-numbers", "${file}"]
+pattern = '^(?P<file>.+?):(?P<line>\d+):(?P<column>\d+): (?P<severity>\w+): (?P<message>.+)$'
+```
+
+This replaces the built-in linters of that language. `linter = []` turns them off.
+
+### Trust
+
+Some servers and linters run code from the project, such as build scripts. So kod asks whether you trust a folder before it runs servers, linters, git or a terminal there. If you say no, you can still read and edit the files, and `Restricted` in the status bar lets you change your mind. Trusting a folder includes everything in it. To stop trusting one, remove it from `state.json` next to the settings file.
 
 ### Debugging
 

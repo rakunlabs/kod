@@ -6,6 +6,7 @@ root = ["Cargo.toml"]
 
 [[lsp]]
 command = "rust-analyzer"
+settings.rust-analyzer.check.command = "clippy"
 
 [formatter]
 command = "rustfmt"

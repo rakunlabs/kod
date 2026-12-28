@@ -16,3 +16,8 @@ args = ["format", "-"]
 command = "python3"
 args = ["-m", "debugpy.adapter"]
 launch = { program = "${file}", cwd = "${root}", console = "internalConsole", subProcess = false }
+
+[[linter]]
+command = "ruff"
+args = ["check", "--quiet", "--output-format=concise", "${file}"]
+pattern = '^(?P<file>.+?):(?P<line>\d+):(?:(?P<column>\d+):)? (?P<message>.+)$'

@@ -53,8 +53,24 @@ pub struct Language {
     pub root: Vec<String>,
     #[serde(default)]
     pub lsp: Vec<Tool>,
+    #[serde(default)]
+    pub linter: Vec<Linter>,
     pub formatter: Option<Tool>,
     pub debugger: Option<Debugger>,
+}
+
+/// A program that prints the problems in a file.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Linter {
+    /// One with a `/` is a file in the project.
+    pub command: String,
+    /// `${file}` and `${fileDir}` stand for the file and its folder.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// A regular expression for a problem, with the groups `line` and `message`, and optionally
+    /// `file`, `column` and `severity`.
+    pub pattern: String,
 }
 
 /// A program that speaks the Debug Adapter Protocol, and how it starts the user's program.

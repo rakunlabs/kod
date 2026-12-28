@@ -56,7 +56,14 @@ impl Launch {
         let mut command = match paths {
             Paths::Local => {
                 // Also finds the `.cmd` files that npm installs on Windows.
-                let program = which::which(&self.command).map_err(|_| {
+                let own = self.root.join(&self.command);
+                // One with a folder in its name is in the project.
+                let name = if self.command.contains('/') {
+                    own.as_os_str()
+                } else {
+                    self.command.as_ref()
+                };
+                let program = which::which(name).map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::NotFound,
                         format!("{} is not installed", self.command),

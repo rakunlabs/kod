@@ -32,7 +32,7 @@ impl App {
     pub fn restricted(&self) -> Option<&Path> {
         let runs_code = |doc: &&Doc| {
             let language = doc.language.as_ref();
-            language.is_some_and(|language| !language.lsp.is_empty())
+            language.is_some_and(|l| !l.lsp.is_empty() || !l.linter.is_empty())
         };
         let doc = self.active_doc().filter(runs_code);
         let project = doc.and_then(|doc| doc.project.as_deref());

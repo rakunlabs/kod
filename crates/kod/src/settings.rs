@@ -47,6 +47,7 @@ pub struct Settings {
     pub minimap: bool,
     pub auto_save: AutoSave,
     pub format_on_save: bool,
+    pub lint: bool,
 }
 
 impl Default for Settings {
@@ -61,6 +62,7 @@ impl Default for Settings {
             minimap: true,
             auto_save: AutoSave::Off,
             format_on_save: false,
+            lint: true,
         }
     }
 }
@@ -121,6 +123,7 @@ pub struct Config {
     pub minimap: bool,
     pub auto_save: AutoSave,
     pub format_on_save: bool,
+    pub lint: bool,
     dir: Option<PathBuf>,
     /// The fonts that don't have to be installed.
     fonts: Vec<String>,
@@ -138,6 +141,7 @@ impl Default for Config {
             minimap: settings.minimap,
             auto_save: settings.auto_save,
             format_on_save: settings.format_on_save,
+            lint: settings.lint,
             dir: None,
             fonts: rune::text::add_static_font(DEFAULT_FONT_FILE),
         }
@@ -191,6 +195,7 @@ impl App {
         self.config.minimap = settings.minimap;
         self.config.auto_save = settings.auto_save;
         self.config.format_on_save = settings.format_on_save;
+        self.config.lint = settings.lint;
         let font = settings.font;
         let known = |name: &String| name.eq_ignore_ascii_case(&font);
         if !self.config.fonts.iter().any(known) {
@@ -317,7 +322,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 9);
+        assert_eq!(shown.len(), 10);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()

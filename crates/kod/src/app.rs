@@ -25,9 +25,11 @@ use crate::debug::{Debug, Prepared, SessionId};
 use crate::find::Find;
 use crate::git::{Base, Git};
 use crate::lines::Steps;
+use crate::lint::{Linters, Report};
 use crate::lsp::{Lsp, Mark, Reference, ServerId, Stops};
 use crate::minimap::Minimap;
 use crate::picker::{Choice, Picker, PickerKind};
+use crate::places::Places;
 use crate::settings::{Appearance, AutoSave, Config};
 use crate::status::{StatusMenus, Zoom};
 use crate::terminal::{TerminalId, Terminals};
@@ -96,7 +98,9 @@ pub struct Doc {
     /// The text on disk, as last read or written.
     saved: String,
     saved_format: Format,
-    stamp: Option<Stamp>,
+    pub stamp: Option<Stamp>,
+    /// The version that linters have checked.
+    pub linted: Option<Stamp>,
     saving: bool,
     /// It is being formatted, and saved after that. Each time has another number.
     pub formatting: Option<u64>,
@@ -229,6 +233,7 @@ pub enum Message {
         generation: u64,
     },
     References(Vec<Reference>),
+    Linted(Report),
     /// Files that are not open were changed for a server.
     FilesChanged {
         server: ServerId,
@@ -262,10 +267,12 @@ pub struct App {
     pub notice: Option<String>,
     pub prompt: Option<Prompt>,
     pub find: Find,
+    pub places: Places,
     /// The line that was last copied without selecting it.
     pub copied_line: Option<String>,
     pub picker: Option<Picker>,
     pub lsp: Lsp,
+    pub linters: Linters,
     pub git: Git,
     pub pictures: Option<Rc<Pictures>>,
     /// Counts folder searches, so that an outdated one can tell and stop.
@@ -319,9 +326,11 @@ impl App {
                 .map(|e| format!("Could not load a language pack: {e}")),
             prompt: None,
             find: Find::default(),
+            places: Places::default(),
             copied_line: None,
             picker: None,
             lsp: Lsp::default(),
+            linters: Linters::default(),
             git: Git::default(),
             pictures: None,
             search_generation: Arc::default(),
@@ -433,6 +442,7 @@ impl App {
                     }
                 }
                 Message::HoverRested { generation } => self.hover_rested(generation),
+                Message::Linted(report) => self.linted(report),
                 Message::References(found) => self.show_references(found, tx),
                 Message::FilesChanged {
                     server,
@@ -447,9 +457,11 @@ impl App {
                 }
             }
         }
+        self.sync_places();
         self.sync_font(tx);
         changed |= self.sync_trust();
         self.sync_servers();
+        self.sync_linters();
         self.sync_terminals();
         changed |= self.sync_typing();
         changed |= self.sync_find();
@@ -520,6 +532,8 @@ impl App {
             }
             command if command.is_for_debugger() => self.can_debug(command),
             CloseTab | NextTab | PreviousTab => self.active.is_some(),
+            GoBack => self.can_go(true),
+            GoForward => self.can_go(false),
             CloseTerminal => self.terminals.active().is_some(),
             TrustFolder => self.restricted().is_some(),
             TogglePreview => self.active_doc().is_some_and(viewer::has_preview),
@@ -637,7 +651,8 @@ impl App {
                     self.notice = Some("No language server can find definitions here".into());
                 }
             }
-            Command::GoBack => self.go_back(tx),
+            Command::GoBack => self.go_through_places(true, tx),
+            Command::GoForward => self.go_through_places(false, tx),
             Command::NextProblem => self.next_problem(tx),
             Command::RestartServers => self.restart_servers(),
             Command::ToggleComment => self.toggle_comment(),
@@ -830,6 +845,7 @@ impl App {
             saved: loaded.text,
             saved_format: loaded.format,
             stamp: loaded.stamp,
+            linted: None,
             saving: false,
             formatting: None,
             save_again: false,

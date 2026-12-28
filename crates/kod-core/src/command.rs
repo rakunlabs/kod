@@ -68,8 +68,12 @@ commands! {
     SearchFolder, "workspace.search", "Search in Folder", ["mod+shift+f"];
     ShowCommands, "view.commands", "Show Commands", ["mod+shift+p", "f1"];
     Complete, "edit.complete", "Show Completions", ["ctrl+space"];
+    ShowParameters, "edit.parameters", "Show Parameters", ["mod+shift+space"];
+    Rename, "edit.rename", "Rename", ["f2"];
+    FixProblem, "edit.fix", "Fix or Change", ["mod+."];
     Format, "edit.format", "Format File", ["shift+alt+f"];
     GoToDefinition, "go.definition", "Go to Definition", ["f12"];
+    FindReferences, "go.references", "Find References", ["shift+f12"];
     GoBack, "go.back", "Go Back", ["alt+left"];
     NextProblem, "go.next_problem", "Next Problem", ["f8"];
     RestartServers, "lsp.restart", "Restart Language Servers", [];

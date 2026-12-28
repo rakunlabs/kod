@@ -156,8 +156,35 @@ pub fn fuzzy<T: AsRef<str>>(items: &[T], query: &str, limit: usize) -> Vec<usize
         .collect()
 }
 
+/// Like [`fuzzy`], but items that start with `query` come first, and among equal ones the order
+/// they are in stays.
+pub fn complete<T: AsRef<str>>(items: &[T], query: &str, limit: usize) -> Vec<usize> {
+    let mut found = fuzzy(items, query, items.len());
+    if !query.is_empty() {
+        let starts = |index: usize| {
+            let start = items[index].as_ref().get(..query.len());
+            start.is_some_and(|start| start.eq_ignore_ascii_case(query))
+        };
+        // The best match is not what sets apart items that all start with the query.
+        let mut first: Vec<_> = found.iter().copied().filter(|&i| starts(i)).collect();
+        first.sort_unstable();
+        found.retain(|&index| !starts(index));
+        found.splice(..0, first);
+    }
+    found.truncate(limit);
+    found
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn completions_that_start_with_the_word_come_first() {
+        let items = ["iter().sum", "sum_all", "Sum", "as", "x"];
+        assert_eq!(complete(&items, "sum", 9), [1, 2, 0]);
+        assert_eq!(complete(&items, "su", 1), [1]);
+        assert_eq!(complete(&items, "", 2), [0, 1]);
+    }
+
     use std::fs;
 
     use super::*;

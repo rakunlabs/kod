@@ -23,7 +23,7 @@ use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 
 use crate::find::Find;
 use crate::git::{Base, Git};
-use crate::lsp::{Lsp, Mark, ServerId};
+use crate::lsp::{Lsp, Mark, Reference, ServerId, Stops};
 use crate::minimap::Minimap;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::settings::{Appearance, AutoSave, Config};
@@ -80,6 +80,8 @@ pub struct Doc {
     pub project: Option<PathBuf>,
     /// Problems in the text, by position.
     pub marks: Vec<Mark>,
+    /// The places to fill in after a completion.
+    pub stops: Option<Stops>,
     /// Where the text differs from the version in git.
     pub changes: Rc<[Change]>,
     pub base: Base,
@@ -93,6 +95,8 @@ pub struct Doc {
     saved_format: Format,
     stamp: Option<Stamp>,
     saving: bool,
+    /// It is being formatted, and saved after that. Each time has another number.
+    pub formatting: Option<u64>,
     /// Saving was asked for again while a save was running.
     save_again: bool,
     close_after_save: bool,
@@ -119,6 +123,8 @@ impl Doc {
         let grown = self.edit.text.len() as isize - self.len as isize;
         self.len = self.edit.text.len();
         self.move_marks(grown);
+        let caret = self.edit.focus;
+        self.stops.take_if(|stops| !stops.typed(grown, caret));
         grown
     }
 }
@@ -200,6 +206,17 @@ pub enum Message {
     },
     HoverRested {
         generation: u64,
+    },
+    References(Vec<Reference>),
+    /// Files that are not open were changed for a server.
+    FilesChanged {
+        server: ServerId,
+        written: Vec<PathBuf>,
+        error: Option<String>,
+    },
+    FormatTimedOut {
+        id: DocId,
+        formatting: u64,
     },
 }
 
@@ -381,19 +398,32 @@ impl App {
                 Message::GitBase { id, path, text } => self.git_base(id, path, text),
                 Message::Terminal { id, event } => self.on_terminal(id, event, tx),
                 Message::CommandRan => self.refresh_files(),
-                Message::AutoSave { id, version } => self.auto_save(id, version, tx),
+                Message::AutoSave { id, version } => self.auto_save(id, version),
                 Message::FontChecked { font, installed } => {
                     if !installed {
                         self.notice = Some(format!("The font {font} is not installed"));
                     }
                 }
                 Message::HoverRested { generation } => self.hover_rested(generation),
+                Message::References(found) => self.show_references(found, tx),
+                Message::FilesChanged {
+                    server,
+                    written,
+                    error,
+                } => self.files_changed(server, written, error),
+                Message::FormatTimedOut { id, formatting } => {
+                    let doc = self.doc(id);
+                    if doc.is_some_and(|doc| doc.formatting == Some(formatting)) {
+                        self.save_formatted(id);
+                    }
+                }
             }
         }
+        self.sync_font(tx);
         changed |= self.sync_trust();
         self.sync_servers();
         self.sync_terminals();
-        changed |= self.check_menu();
+        changed |= self.sync_typing();
         changed |= self.sync_find();
         changed |= self.sync_changes();
         self.schedule_auto_save();
@@ -434,7 +464,7 @@ impl App {
         if self.menu.is_open() || self.status_menus.is_open() {
             return false;
         }
-        if self.menu_key(event) {
+        if self.typing_key(event) {
             return true;
         }
         let escape = event.key == Key::Escape && event.mods == Mods::NONE;
@@ -459,8 +489,10 @@ impl App {
             TrustFolder => self.restricted().is_some(),
             TogglePreview => self.active_doc().is_some_and(viewer::has_preview),
             Save | SaveAs | Undo | Redo | Cut | Copy | Paste | SelectAll | Find | FindNext
-            | FindPrevious | GoToLine | Complete | Format | GoToDefinition | NextProblem
-            | ToggleComment => self.active_doc().is_some_and(|doc| doc.viewer.is_none()),
+            | FindPrevious | GoToLine | Complete | ShowParameters | Format | Rename
+            | FixProblem | GoToDefinition | FindReferences | NextProblem | ToggleComment => {
+                self.active_doc().is_some_and(|doc| doc.viewer.is_none())
+            }
             GoToFile | SearchFolder | ToggleSidebar | RefreshFiles => self.root.is_some(),
             _ => true,
         }
@@ -554,7 +586,15 @@ impl App {
             Command::SearchFolder => self.open_picker(PickerKind::Search, tx),
             Command::ShowCommands => self.open_picker(PickerKind::Commands, tx),
             Command::Complete => self.complete(),
+            Command::ShowParameters => {
+                if !self.show_call() {
+                    self.notice = Some("No language server can show parameters here".into());
+                }
+            }
             Command::Format => self.format(),
+            Command::Rename => self.start_rename(tx),
+            Command::FixProblem => self.find_actions(),
+            Command::FindReferences => self.find_references(),
             Command::GoToDefinition => {
                 if let Some(doc) = self.active_doc()
                     && !self.go_to_definition(doc.edit.focus)
@@ -742,6 +782,7 @@ impl App {
             layout: CodeLayoutHandle::new(),
             project,
             marks: Vec::new(),
+            stops: None,
             changes: Rc::new([]),
             base: Base::default(),
             minimap: Minimap::default(),
@@ -751,6 +792,7 @@ impl App {
             saved_format: loaded.format,
             stamp: loaded.stamp,
             saving: false,
+            formatting: None,
             save_again: false,
             close_after_save: false,
         });
@@ -941,9 +983,28 @@ impl App {
 
     pub fn save(&mut self, id: DocId, tx: &mut Tx) {
         let Some(doc) = self.doc(id) else { return };
-        match doc.path.clone() {
-            Some(path) => self.write(id, path, false),
-            None => self.save_as(id, tx),
+        if doc.path.is_none() {
+            return self.save_as(id, tx);
+        }
+        // Saving comes after the formatting that is still running.
+        if doc.formatting.is_some() {
+            return;
+        }
+        let formatting = self.format_first(id);
+        if let Some(doc) = self.doc_mut(id) {
+            doc.formatting = formatting;
+        }
+        if formatting.is_none() {
+            self.write_again(id);
+        }
+    }
+
+    /// Saves a document that was waiting for its formatting.
+    pub fn save_formatted(&mut self, id: DocId) {
+        if let Some(doc) = self.doc_mut(id)
+            && doc.formatting.take().is_some()
+        {
+            self.write_again(id);
         }
     }
 
@@ -1094,11 +1155,11 @@ impl App {
         }
     }
 
-    fn auto_save(&mut self, id: DocId, version: (u64, Format), tx: &mut Tx) {
+    fn auto_save(&mut self, id: DocId, version: (u64, Format)) {
         let Some(doc) = self.doc(id) else { return };
         let same = (doc.edit.content_revision(), doc.format) == version;
         if same && self.can_auto_save(doc) && self.prompt.is_none() {
-            self.save(id, tx);
+            self.write_again(id);
         }
     }
 
@@ -1164,7 +1225,11 @@ impl App {
 
     /// Saves unsaved documents one at a time, then quits.
     fn continue_quit(&mut self, tx: &mut Tx) {
-        if self.docs.iter().any(|doc| doc.saving) {
+        if self
+            .docs
+            .iter()
+            .any(|doc| doc.saving || doc.formatting.is_some())
+        {
             return;
         }
         match self.docs.iter().find(|doc| doc.dirty).map(|doc| doc.id) {

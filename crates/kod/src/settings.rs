@@ -10,6 +10,8 @@ use serde::Deserialize;
 use crate::app::{App, Message};
 use crate::theme;
 
+/// The font of everything but code. It comes with Rune.
+pub const SANS: &str = "Inter";
 const DEFAULT_FONT: &str = "OpenMono";
 const DEFAULT_FONT_FILE: &[u8] = include_bytes!("../../../assets/fonts/OpenMono-Regular.ttf");
 /// What a new settings file contains.
@@ -44,6 +46,7 @@ pub struct Settings {
     pub ligatures: bool,
     pub minimap: bool,
     pub auto_save: AutoSave,
+    pub format_on_save: bool,
 }
 
 impl Default for Settings {
@@ -57,6 +60,7 @@ impl Default for Settings {
             ligatures: true,
             minimap: true,
             auto_save: AutoSave::Off,
+            format_on_save: false,
         }
     }
 }
@@ -80,15 +84,22 @@ impl Settings {
         Ok(settings)
     }
 
+    /// The fonts of the text. One that is missing falls back to the default one.
+    fn families(&self) -> &'static str {
+        let name = self.font.replace(['"', ','], "");
+        match Family::try_intern(&format!("\"{name}\", \"{DEFAULT_FONT}\"")) {
+            Some(Family::Named(families)) => families,
+            _ => DEFAULT_FONT,
+        }
+    }
+
     /// How the text in the editor is drawn.
     fn style(&self) -> TextStyle {
-        let name = self.font.replace(['"', ','], "");
-        // A font that is missing falls back to the default one.
-        let families = format!("\"{name}\", \"{DEFAULT_FONT}\"");
         TextStyle {
-            family: Family::try_intern(&families).unwrap_or(Family::Named(DEFAULT_FONT)),
+            // Rune only draws tabs at their width in this family.
+            family: Family::Mono,
             features: if self.ligatures {
-                ""
+                "'calt' 1, 'liga' 1"
             } else {
                 "'calt' 0, 'liga' 0"
             },
@@ -100,11 +111,16 @@ impl Settings {
 /// The settings in use, and where they come from.
 pub struct Config {
     pub style: TextStyle,
+    /// What [`Family::Mono`] stands for.
+    pub families: &'static str,
+    /// What it stands for in the window.
+    families_shown: &'static str,
     /// The index in [`theme::all`].
     pub theme: usize,
     pub appearance: Appearance,
     pub minimap: bool,
     pub auto_save: AutoSave,
+    pub format_on_save: bool,
     dir: Option<PathBuf>,
     /// The fonts that don't have to be installed.
     fonts: Vec<String>,
@@ -115,10 +131,13 @@ impl Default for Config {
         let settings = Settings::default();
         Self {
             style: settings.style(),
+            families: settings.families(),
+            families_shown: "",
             theme: 0,
             appearance: settings.appearance,
             minimap: settings.minimap,
             auto_save: settings.auto_save,
+            format_on_save: settings.format_on_save,
             dir: None,
             fonts: rune::text::add_static_font(DEFAULT_FONT_FILE),
         }
@@ -166,10 +185,12 @@ impl App {
             }
         };
         self.config.style = settings.style();
+        self.config.families = settings.families();
         self.config.theme = theme::find(&settings.theme).unwrap_or_default();
         self.config.appearance = settings.appearance;
         self.config.minimap = settings.minimap;
         self.config.auto_save = settings.auto_save;
+        self.config.format_on_save = settings.format_on_save;
         let font = settings.font;
         let known = |name: &String| name.eq_ignore_ascii_case(&font);
         if !self.config.fonts.iter().any(known) {
@@ -179,6 +200,14 @@ impl App {
                     .any(|family| family.name().eq_ignore_ascii_case(&font)),
                 font,
             });
+        }
+    }
+
+    pub fn sync_font(&mut self, tx: &mut Tx) {
+        let config = &mut self.config;
+        if config.families_shown != config.families {
+            config.families_shown = config.families;
+            tx.set_font_families(SANS, config.families);
         }
     }
 
@@ -288,7 +317,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 8);
+        assert_eq!(shown.len(), 9);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()

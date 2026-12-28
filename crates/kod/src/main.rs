@@ -57,6 +57,7 @@ fn main() {
                 .map(|arg| absolute(Path::new(arg)))
                 .collect();
             rune::set_app_id("io.github.rakunlabs.kod");
+            set_icon();
             let config = config_dir();
             let languages = config.as_ref().map(|dir| dir.join("languages"));
             let mut app = App::new(paths, languages.as_deref());
@@ -69,10 +70,23 @@ fn main() {
     }
 }
 
+/// Windows takes the icon from `kod.exe`, where `build.rs` puts it as number 1.
+#[cfg(windows)]
+fn set_icon() {
+    rune::set_app_icon_resource(1);
+}
+
+#[cfg(not(windows))]
+fn set_icon() {
+    // A window without an icon still works.
+    rune::set_app_icon(include_bytes!("../../../assets/icon/kod.png")).ok();
+}
+
 fn build(state: App) -> rune::App<App> {
     let app = AppSpec {
         min_size: Some((480.0, 320.0)),
         setup: Some(|app: &mut App, waker| app.start(waker)),
+        families: (settings::SANS, state.config.families),
         poll: Some(|app: &mut App, _, tx| app.poll(tx)),
         ..AppSpec::without_init("kod", (1200.0, 800.0), view::view)
     }

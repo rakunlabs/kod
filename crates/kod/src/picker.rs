@@ -10,6 +10,7 @@ use kod_core::search::{self, Match, Matches, Query};
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use crate::app::{App, Message, Place};
+use crate::lsp::{Offers, Reference};
 use crate::theme;
 
 const MAX_FILES: usize = 200;
@@ -24,6 +25,20 @@ pub enum PickerKind {
     Line,
     Search,
     Themes,
+    References,
+    Rename,
+    Actions,
+}
+
+/// What a picker needs besides its query.
+#[derive(Clone, Default)]
+pub enum Source {
+    #[default]
+    None,
+    References(Rc<[Reference]>),
+    /// The name to replace.
+    Name(Rc<str>),
+    Offers(Rc<Offers>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,10 +50,17 @@ pub enum Choice {
     Match(Match),
     /// An index in [`theme::all`].
     Theme(usize),
+    /// An index in [`Source::References`].
+    Reference(usize),
+    /// The new name.
+    Rename(String),
+    /// An index in [`Source::Offers`].
+    Action(usize),
 }
 
 pub struct Picker {
     pub kind: PickerKind,
+    pub source: Source,
     pub query: TextEdit,
     pub choices: Rc<[Choice]>,
     pub active: usize,
@@ -55,10 +77,16 @@ impl App {
         {
             query = doc.edit.selected().to_owned();
         }
+        self.open_picker_with(kind, Source::None, &query, tx);
+    }
+
+    /// Opens a picker with `query` selected in it.
+    pub fn open_picker_with(&mut self, kind: PickerKind, source: Source, query: &str, tx: &mut Tx) {
         let mut query = TextEdit::new(query);
         query.set_selection(0, query.text.len());
         self.picker = Some(Picker {
             kind,
+            source,
             query,
             choices: Rc::new([]),
             active: 0,
@@ -100,6 +128,29 @@ impl App {
                 let names: Vec<_> = theme::all().iter().map(|theme| &theme.name).collect();
                 let found = search::fuzzy(&names, &query, names.len());
                 found.into_iter().map(Choice::Theme).collect()
+            }
+            PickerKind::References => {
+                let Source::References(list) = &picker.source else {
+                    return;
+                };
+                let row = |r: &Reference| format!("{} {}", r.path.display(), r.line);
+                let rows: Vec<_> = list.iter().map(row).collect();
+                let found = search::fuzzy(&rows, &query, rows.len());
+                found.into_iter().map(Choice::Reference).collect()
+            }
+            PickerKind::Actions => {
+                let Source::Offers(offers) = &picker.source else {
+                    return;
+                };
+                let titles: Vec<_> = offers.actions.iter().map(|a| &a.title).collect();
+                let found = search::fuzzy(&titles, &query, titles.len());
+                found.into_iter().map(Choice::Action).collect()
+            }
+            PickerKind::Rename => {
+                let name = query.trim();
+                let same = matches!(&picker.source, Source::Name(old) if **old == *name);
+                let new = (!name.is_empty() && !same).then(|| Choice::Rename(name.into()));
+                new.into_iter().collect()
             }
             PickerKind::Line => parse_line(&query).into_iter().collect(),
             PickerKind::Search => return self.search_folder(&query),
@@ -187,15 +238,24 @@ impl App {
     }
 
     pub fn choose(&mut self, index: usize, tx: &mut Tx) {
-        let Some(choice) = self
-            .picker
-            .as_ref()
-            .and_then(|picker| picker.choices.get(index).cloned())
-        else {
+        let Some(picker) = &self.picker else { return };
+        let Some(choice) = picker.choices.get(index).cloned() else {
             return;
         };
+        let source = picker.source.clone();
         self.close_picker(tx);
         match choice {
+            Choice::Reference(index) => {
+                if let Source::References(list) = source {
+                    self.go_to_reference(list[index].clone(), tx);
+                }
+            }
+            Choice::Rename(name) => self.rename(name),
+            Choice::Action(index) => {
+                if let Source::Offers(offers) = source {
+                    self.run_action(&offers, index);
+                }
+            }
             Choice::File(path) => self.open_entry(&path, None, tx),
             Choice::Command(command) => self.run(command, tx),
             Choice::Line(line, column) => self.go_to_line(line, column, tx),

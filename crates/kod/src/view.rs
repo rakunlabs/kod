@@ -6,7 +6,7 @@ use kod_core::wsl;
 use kod_lang::{IndentStyle, Language};
 use kod_lsp::Severity;
 use rune::{
-    Align, CloseResponse, Color, Cx, El, Keybind, MultiCaretClick, ScrollSpec, Side,
+    Align, CloseResponse, Color, Cx, El, Keybind, MultiCaretClick, ScrollSpec, Side, Span,
     TextDecoration, TextHighlight, Tx, col, el, icon, row, text,
 };
 use rune_kit::code_editor::GutterLineFill;
@@ -23,7 +23,7 @@ use crate::app::{App, CARET_KEY, Doc, Prompt, editor_key};
 use crate::git;
 use crate::menu;
 use crate::minimap;
-use crate::picker::{Choice, Picker, PickerKind};
+use crate::picker::{Choice, Picker, PickerKind, Source};
 use crate::settings::Appearance;
 use crate::status;
 use crate::terminal;
@@ -39,6 +39,8 @@ const STATUS_BAR_HEIGHT: f32 = 26.0;
 /// The minimap needs an editor at least this wide.
 const MINIMAP_FROM: f32 = 400.0;
 const CARD_HEIGHT: f32 = 320.0;
+/// The parameters must not hide much of the text above.
+const CALL_HEIGHT: f32 = 120.0;
 const PICKER_HEIGHT: f32 = 420.0;
 /// Only this many matches around the current one are marked in the text.
 const MAX_MARKED: usize = 2000;
@@ -355,11 +357,11 @@ fn editor(
             IndentStyle::Space => EditorIndent::Spaces(indent.width.into()),
             IndentStyle::Tab => EditorIndent::Tabs,
         })
-        .tab_width(indent.width.into())
         .auto_close_pairs(true)
         .reveal_caret_on_focus(false)
         .layout_handle(&doc.layout)
         .text_highlights(find_highlights(app, k))
+        .text_highlights(stop_highlights(doc, k))
         .text_highlight(TextHighlight::caret(doc.edit.focus, Color::TRANSPARENT).key(CARET_KEY))
         .on_edit_opt(move |app: &mut App| app.doc_mut(id).map(|doc| &mut doc.edit))
         .text_decorations(problem_lines(doc, k))
@@ -376,6 +378,7 @@ fn editor(
         .on_change(move |app: &mut App, _| app.edited(id))
         .build(&look);
     completion_menu(app, doc, k, layer);
+    call_card(app, doc, k, layer);
     hover_card(app, doc, k, layer);
     let mut code = col().h_full().grow(1.0).min_w(0.0).child(editor);
     if app.find.open {
@@ -447,7 +450,7 @@ fn completion_menu(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
         return;
     };
     let (items, shown) = (menu.items.clone(), menu.shown.clone());
-    let (font, color) = (k.ty.small, k.c.text_faint);
+    let (font, color, kit) = (k.ty.small, k.c.text_faint, k.clone());
     PopupList::<App>::new("completions", "")
         .label("Completions")
         .anchored_rect(rect, Side::Bottom, Align::Start, 4.0)
@@ -461,7 +464,9 @@ fn completion_menu(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
                 .color(color)
                 .truncate()
                 .max_w(220.0);
-            PopupItem::new(index.to_string(), item.label.clone()).trailing(detail)
+            PopupItem::new(index.to_string(), item.label.clone())
+                .leading(completion_kind(item.kind, &kit))
+                .trailing(detail)
         })
         .active(Some(menu.active))
         .on_active(|app: &mut App, index| {
@@ -475,6 +480,102 @@ fn completion_menu(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
             }
         })
         .build(k, layer);
+
+    let Some((item, more)) = menu.active_item() else {
+        return;
+    };
+    let detail = more.detail.as_ref().or(item.more.detail.as_ref());
+    let doc = more.doc.as_ref().or(item.more.doc.as_ref());
+    if doc.is_none() {
+        return;
+    }
+    let mut body = col().w_full().gap(8.0).padding(10.0);
+    if let Some(detail) = detail {
+        body = body.child(text(detail.clone()).font(k.ty.mono).wrap());
+    }
+    if let Some(doc) = doc {
+        body = body.child(Markdown::new(doc.clone()).build(k).key("item-text"));
+    }
+    HoverCard::new("completion-doc")
+        .placement(Placement::RightStart)
+        .anchor_key("completions-content")
+        .width(400.0)
+        .open(true)
+        .child(scrolled("completion-doc-content", 260.0, body))
+        .build_overlay(k, layer);
+}
+
+/// A letter for what a completion is. The numbers are the protocol's.
+fn completion_kind(kind: u64, k: &Kit) -> El {
+    let c = &k.c;
+    let (letter, color) = match kind {
+        2..=4 => ("f", c.text_accent),
+        5 | 10 => ("p", c.success.fg),
+        6 => ("v", c.success.fg),
+        7 | 8 | 13 | 22 | 25 => ("T", c.warning.fg),
+        9 => ("M", c.text_muted),
+        14 => ("k", c.danger.fg),
+        15 => ("s", c.text_muted),
+        12 | 20 | 21 => ("c", c.success.fg),
+        17 | 19 => ("/", c.text_muted),
+        _ => ("·", c.text_faint),
+    };
+    let letter = text(letter).font(k.ty.mono).color(color);
+    row().w(14.0).justify_center().child(letter).a11y_hidden()
+}
+
+fn scrolled(key: &str, height: f32, body: El) -> El {
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .max_h(height)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(body)
+}
+
+/// The parameters of the call at the caret, above it.
+fn call_card(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
+    let Some(call) = app.lsp.call.as_ref().filter(|call| call.doc == doc.id) else {
+        return;
+    };
+    let (Some(signature), Some(rect)) = (&call.signature, byte_rect(doc, call.at)) else {
+        return;
+    };
+    let mut label = text(signature.label.clone())
+        .font(k.ty.mono)
+        .color(k.c.text_muted)
+        .wrap()
+        .key("call-label");
+    if let Some(parameter) = &signature.parameter {
+        let span = Span::new(parameter.start, parameter.end);
+        label = label.spans(vec![span.bold().color(k.c.text_accent)]);
+    }
+    let mut body = col().w_full().gap(6.0).padding(8.0).child(label);
+    if signature.count > 1 {
+        let count = format!("{} of {}", signature.number, signature.count);
+        body = body.child(text(count).font(k.ty.small).color(k.c.text_faint));
+    }
+    if let Some(doc) = &signature.doc {
+        body = body.child(Markdown::new(doc.clone()).build(k).key("call-text"));
+    }
+    HoverCard::new("call")
+        .placement(Placement::TopStart)
+        .anchor_rect(rect)
+        .width(520.0)
+        .open(true)
+        .child(scrolled("call-content", CALL_HEIGHT, body))
+        .build_overlay(k, layer);
+}
+
+/// Marks the places of a completion that are still to be filled in.
+fn stop_highlights(doc: &Doc, k: &Kit) -> Vec<TextHighlight> {
+    let places = doc.stops.iter().flat_map(|stops| stops.left());
+    places
+        .filter(|place| !place.is_empty())
+        .map(|place| TextHighlight::new(place.clone(), k.c.pressed).radius(0.0))
+        .collect()
 }
 
 fn hover_card(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
@@ -497,14 +598,7 @@ fn hover_card(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
     if let Some(text) = &card.text {
         body = body.child(Markdown::new(text.clone()).build(k).key("hover-text"));
     }
-    let content = col()
-        .key("hover-content")
-        .w_full()
-        .max_h(CARD_HEIGHT)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(body);
+    let content = scrolled("hover-content", CARD_HEIGHT, body);
     HoverCard::new("hover")
         .placement(Placement::BottomStart)
         .anchor_rect(rect)
@@ -564,12 +658,16 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::Line => ("Go to Line", "Line, or line:column"),
         PickerKind::Search => ("Search in Folder", "Text"),
         PickerKind::Themes => ("Choose Theme", "Theme"),
+        PickerKind::References => ("References", "File or text"),
+        PickerKind::Rename => ("Rename", "New name"),
+        PickerKind::Actions => ("Fix or Change", "Change"),
     };
     let needs_folder =
         matches!(picker.kind, PickerKind::Files | PickerKind::Search) && app.root.is_none();
     let empty = match picker.kind {
         _ if needs_folder => "Open a folder first",
         PickerKind::Line => "Type a line number, such as 12 or 12:5",
+        PickerKind::Rename => "Type the new name",
         PickerKind::Search if picker.query.text.is_empty() => "Type the text to find",
         PickerKind::Search if picker.searching => "Searching…",
         _ => "No matches",
@@ -586,12 +684,12 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         .key("picker-query");
 
     let choices = picker.choices.clone();
-    let kit = k.clone();
+    let (kit, source) = (k.clone(), picker.source.clone());
     let list = PopupList::<App>::new("picker-list", "")
         .label(title)
         .max_height(PICKER_HEIGHT - 80.0)
         .from_count(choices.len(), move |index| {
-            picker_row(index, &choices[index], &kit)
+            picker_row(index, &choices[index], &source, &kit)
         })
         .active((!picker.choices.is_empty()).then_some(picker.active))
         .empty_message(empty)
@@ -630,7 +728,7 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-fn picker_row(index: usize, choice: &Choice, k: &Kit) -> PopupItem {
+fn picker_row(index: usize, choice: &Choice, source: &Source, k: &Kit) -> PopupItem {
     let id = index.to_string();
     let detail = |label: String| text(label).font(k.ty.small).color(k.c.text_faint);
     match choice {
@@ -640,6 +738,23 @@ fn picker_row(index: usize, choice: &Choice, k: &Kit) -> PopupItem {
         }
         Choice::Command(command) => {
             PopupItem::new(id, command.title()).trailing(detail(shortcut(*command)))
+        }
+        Choice::Reference(at) => {
+            let Source::References(list) = source else {
+                return PopupItem::new(id, "");
+            };
+            let found = &list[*at];
+            let name = found.path.file_name().unwrap_or_default();
+            let line = found.range.start.line + 1;
+            let place = format!("{}:{line}", name.to_string_lossy());
+            PopupItem::new(id, found.line.clone()).trailing(detail(place))
+        }
+        Choice::Rename(name) => PopupItem::new(id, format!("Rename to {name}")),
+        Choice::Action(at) => {
+            let Source::Offers(offers) = source else {
+                return PopupItem::new(id, "");
+            };
+            PopupItem::new(id, offers.actions[*at].title.clone())
         }
         Choice::Line(line, _) => PopupItem::new(id, format!("Go to line {}", line + 1)),
         Choice::Theme(index) => PopupItem::new(id, theme::all()[*index].name.clone()),

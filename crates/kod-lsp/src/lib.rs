@@ -3,11 +3,14 @@
 
 mod client;
 mod paths;
+mod snippet;
 mod types;
 
 pub use client::{Client, Event, Launch, RequestId};
 pub use paths::Paths;
+pub use snippet::Snippet;
 pub use types::{
-    Capabilities, Completion, Completions, Diagnostic, Encoding, Location, Position, Range,
-    Severity, TextEdit, completions, hover_text, locations, text_edits,
+    Action, Capabilities, Completion, Completions, Diagnostic, Encoding, FileEdit, Location,
+    Position, Range, Resolved, Severity, Signature, TextEdit, actions, completions, hover_text,
+    locations, resolved, signature, text_edits, workspace_edit,
 };

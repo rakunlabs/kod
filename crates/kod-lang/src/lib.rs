@@ -86,6 +86,9 @@ pub struct Tool {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// What a language server asks its settings for, by section.
+    #[serde(default)]
+    pub settings: Table,
 }
 
 #[derive(Debug)]

@@ -8,7 +8,7 @@ A code editor written in Rust, drawn on the GPU with [Rune](https://github.com/a
 
 ![The file tree next to a Rust file](docs/editor.png)
 
-kod is at an early stage. It edits files with syntax highlighting and multiple cursors, searches files and folders, and uses language servers for completions, problems and definitions. It marks what changed since the last git commit, and has a terminal.
+kod is at an early stage. It edits files with syntax highlighting and multiple cursors, searches files and folders, and uses language servers for completions, problems, fixes, renaming and definitions. It marks what changed since the last git commit, and has a terminal.
 
 ## Install
 
@@ -49,9 +49,14 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Ctrl+G` | Go to a line |
 | `Alt` | Go to the menus |
 | `F12` `Ctrl+click` | Go to the definition |
+| `Shift+F12` | List where a name is used |
 | `Alt+Left` (`Ctrl+-` on macOS) | Go back |
 | `F8` | Go to the next problem |
 | `Ctrl+Space` | Show completions |
+| `Tab` `Shift+Tab` | After a completion, go to the next or previous place to fill in |
+| `Ctrl+Shift+Space` | Show the parameters of a call |
+| `F2` | Rename in every file |
+| `Ctrl+.` | Fix a problem or change the selected code |
 | `Shift+Alt+F` | Format the file |
 | `Alt+click` | Add a cursor |
 | `Ctrl+/` | Comment or uncomment lines |
@@ -91,9 +96,10 @@ line_height = 1.6
 ligatures = false
 minimap = false
 auto_save = "delay"    # or "focus", "off"
+format_on_save = true
 ```
 
-`Choose Theme` in the View menu lists the themes and shows each one as you go through the list. With `auto_save`, kod saves a file a second after you stop typing (`"delay"`) or when you go to another window (`"focus"`). It never saves the settings file or a new file without a name by itself.
+`Choose Theme` in the View menu lists the themes and shows each one as you go through the list. With `auto_save`, kod saves a file a second after you stop typing (`"delay"`) or when you go to another window (`"focus"`). It never saves the settings file or a new file without a name by itself. `format_on_save` formats a file with its language server when you save it, but not when kod saves it by itself.
 
 The font can be one that is installed on the system. Or put its `.ttf` or `.otf` files in the `fonts` folder next to the settings file, then save the settings. The default is [OpenMono](https://openmono.com), which comes with kod.
 
@@ -123,11 +129,21 @@ A file with the name of a built-in one only replaces the settings it contains. F
 indent = { style = "tab", width = 8 }
 ```
 
-The `formatter` setting is not used yet.
+The `formatter` setting is not used yet. Tabs are always drawn four columns wide.
 
 ### Language servers
 
 kod starts the servers in a language's `lsp` setting when you open a file, if they are in your `PATH`. It doesn't install them. For Rust, for example, run `rustup component add rust-analyzer`.
+
+A server's own settings go in `settings`, by section. For example, to fill in the names of the parameters in Go, `go.toml` can have:
+
+```toml
+[[lsp]]
+command = "gopls"
+settings.gopls = { usePlaceholders = true }
+```
+
+Renaming changes open files in the editor, where you can undo it, and writes the others to disk.
 
 The status bar shows the server's name. If it is yellow, the server isn't running, and pointing at it shows why. After installing a server, run `Restart Language Servers` from the command list.
 
@@ -163,4 +179,4 @@ To release, set the version in `Cargo.toml`, commit it with `Cargo.lock`, and pu
 
 [MIT](LICENSE)
 
-The default theme, `Kod`, is the `OpenCode` theme with a lighter dark background. The themes are from [OpenCode](https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode. The font [OpenMono](https://github.com/anomalyco/openmono) is under the [SIL Open Font License](assets/fonts/OpenMono-OFL.txt).
+The default theme, `Kod`, is the `OpenCode` theme with a lighter dark background. The themes are from [OpenCode](https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode. The icon in `assets/icon` is made by `scripts/icons.sh`. The font [OpenMono](https://github.com/anomalyco/openmono) is under the [SIL Open Font License](assets/fonts/OpenMono-OFL.txt).

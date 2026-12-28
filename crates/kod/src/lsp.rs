@@ -1,20 +1,26 @@
 //! Language servers and what they show in the editor.
 
+mod changes;
+mod completion;
+
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use kod_core::search;
 use kod_lang::{Language, Tool};
 use kod_lsp::{
     Capabilities, Client, Completion, Encoding, Event, Launch, Paths, Position, RequestId, Severity,
 };
-use rune::{Key, KeyEvent, Mods, TextEdit, Tx};
+use rune::{TextEdit, Tx};
 use serde_json::{Value, json};
 
 use crate::app::{App, Doc, DocId, Message, Place};
+
+use changes::Revisions;
+pub use changes::{Offers, Reference};
+pub use completion::{Call, Menu, Stops};
 
 pub type ServerId = u64;
 
@@ -22,7 +28,6 @@ pub type ServerId = u64;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// How long the pointer has to rest before a card opens or closes.
 const HOVER_DELAY: Duration = Duration::from_millis(300);
-const MAX_COMPLETIONS: usize = 200;
 const MAX_BACK: usize = 100;
 
 pub struct Server {
@@ -75,6 +80,20 @@ impl Server {
     fn encoding(&self) -> Encoding {
         self.capabilities().map(|c| c.encoding).unwrap_or_default()
     }
+
+    /// The name of a document that the server knows.
+    fn uri(&self, doc: &Doc) -> Option<String> {
+        let opened = self.open.get(&doc.id)?;
+        Some(self.paths.to_uri(&opened.path))
+    }
+
+    /// The parameters that most requests about a place start with.
+    fn position(&self, doc: &Doc, byte: usize) -> Value {
+        json!({
+            "textDocument": { "uri": self.uri(doc) },
+            "position": Position::from_byte(&doc.edit.text, byte, self.encoding()),
+        })
+    }
 }
 
 /// A problem that a server found.
@@ -84,13 +103,52 @@ pub struct Mark {
     pub range: Range<usize>,
     pub severity: Severity,
     pub message: String,
+    /// The problem as the server wrote it.
+    raw: Value,
 }
 
 enum Purpose {
-    Complete { start: usize },
-    Hover { byte: usize },
+    Complete {
+        start: usize,
+    },
+    /// Shows more about an item in the menu.
+    Resolve {
+        items: Rc<[Completion]>,
+        index: usize,
+    },
+    /// Finishes a completion that was accepted. `before` is the text up to it.
+    Finish {
+        before: String,
+    },
+    Signature,
+    Hover {
+        byte: usize,
+    },
     Definition,
-    Format { revision: u64 },
+    References,
+    Rename {
+        revisions: Revisions,
+    },
+    Actions {
+        revisions: Revisions,
+    },
+    Command,
+    Format {
+        revision: u64,
+    },
+}
+
+impl Purpose {
+    /// Whether the user asked for this and has to know when it fails.
+    fn is_command(&self) -> bool {
+        use Purpose::*;
+        match self {
+            Definition | References | Rename { .. } | Actions { .. } | Command | Format { .. } => {
+                true
+            }
+            Complete { .. } | Resolve { .. } | Finish { .. } | Signature | Hover { .. } => false,
+        }
+    }
 }
 
 struct Pending {
@@ -98,20 +156,6 @@ struct Pending {
     id: RequestId,
     doc: DocId,
     purpose: Purpose,
-}
-
-pub struct Menu {
-    pub doc: DocId,
-    /// Where the word being completed starts.
-    pub start: usize,
-    pub items: Rc<[Completion]>,
-    /// Indices of the items that match the word.
-    pub shown: Rc<[usize]>,
-    pub active: usize,
-    server: ServerId,
-    incomplete: bool,
-    /// Moving the caret away from here closes the menu.
-    caret: usize,
 }
 
 pub struct Card {
@@ -125,6 +169,7 @@ pub struct Card {
 pub struct Lsp {
     pub servers: Vec<Server>,
     pub menu: Option<Menu>,
+    pub call: Option<Call>,
     pub card: Option<Card>,
     pub on_card: bool,
     next_id: ServerId,
@@ -242,6 +287,7 @@ impl App {
             command: tool.command.clone(),
             args: tool.args.clone(),
             root: root.clone(),
+            settings: json!(tool.settings),
         };
         let deliver = self.deliver();
         let client = Client::start(launch, move |event| {
@@ -309,9 +355,13 @@ impl App {
                     range: item.range.to_bytes(&doc.edit.text, encoding),
                     severity: item.severity,
                     message: item.message,
+                    raw: item.raw,
                 }));
                 doc.marks
                     .sort_by_key(|mark| (mark.range.start, mark.severity));
+            }
+            Event::Edit(edit) => {
+                self.change_files(id, &edit, None);
             }
             Event::Response {
                 id: request,
@@ -329,8 +379,8 @@ impl App {
         }
     }
 
-    /// Asks the first server that can. Returns whether there is one.
-    fn ask(
+    /// Asks the first server that can about a place. Returns whether there is one.
+    fn ask_at(
         &mut self,
         doc: DocId,
         byte: usize,
@@ -338,30 +388,34 @@ impl App {
         can: impl Fn(&Capabilities) -> bool,
         purpose: Purpose,
     ) -> bool {
+        self.ask(
+            doc,
+            method,
+            |server| server.capabilities().is_some_and(&can),
+            purpose,
+            |server, doc| server.position(doc, byte),
+        )
+    }
+
+    /// Asks the first server that can. Returns whether there is one.
+    fn ask(
+        &mut self,
+        id: DocId,
+        method: &str,
+        can: impl Fn(&Server) -> bool,
+        purpose: Purpose,
+        params: impl FnOnce(&Server, &Doc) -> Value,
+    ) -> bool {
         // Positions only make sense to a server that has the current text.
         self.sync_servers();
-        let Some(text) = self.docs.iter().find(|d| d.id == doc).map(|d| &d.edit.text) else {
+        let Some(doc) = self.docs.iter().find(|doc| doc.id == id) else {
             return false;
         };
-        let server = self
-            .lsp
-            .servers
-            .iter_mut()
-            .find(|server| server.serves(doc) && server.capabilities().is_some_and(&can));
-        let Some(server) = server else { return false };
-        let position = Position::from_byte(text, byte, server.encoding());
-        let mut params = json!({
-            "textDocument": { "uri": server.paths.to_uri(&server.open[&doc].path) },
-            "position": position,
-        });
-        if matches!(purpose, Purpose::Format { .. }) {
-            let indent = self.docs.iter().find(|d| d.id == doc).map(Doc::indent);
-            let indent = indent.unwrap_or_default();
-            params["options"] = json!({
-                "tabSize": indent.width,
-                "insertSpaces": indent.style == kod_lang::IndentStyle::Space,
-            });
-        }
+        let mut servers = self.lsp.servers.iter_mut();
+        let Some(server) = servers.find(|server| server.serves(id) && can(server)) else {
+            return false;
+        };
+        let params = params(server, doc);
         // A newer question of the same kind makes the older one pointless.
         let kind = std::mem::discriminant(&purpose);
         self.lsp.pending.retain(|pending| {
@@ -371,11 +425,11 @@ impl App {
             }
             keep
         });
-        let id = server.client.request(method, params);
+        let request = server.client.request(method, params);
         self.lsp.pending.push(Pending {
             server: server.id,
-            id,
-            doc,
+            id: request,
+            doc: id,
             purpose,
         });
         true
@@ -386,35 +440,40 @@ impl App {
             return;
         };
         let encoding = server.encoding();
-        let result = match (result, &pending.purpose) {
-            (Ok(result), _) => result,
-            (Err(e), Purpose::Definition | Purpose::Format { .. }) => {
-                self.notice = Some(format!("{}: {e}", server.name()));
+        let result = match result {
+            Ok(result) => result,
+            Err(e) => {
+                // Saving a file with a mistake in it is not a reason to complain.
+                let saving = self
+                    .doc(pending.doc)
+                    .is_some_and(|d| d.formatting.is_some());
+                let formatting = matches!(pending.purpose, Purpose::Format { .. });
+                if pending.purpose.is_command() && !(saving && formatting) {
+                    self.notice = Some(format!("{}: {e}", server.name()));
+                }
+                if formatting {
+                    self.save_formatted(pending.doc);
+                }
                 return;
             }
-            (Err(_), _) => return,
         };
         match pending.purpose {
             Purpose::Complete { start } => {
-                let list = kod_lsp::completions(&result);
-                let Some(doc) = self.active_doc().filter(|doc| doc.id == pending.doc) else {
-                    return;
-                };
-                if !is_word(doc.edit.text.get(start..doc.edit.focus)) {
-                    return;
-                }
-                self.lsp.menu = Some(Menu {
-                    doc: pending.doc,
-                    start,
-                    items: list.items.into(),
-                    shown: Rc::new([]),
-                    active: 0,
-                    server: pending.server,
-                    incomplete: list.incomplete,
-                    caret: 0,
-                });
-                self.filter_menu();
+                self.completions_came(pending.server, pending.doc, start, &result);
             }
+            Purpose::Resolve { items, index } => self.item_resolved(&items, index, &result),
+            Purpose::Finish { before } => {
+                self.finish_completion(pending.doc, &before, &result, encoding);
+            }
+            Purpose::Signature => self.signature_came(pending.doc, &result),
+            Purpose::References => self.references_came(pending.server, &result),
+            Purpose::Rename { revisions } => {
+                self.change_files(pending.server, &result, Some(&revisions));
+            }
+            Purpose::Actions { revisions } => {
+                self.actions_came(pending.server, revisions, &result, tx);
+            }
+            Purpose::Command => {}
             Purpose::Hover { byte } => {
                 let Some(text) = kod_lsp::hover_text(&result) else {
                     return;
@@ -441,173 +500,33 @@ impl App {
                     self.notice = Some("No definition found".into());
                     return;
                 };
-                let paths = server.paths.clone();
                 self.remember_place();
                 let start = location.range.start;
                 let place = Some(Place {
                     range: kod_lsp::Range { start, end: start },
                     encoding,
                 });
-                let mut docs = self.docs.iter();
-                let open = docs.find(|doc| {
-                    doc.path
-                        .as_deref()
-                        .is_some_and(|path| paths.same(path, &location.path))
-                });
-                match open.map(|doc| doc.id) {
-                    Some(id) => self.show(id, place, tx),
-                    None => self.open_file(location.path, place),
-                }
+                self.go_to(location.path, place, tx);
             }
             Purpose::Format { revision } => {
-                let edits = kod_lsp::text_edits(&result);
-                let Some(doc) = self.doc_mut(pending.doc) else {
-                    return;
-                };
-                if doc.edit.content_revision() != revision {
-                    return;
-                }
-                let bytes = |edit: kod_lsp::TextEdit| {
-                    (edit.range.to_bytes(&doc.edit.text, encoding), edit.text)
-                };
-                let edits = edits.into_iter().map(bytes).collect();
-                apply_edits(&mut doc.edit, edits);
-                doc.changed();
+                self.formatted(pending.doc, revision, &result, encoding);
+                self.save_formatted(pending.doc);
             }
         }
     }
 
-    /// Called after the user edits a document.
-    pub fn edited(&mut self, id: DocId) {
-        self.close_card();
-        let Some(doc) = self.doc_mut(id) else { return };
-        let grown = doc.changed();
-        let caret = doc.edit.focus;
-        let typed = doc.edit.text[..caret].chars().next_back();
-        let typed =
-            typed.filter(|c| grown == c.len_utf8() as isize && !doc.edit.has_extra_carets());
-
-        let start = word_start(&doc.edit.text, caret);
-        match &self.lsp.menu {
-            // The word goes on or gets shorter.
-            Some(menu) if menu.doc == id && menu.start == start && caret > start => {
-                if menu.incomplete {
-                    self.complete();
-                } else {
-                    self.filter_menu();
-                }
-                return;
-            }
-            _ => self.lsp.menu = None,
+    /// Shows a place in a file that a server named.
+    fn go_to(&mut self, path: PathBuf, place: Option<Place>, tx: &mut Tx) {
+        let paths = Paths::for_root(&path);
+        let mut docs = self.docs.iter();
+        let open = docs.find(|doc| {
+            let own = doc.path.as_deref();
+            own.is_some_and(|own| paths.same(own, &path))
+        });
+        match open.map(|doc| doc.id) {
+            Some(id) => self.show(id, place, tx),
+            None => self.open_file(path, place),
         }
-        let Some(typed) = typed else { return };
-        let triggers = |server: &Server| {
-            let capabilities = server.capabilities();
-            server.serves(id)
-                && capabilities.is_some_and(|c| c.triggers.iter().any(|t| t.chars().eq([typed])))
-        };
-        if (is_word_char(typed) && !typed.is_numeric()) || self.lsp.servers.iter().any(triggers) {
-            self.complete();
-        }
-    }
-
-    /// Asks for completions at the caret.
-    pub fn complete(&mut self) {
-        let Some(doc) = self.active_doc() else { return };
-        let (id, caret) = (doc.id, doc.edit.focus);
-        let start = word_start(&doc.edit.text, caret);
-        let purpose = Purpose::Complete { start };
-        self.ask(
-            id,
-            caret,
-            "textDocument/completion",
-            |c| c.completion,
-            purpose,
-        );
-    }
-
-    fn filter_menu(&mut self) {
-        let Some(mut menu) = self.lsp.menu.take() else {
-            return;
-        };
-        let Some(doc) = self.doc(menu.doc) else {
-            return;
-        };
-        menu.caret = doc.edit.focus;
-        let word = doc
-            .edit
-            .text
-            .get(menu.start..menu.caret)
-            .unwrap_or_default();
-        let filters: Vec<_> = menu.items.iter().map(|item| item.filter.as_str()).collect();
-        menu.shown = search::fuzzy(&filters, word, MAX_COMPLETIONS).into();
-        menu.active = 0;
-        if !menu.shown.is_empty() {
-            self.lsp.menu = Some(menu);
-        }
-    }
-
-    /// Closes the menu when the caret has moved away. Returns whether it did.
-    pub fn check_menu(&mut self) -> bool {
-        let Some(menu) = &self.lsp.menu else {
-            return false;
-        };
-        let doc = self.active_doc();
-        let stays = doc.is_some_and(|doc| doc.id == menu.doc && doc.edit.focus == menu.caret);
-        if !stays {
-            self.lsp.menu = None;
-        }
-        !stays
-    }
-
-    /// Handles the keys that work while the menu is open.
-    pub fn menu_key(&mut self, event: &KeyEvent) -> bool {
-        let Some(menu) = self.lsp.menu.as_mut().filter(|_| event.mods == Mods::NONE) else {
-            return false;
-        };
-        let count = menu.shown.len();
-        match event.key {
-            Key::Down => menu.active = (menu.active + 1) % count,
-            Key::Up => menu.active = (menu.active + count - 1) % count,
-            Key::Escape => self.lsp.menu = None,
-            Key::Enter | Key::Tab => {
-                let active = menu.active;
-                self.accept_completion(active);
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    pub fn accept_completion(&mut self, index: usize) {
-        let Some(menu) = self.lsp.menu.take() else {
-            return;
-        };
-        let Some(item) = menu.shown.get(index).map(|&item| menu.items[item].clone()) else {
-            return;
-        };
-        let encoding = self
-            .lsp
-            .server(menu.server)
-            .map(Server::encoding)
-            .unwrap_or_default();
-        let Some(doc) = self.doc_mut(menu.doc) else {
-            return;
-        };
-        let text = &doc.edit.text;
-        let caret = doc.edit.focus;
-        let start = item
-            .replace
-            .map_or(menu.start, |range| range.start.to_byte(text, encoding));
-        let mut edits = vec![(start.min(caret)..caret, item.insert)];
-        // Only the word has changed since the server answered, so its other places still hold.
-        edits.extend(
-            item.extra
-                .into_iter()
-                .map(|e| (e.range.to_bytes(text, encoding), e.text)),
-        );
-        apply_edits(&mut doc.edit, edits);
-        doc.changed();
     }
 
     /// Called when the pointer moves to other text, or off the text.
@@ -653,7 +572,7 @@ impl App {
             range,
             text: None,
         });
-        self.ask(
+        self.ask_at(
             id,
             byte,
             "textDocument/hover",
@@ -673,7 +592,7 @@ impl App {
     pub fn go_to_definition(&mut self, byte: usize) -> bool {
         self.close_card();
         let Some(id) = self.active else { return false };
-        self.ask(
+        self.ask_at(
             id,
             byte,
             "textDocument/definition",
@@ -697,22 +616,6 @@ impl App {
                 self.show_bytes(id, byte..byte, tx);
                 return;
             }
-        }
-    }
-
-    pub fn format(&mut self) {
-        let Some(doc) = self.active_doc() else { return };
-        let purpose = Purpose::Format {
-            revision: doc.edit.content_revision(),
-        };
-        if !self.ask(
-            doc.id,
-            0,
-            "textDocument/formatting",
-            |c| c.formatting,
-            purpose,
-        ) {
-            self.notice = Some("No language server can format this file".into());
         }
     }
 
@@ -752,6 +655,17 @@ impl Doc {
             mark.range = moved(mark.range.start)..moved(mark.range.end);
         }
     }
+}
+
+fn bytes_of(
+    edits: Vec<kod_lsp::TextEdit>,
+    text: &str,
+    encoding: Encoding,
+) -> Vec<(Range<usize>, String)> {
+    let edits = edits.into_iter();
+    edits
+        .map(|edit| (edit.range.to_bytes(text, encoding), edit.text))
+        .collect()
 }
 
 /// Makes `edits` as one undo step. Their ranges must not overlap.

@@ -409,7 +409,7 @@ fn completes_words() {
     type_text(&mut rt, "a");
     wait(&mut rt, "the menu", |app| app.lsp.menu.is_some());
     type_text(&mut rt, "p");
-    assert_eq!(rt.state.lsp.menu.as_ref().unwrap().shown.len(), 2);
+    assert_eq!(rt.state.lsp.menu.as_ref().unwrap().shown.len(), 3);
     press(&mut rt, Key::Down, Mods::NONE);
     press(&mut rt, Key::Up, Mods::NONE);
     press(&mut rt, Key::Enter, Mods::NONE);
@@ -965,4 +965,158 @@ fn nothing_has_round_corners() {
     press(&mut rt, Key::Escape, Mods::NONE);
     click(&mut rt, "indent-button");
     check(&mut rt, "a menu");
+}
+
+#[cfg(unix)]
+fn accept(rt: &mut Runtime<App>, word: &str) {
+    type_text(rt, &word[..1]);
+    wait(rt, "the menu", |app| app.lsp.menu.is_some());
+    type_text(rt, &word[1..]);
+    press(rt, Key::Enter, Mods::NONE);
+}
+
+#[cfg(unix)]
+#[test]
+fn fills_in_the_parameters_of_a_completion() {
+    let (_dir, _path, mut rt) = open_with_server("\nbad\n");
+    accept(&mut rt, "apply");
+    wait(&mut rt, "the import", |app| {
+        app.docs[0].edit.text == "import apply\napply(one, two)\nbad\n"
+    });
+    let text = |rt: &Runtime<App>| rt.state.docs[0].edit.selected().to_owned();
+    let parameter = |app: &App| {
+        let signature = app.lsp.call.as_ref()?.signature.as_ref()?;
+        Some(signature.label[signature.parameter.clone()?].to_owned())
+    };
+    assert_eq!(text(&rt), "one");
+    wait(&mut rt, "the parameters", |app| {
+        parameter(app).as_deref() == Some("one: A")
+    });
+    rt.settle_all();
+    assert!(rt.find("call-label").is_some());
+    type_text(&mut rt, "1");
+    press(&mut rt, Key::Tab, Mods::NONE);
+    assert_eq!(text(&rt), "two");
+    wait(&mut rt, "the next parameter", |app| {
+        parameter(app).as_deref() == Some("two: B")
+    });
+    press(&mut rt, Key::Tab, Mods::SHIFT);
+    assert_eq!(text(&rt), "1");
+    press(&mut rt, Key::Tab, Mods::NONE);
+    type_text(&mut rt, "2");
+    press(&mut rt, Key::Tab, Mods::NONE);
+    type_text(&mut rt, ";");
+    let doc = &rt.state.docs[0];
+    assert_eq!(doc.edit.text, "import apply\napply(1, 2);\nbad\n");
+    assert_eq!(doc.stops, None);
+    wait(&mut rt, "the card to close", |app| app.lsp.call.is_none());
+    press(&mut rt, Key::Tab, Mods::NONE);
+    assert!(rt.state.docs[0].edit.text.contains(";    "));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_completion_follows_the_indentation() {
+    let (_dir, _path, mut rt) = open_with_server("  \nbad\n");
+    press(&mut rt, Key::End, Mods::NONE);
+    accept(&mut rt, "block");
+    let edit = &rt.state.docs[0].edit;
+    assert_eq!(edit.text, "  block {\n      \n  }\nbad\n");
+    assert_eq!(edit.focus, "  block {\n      ".len());
+}
+
+#[cfg(unix)]
+#[test]
+fn shows_more_about_a_completion() {
+    let (_dir, _path, mut rt) = open_with_server("bad\n");
+    press(&mut rt, Key::Text(" ".into()), Mods::CTRL);
+    wait(&mut rt, "more", |app| {
+        let item = app.lsp.menu.as_ref().and_then(|menu| menu.active_item());
+        item.is_some_and(|(_, more)| more.doc.as_deref() == Some("about apple"))
+    });
+    rt.settle_all();
+    let card = rt.find("item-text").unwrap();
+    assert!(card.0 > rt.find("completions-content").unwrap().0);
+}
+
+#[cfg(unix)]
+#[test]
+fn renames_in_open_and_closed_files() {
+    let (dir, _path, mut rt) = open_with_server("bad bad\n");
+    let other = dir.path().join("other.fake");
+    fs::write(&other, "bad\r\nx\r\n").unwrap();
+    press(&mut rt, Key::Function(2), Mods::NONE);
+    rt.settle_all();
+    type_text(&mut rt, "fine");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    wait(&mut rt, "the rename", |app| {
+        app.docs[0].edit.text == "fine fine\n"
+    });
+    wait(&mut rt, "the other file", |_| {
+        fs::read_to_string(&other).unwrap() == "fine\r\nx\r\n"
+    });
+    command(&mut rt, 'z');
+    assert_eq!(rt.state.docs[0].edit.text, "bad bad\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn lists_references() {
+    let (dir, _path, mut rt) = open_with_server("x\n bad\n");
+    fs::write(dir.path().join("other.fake"), "bad there").unwrap();
+    press(&mut rt, Key::Function(12), Mods::SHIFT);
+    wait(&mut rt, "the list", |app| {
+        app.picker.as_ref().is_some_and(|p| p.choices.len() == 2)
+    });
+    rt.settle_all();
+    type_text(&mut rt, "there");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    wait(&mut rt, "the file", |app| app.docs.len() == 2);
+    assert_eq!(rt.state.active_doc().unwrap().name(), "other.fake");
+}
+
+#[cfg(unix)]
+#[test]
+fn fixes_problems() {
+    let (_dir, _path, mut rt) = open_with_server("bad x\n");
+    let choose = |rt: &mut Runtime<App>, text: &str| {
+        command(rt, '.');
+        wait(rt, "the list", |app| app.picker.is_some());
+        rt.settle_all();
+        type_text(rt, text);
+        press(rt, Key::Enter, Mods::NONE);
+    };
+    choose(&mut rt, "");
+    wait(&mut rt, "the fix", |app| {
+        app.docs[0].edit.text == "good x\n"
+    });
+    choose(&mut rt, "add");
+    wait(&mut rt, "the command", |app| {
+        app.docs[0].edit.text == "added\ngood x\n"
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn formats_before_saving() {
+    let (_dir, path, mut rt) = open_with_server("bad  bad\n");
+    rt.state.config.format_on_save = true;
+    type_text(&mut rt, "x");
+    command(&mut rt, 's');
+    wait(&mut rt, "the save", |app| !app.docs[0].dirty);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "xbad bad\n");
+}
+
+#[test]
+fn a_tab_is_as_wide_as_four_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.go");
+    fs::write(&path, "\ta\n    b\n").unwrap();
+    let mut rt = open(&[&path]);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    rt.settle_all();
+    let x = |rt: &Runtime<App>, byte| rt.state.docs[0].layout.position_for_byte(byte).unwrap()[0];
+    assert!((x(&rt, 1) - x(&rt, 7)).abs() < 0.5);
+    press(&mut rt, Key::Tab, Mods::NONE);
+    assert_eq!(rt.state.docs[0].edit.text, "\t\ta\n    b\n");
 }

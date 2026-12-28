@@ -22,3 +22,6 @@ toml = { workspace = true }
 [dev-dependencies]
 rune-highlights = { workspace = true }
 tempfile = { workspace = true }
+
+[build-dependencies]
+rune-update = { workspace = true }

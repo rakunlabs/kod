@@ -44,6 +44,8 @@ const EDIT: Entries = &[
     None,
     Some(Command::ToggleComment),
     Some(Command::Format),
+    Some(Command::Rename),
+    Some(Command::FixProblem),
 ];
 
 const VIEW: Entries = &[
@@ -70,6 +72,7 @@ const GO: Entries = &[
     Some(Command::GoToLine),
     None,
     Some(Command::GoToDefinition),
+    Some(Command::FindReferences),
     Some(Command::GoBack),
     Some(Command::NextProblem),
 ];

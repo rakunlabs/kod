@@ -4,7 +4,7 @@ use std::ops;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::Paths;
 
@@ -50,17 +50,20 @@ impl Position {
         let target = self.character as usize;
         let column = match encoding {
             Encoding::Utf8 => line.floor_char_boundary(target),
-            Encoding::Utf16 => {
-                let mut units = 0;
-                let found = line.char_indices().find(|(_, c)| {
-                    units += c.len_utf16();
-                    units > target
-                });
-                found.map_or(line.len(), |(byte, _)| byte)
-            }
+            Encoding::Utf16 => utf16_byte(line, target),
         };
         start + column
     }
+}
+
+/// The byte after `target` UTF-16 units of `text`.
+fn utf16_byte(text: &str, target: usize) -> usize {
+    let mut units = 0;
+    let found = text.char_indices().find(|(_, c)| {
+        units += c.len_utf16();
+        units > target
+    });
+    found.map_or(text.len(), |(byte, _)| byte)
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -70,6 +73,13 @@ pub struct Range {
 }
 
 impl Range {
+    pub fn from_bytes(text: &str, bytes: ops::Range<usize>, encoding: Encoding) -> Self {
+        Self {
+            start: Position::from_byte(text, bytes.start, encoding),
+            end: Position::from_byte(text, bytes.end, encoding),
+        }
+    }
+
     pub fn to_bytes(self, text: &str, encoding: Encoding) -> ops::Range<usize> {
         let start = self.start.to_byte(text, encoding);
         start..self.end.to_byte(text, encoding).max(start)
@@ -83,8 +93,16 @@ pub struct Capabilities {
     pub completion: bool,
     /// Characters besides those of a word that ask for completions.
     pub triggers: Vec<String>,
+    /// Can tell more about one completion.
+    pub resolve: bool,
+    pub signature: bool,
+    /// Characters that ask for the parameters of a call.
+    pub signature_triggers: Vec<String>,
     pub hover: bool,
     pub definition: bool,
+    pub references: bool,
+    pub rename: bool,
+    pub actions: bool,
     pub formatting: bool,
 }
 
@@ -93,7 +111,11 @@ impl Capabilities {
         let server = &result["capabilities"];
         // A provider is `true` or an object with options.
         let has = |name: &str| !matches!(server[name], Value::Null | Value::Bool(false));
-        let triggers = server["completionProvider"]["triggerCharacters"].as_array();
+        let triggers = |provider: &str| {
+            let list = server[provider]["triggerCharacters"].as_array();
+            let list = list.into_iter().flatten();
+            list.filter_map(|c| c.as_str().map(str::to_owned)).collect()
+        };
         Self {
             encoding: if server["positionEncoding"] == "utf-8" {
                 Encoding::Utf8
@@ -101,13 +123,15 @@ impl Capabilities {
                 Encoding::Utf16
             },
             completion: has("completionProvider"),
-            triggers: triggers
-                .into_iter()
-                .flatten()
-                .filter_map(|c| c.as_str().map(str::to_owned))
-                .collect(),
+            triggers: triggers("completionProvider"),
+            resolve: server["completionProvider"]["resolveProvider"] == true,
+            signature: has("signatureHelpProvider"),
+            signature_triggers: triggers("signatureHelpProvider"),
             hover: has("hoverProvider"),
             definition: has("definitionProvider"),
+            references: has("referencesProvider"),
+            rename: has("renameProvider"),
+            actions: has("codeActionProvider"),
             formatting: has("documentFormattingProvider"),
         }
     }
@@ -126,6 +150,8 @@ pub struct Diagnostic {
     pub range: Range,
     pub severity: Severity,
     pub message: String,
+    /// The problem as the server wrote it, to send back when asking for fixes.
+    pub raw: Value,
 }
 
 pub(crate) fn diagnostics(params: &Value) -> Vec<Diagnostic> {
@@ -141,6 +167,7 @@ pub(crate) fn diagnostics(params: &Value) -> Vec<Diagnostic> {
                     _ => Severity::Error,
                 },
                 message: item["message"].as_str()?.to_owned(),
+                raw: item.clone(),
             })
         })
         .collect()
@@ -164,15 +191,41 @@ pub fn text_edits(result: &Value) -> Vec<TextEdit> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Completion {
     pub label: String,
+    /// The protocol's number for what it is, such as 3 for a function.
+    pub kind: u64,
     pub detail: String,
     /// What typed text is matched against.
     pub filter: String,
     pub sort: String,
     /// The text to insert, and what it replaces when that is not the word before the caret.
     pub insert: String,
+    /// Whether `insert` has the syntax of a [`crate::Snippet`].
+    pub snippet: bool,
+    /// Whether to insert it without following the indentation around it.
+    pub as_is: bool,
     pub replace: Option<Range>,
+    pub more: Resolved,
+    /// The item as the server wrote it, to ask for the rest of it.
+    pub raw: Value,
+}
+
+/// What a server may only tell when asked about one completion.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Resolved {
+    pub detail: Option<String>,
+    /// Markdown.
+    pub doc: Option<String>,
     /// Changes elsewhere, such as an import.
     pub extra: Vec<TextEdit>,
+}
+
+/// Reads one completion's details, also from the answer to a request for them.
+pub fn resolved(item: &Value) -> Resolved {
+    Resolved {
+        detail: item["detail"].as_str().map(str::to_owned),
+        doc: markup(&item["documentation"]),
+        extra: text_edits(&item["additionalTextEdits"]),
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -185,11 +238,11 @@ pub struct Completions {
 /// Reads the answer to a completion request.
 pub fn completions(result: &Value) -> Completions {
     let items = result.as_array().or_else(|| result["items"].as_array());
-    let default_range = &result["itemDefaults"]["editRange"];
+    let defaults = &result["itemDefaults"];
     let mut items: Vec<_> = items
         .into_iter()
         .flatten()
-        .filter_map(|item| completion(item, default_range))
+        .filter_map(|item| completion(item, defaults))
         .collect();
     items.sort_by(|a, b| a.sort.cmp(&b.sort));
     Completions {
@@ -198,8 +251,17 @@ pub fn completions(result: &Value) -> Completions {
     }
 }
 
-fn completion(item: &Value, default_range: &Value) -> Option<Completion> {
+fn completion(item: &Value, defaults: &Value) -> Option<Completion> {
     let string = |value: &Value| value.as_str().map(str::to_owned);
+    let or_default = |name: &str| {
+        let own = item[name].as_u64();
+        own.or_else(|| defaults[name].as_u64())
+    };
+    let default_range = &defaults["editRange"];
+    let mut raw = item.clone();
+    if raw["data"].is_null() && !defaults["data"].is_null() {
+        raw["data"] = defaults["data"].clone();
+    }
     let label = string(&item["label"])?;
     let edit = &item["textEdit"];
     // An `InsertReplaceEdit` has `insert` in place of `range`.
@@ -210,6 +272,9 @@ fn completion(item: &Value, default_range: &Value) -> Option<Completion> {
         &default_range["insert"],
     ];
     Some(Completion {
+        kind: item["kind"].as_u64().unwrap_or_default(),
+        snippet: or_default("insertTextFormat") == Some(2),
+        as_is: or_default("insertTextMode") == Some(1),
         detail: string(&item["detail"])
             .or_else(|| string(&item["labelDetails"]["description"]))
             .unwrap_or_default(),
@@ -222,13 +287,18 @@ fn completion(item: &Value, default_range: &Value) -> Option<Completion> {
         replace: range
             .into_iter()
             .find_map(|range| Range::deserialize(range).ok()),
-        extra: text_edits(&item["additionalTextEdits"]),
+        more: resolved(item),
         label,
+        raw,
     })
 }
 
 /// Reads the answer to a hover request as Markdown.
 pub fn hover_text(result: &Value) -> Option<String> {
+    markup(&result["contents"])
+}
+
+fn markup(value: &Value) -> Option<String> {
     fn text(value: &Value) -> String {
         match value {
             Value::String(text) => text.clone(),
@@ -247,7 +317,7 @@ pub fn hover_text(result: &Value) -> Option<String> {
             }
         }
     }
-    let text = text(&result["contents"]);
+    let text = text(value);
     (!text.trim().is_empty()).then_some(text)
 }
 
@@ -257,7 +327,7 @@ pub struct Location {
     pub range: Range,
 }
 
-/// Reads the answer to a definition request.
+/// Reads the answer to a request for definitions or references.
 pub fn locations(result: &Value, paths: &Paths) -> Vec<Location> {
     let one = |value: &Value| {
         let (uri, range) = match value["targetUri"].as_str() {
@@ -275,10 +345,135 @@ pub fn locations(result: &Value, paths: &Paths) -> Vec<Location> {
     }
 }
 
+/// The call around the caret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signature {
+    pub label: String,
+    /// The bytes of `label` with the parameter the caret is at.
+    pub parameter: Option<ops::Range<usize>>,
+    /// Markdown about the parameter, or else about the function.
+    pub doc: Option<String>,
+    /// Which of the function's signatures this is, from 1, and how many it has.
+    pub number: usize,
+    pub count: usize,
+}
+
+/// Reads the answer to a signature help request.
+pub fn signature(result: &Value) -> Option<Signature> {
+    let all = result["signatures"].as_array()?;
+    let index = result["activeSignature"].as_u64().unwrap_or_default() as usize;
+    let index = if index < all.len() { index } else { 0 };
+    let signature = all.get(index)?;
+    let label = signature["label"].as_str()?.to_owned();
+    let active = match signature["activeParameter"].as_u64() {
+        Some(active) => active,
+        None => result["activeParameter"].as_u64().unwrap_or_default(),
+    };
+    let parameter = &signature["parameters"][active as usize];
+    let place = match &parameter["label"] {
+        Value::String(name) => label.find(name).map(|at| at..at + name.len()),
+        Value::Array(ends) => {
+            let byte = |end: usize| {
+                let units = ends.get(end)?.as_u64()? as usize;
+                Some(utf16_byte(&label, units))
+            };
+            byte(0).zip(byte(1)).map(|(start, end)| start..end)
+        }
+        _ => None,
+    };
+    let doc = markup(&parameter["documentation"]).or_else(|| markup(&signature["documentation"]));
+    Some(Signature {
+        parameter: place.filter(|place| place.start < place.end),
+        label,
+        doc,
+        number: index + 1,
+        count: all.len(),
+    })
+}
+
+/// The changes to one file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEdit {
+    pub path: PathBuf,
+    /// The version of the document the changes are for, if the server says so.
+    pub version: Option<i64>,
+    pub edits: Vec<TextEdit>,
+}
+
+/// Reads changes to files. `None` when a part of them is not only a change to a text.
+pub fn workspace_edit(value: &Value, paths: &Paths) -> Option<Vec<FileEdit>> {
+    let mut files: Vec<FileEdit> = Vec::new();
+    let mut add = |uri: &str, version: Option<i64>, edits: &Value| {
+        let path = paths.from_uri(uri)?;
+        let edits = Vec::<TextEdit>::deserialize(edits).ok()?;
+        match files.iter_mut().find(|file| file.path == path) {
+            Some(file) => file.edits.extend(edits),
+            None => files.push(FileEdit {
+                path,
+                version,
+                edits,
+            }),
+        }
+        Some(())
+    };
+    if let Some(changes) = value["documentChanges"].as_array() {
+        for change in changes {
+            let document = &change["textDocument"];
+            let version = document["version"].as_i64();
+            add(document["uri"].as_str()?, version, &change["edits"])?;
+        }
+    } else if let Some(changes) = value["changes"].as_object() {
+        for (uri, edits) in changes {
+            add(uri, None, edits)?;
+        }
+    }
+    Some(files)
+}
+
+/// A fix or another change that a server offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Action {
+    pub title: String,
+    /// For [`workspace_edit`]. Null when there is none.
+    pub edit: Value,
+    /// The parameters of `workspace/executeCommand`, to run after the edit.
+    pub command: Option<Value>,
+}
+
+/// Reads the answer to a code action request, the preferred ones first.
+pub fn actions(result: &Value) -> Vec<Action> {
+    let items = result.as_array().into_iter().flatten();
+    let mut items: Vec<_> = items
+        .filter(|item| item["disabled"].is_null())
+        .filter_map(|item| {
+            // An item is a command itself, or has one.
+            let command = if item["command"].is_string() {
+                item
+            } else {
+                &item["command"]
+            };
+            let command = command["command"].as_str().map(|name| {
+                let arguments = match &command["arguments"] {
+                    Value::Null => Value::Array(Vec::new()),
+                    arguments => arguments.clone(),
+                };
+                json!({ "command": name, "arguments": arguments })
+            });
+            let action = Action {
+                title: item["title"].as_str()?.to_owned(),
+                edit: item["edit"].clone(),
+                command,
+            };
+            let does_something = !action.edit.is_null() || action.command.is_some();
+            does_something.then_some((item["isPreferred"] != true, action))
+        })
+        .collect();
+    items.sort_by_key(|(other, _)| *other);
+    items.into_iter().map(|(_, action)| action).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     fn at(line: u32, character: u32) -> Position {
@@ -330,6 +525,78 @@ mod tests {
         );
         assert_eq!(completions(&json!([{ "label": "x" }])).items[0].insert, "x");
         assert_eq!(completions(&Value::Null), Completions::default());
+    }
+
+    #[test]
+    fn reads_what_completions_share() {
+        let list = completions(&json!({
+            "itemDefaults": { "insertTextFormat": 2, "data": 7 },
+            "items": [
+                { "label": "a", "documentation": "about a" },
+                { "label": "b", "insertTextFormat": 1, "data": 8 },
+            ],
+        }));
+        let [a, b] = &list.items[..] else { panic!() };
+        assert_eq!((a.snippet, &a.raw["data"]), (true, &json!(7)));
+        assert_eq!((b.snippet, &b.raw["data"]), (false, &json!(8)));
+        assert_eq!(a.more.doc.as_deref(), Some("about a"));
+    }
+
+    #[test]
+    fn finds_the_parameter_at_the_caret() {
+        let read = |parameter: Value, active: u64| {
+            let parameters = [json!({ "label": "ğ: A" }), json!({ "label": parameter })];
+            signature(&json!({ "activeParameter": active, "signatures": [
+                { "label": "f(ğ: A, b: B)", "parameters": parameters, "documentation": "f" },
+            ]}))
+            .unwrap()
+        };
+        for label in [json!("b: B"), json!([8, 12])] {
+            let found = read(label, 1);
+            assert_eq!(&found.label[found.parameter.unwrap()], "b: B");
+            assert_eq!(found.doc.as_deref(), Some("f"));
+        }
+        assert_eq!(read(json!("b: B"), 9).parameter, None);
+        assert_eq!(signature(&json!({ "signatures": [] })), None);
+        assert_eq!(signature(&Value::Null), None);
+    }
+
+    #[test]
+    fn reads_changes_to_files() {
+        let paths = Paths::Local;
+        let uri = paths.to_uri(&std::env::temp_dir().join("a"));
+        let edits = json!([{ "range": Range::default(), "newText": "x" }]);
+        let old = json!({ "changes": { &uri: edits } });
+        let new = json!({ "documentChanges": [
+            { "textDocument": { "uri": uri, "version": 3 }, "edits": edits },
+            { "textDocument": { "uri": uri, "version": 3 }, "edits": edits },
+        ]});
+        let read = |value: &Value| workspace_edit(value, &paths).unwrap().remove(0);
+        assert_eq!((read(&old).version, read(&old).edits.len()), (None, 1));
+        assert_eq!((read(&new).version, read(&new).edits.len()), (Some(3), 2));
+        let create = json!({ "documentChanges": [{ "kind": "create", "uri": uri }] });
+        assert_eq!(workspace_edit(&create, &paths), None);
+    }
+
+    #[test]
+    fn reads_actions_of_either_shape() {
+        let found = actions(&json!([
+            { "title": "a", "command": "run", "arguments": [1] },
+            { "title": "b", "command": { "title": "", "command": "go" } },
+            { "title": "c", "edit": { "changes": {} }, "isPreferred": true },
+            { "title": "d", "edit": {}, "disabled": { "reason": "no" } },
+            { "title": "e" },
+        ]));
+        let titles: Vec<_> = found.iter().map(|action| action.title.as_str()).collect();
+        assert_eq!(titles, ["c", "a", "b"]);
+        assert_eq!(
+            found[1].command,
+            Some(json!({ "command": "run", "arguments": [1] }))
+        );
+        assert_eq!(
+            found[2].command,
+            Some(json!({ "command": "go", "arguments": [] }))
+        );
     }
 
     #[test]

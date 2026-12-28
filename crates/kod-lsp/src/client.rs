@@ -28,6 +28,8 @@ pub struct Launch {
     pub args: Vec<String>,
     /// The project's directory.
     pub root: PathBuf,
+    /// The server's settings, by section.
+    pub settings: Value,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +44,8 @@ pub enum Event {
         id: RequestId,
         result: Result<Value, String>,
     },
+    /// The server wants to change files. This is what [`crate::workspace_edit`] reads.
+    Edit(Value),
     /// The server could not start or stopped by itself. Nothing follows.
     Stopped {
         reason: String,
@@ -164,7 +168,7 @@ fn run(
     let mut output = BufReader::new(output);
     let result = loop {
         match read_message(&mut output) {
-            Ok(Some(message)) => receive(message, paths, outbox, on_event),
+            Ok(Some(message)) => receive(message, launch, paths, outbox, on_event),
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
         }
@@ -269,27 +273,69 @@ fn initialize(launch: &Launch, paths: &Paths) -> Value {
         "workspaceFolders": [{ "uri": uri, "name": name }],
         "capabilities": {
             "general": { "positionEncodings": ["utf-8", "utf-16"] },
-            "workspace": { "configuration": true, "workspaceFolders": true },
+            "workspace": {
+                "configuration": true,
+                "workspaceFolders": true,
+                "applyEdit": true,
+                "workspaceEdit": { "documentChanges": true },
+            },
             "textDocument": {
                 "synchronization": { "didSave": true },
                 "publishDiagnostics": {},
                 "hover": { "contentFormat": ["markdown", "plaintext"] },
                 "definition": { "linkSupport": true },
+                "references": {},
+                "rename": {},
                 "formatting": {},
+                "codeAction": {
+                    "isPreferredSupport": true,
+                    "disabledSupport": true,
+                    "codeActionLiteralSupport": {
+                        "codeActionKind": { "valueSet": ["", "quickfix", "refactor", "source"] },
+                    },
+                },
+                "signatureHelp": {
+                    "signatureInformation": {
+                        "documentationFormat": ["markdown", "plaintext"],
+                        "parameterInformation": { "labelOffsetSupport": true },
+                        "activeParameterSupport": true,
+                    },
+                },
                 "completion": {
                     "completionItem": {
-                        "snippetSupport": false,
+                        "snippetSupport": true,
+                        "documentationFormat": ["markdown", "plaintext"],
+                        "insertTextModeSupport": { "valueSet": [1, 2] },
+                        "resolveSupport": {
+                            "properties": ["documentation", "detail", "additionalTextEdits"],
+                        },
                         "insertReplaceSupport": true,
                         "labelDetailsSupport": true,
                     },
-                    "completionList": { "itemDefaults": ["editRange"] },
+                    "completionList": {
+                        "itemDefaults": ["editRange", "insertTextFormat", "insertTextMode", "data"],
+                    },
                 },
             },
         },
     }})
 }
 
-fn receive(message: Value, paths: &Paths, outbox: &Mutex<Outbox>, on_event: &impl Fn(Event)) {
+/// The settings of a section such as `a.b`, or all of them without one.
+fn section(settings: &Value, name: Option<&str>) -> Value {
+    let parts = name.into_iter().flat_map(|name| name.split('.'));
+    parts
+        .fold(settings, |settings, part| &settings[part])
+        .clone()
+}
+
+fn receive(
+    message: Value,
+    launch: &Launch,
+    paths: &Paths,
+    outbox: &Mutex<Outbox>,
+    on_event: &impl Fn(Event),
+) {
     let id = &message["id"];
     match message["method"].as_str() {
         Some("textDocument/publishDiagnostics") => {
@@ -305,8 +351,14 @@ fn receive(message: Value, paths: &Paths, outbox: &Mutex<Outbox>, on_event: &imp
         Some(method) if !id.is_null() => {
             let answer = match method {
                 "workspace/configuration" => {
-                    let count = message["params"]["items"].as_array().map_or(0, Vec::len);
-                    json!({ "result": vec![Value::Null; count] })
+                    let items = message["params"]["items"].as_array().into_iter().flatten();
+                    let found =
+                        items.map(|item| section(&launch.settings, item["section"].as_str()));
+                    json!({ "result": found.collect::<Vec<_>>() })
+                }
+                "workspace/applyEdit" => {
+                    on_event(Event::Edit(message["params"]["edit"].clone()));
+                    json!({ "result": { "applied": true } })
                 }
                 "client/registerCapability"
                 | "client/unregisterCapability"
@@ -399,11 +451,20 @@ mod tests {
     }
 
     #[test]
+    fn finds_settings_by_section() {
+        let settings = json!({ "a": { "b": 1 } });
+        assert_eq!(section(&settings, Some("a.b")), json!(1));
+        assert_eq!(section(&settings, Some("x.y")), Value::Null);
+        assert_eq!(section(&settings, None), settings);
+    }
+
+    #[test]
     fn quotes_arguments_for_the_shell() {
         let launch = Launch {
             command: "a b".into(),
             args: vec!["it's".into()],
             root: PathBuf::new(),
+            settings: Value::Null,
         };
         assert_eq!(shell_line(&launch), r"exec 'a b' 'it'\''s'");
     }
@@ -415,6 +476,7 @@ mod tests {
             command: "kod-no-such-server".into(),
             args: vec![],
             root: std::env::temp_dir(),
+            settings: Value::Null,
         };
         let _client = Client::start(launch, move |event| drop(sender.send(event)));
         let event = events.recv_timeout(Duration::from_secs(10)).unwrap();

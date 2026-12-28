@@ -596,6 +596,7 @@ dependencies = [
  "rune",
  "rune-highlights",
  "rune-kit",
+ "rune-update",
  "serde",
  "serde_json",
  "tempfile",
@@ -1711,6 +1712,11 @@ source = "git+https://github.com/anomalyco/rune?rev=63af42885340d502e1bda622db66
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "rune-update"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=63af42885340d502e1bda622db6621a4238c91de#63af42885340d502e1bda622db6621a4238c91de"
 
 [[package]]
 name = "rune-vector"

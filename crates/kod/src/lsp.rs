@@ -54,6 +54,7 @@ struct Opened {
     path: PathBuf,
     revision: u64,
     version: i64,
+    language: String,
 }
 
 impl Server {
@@ -225,8 +226,16 @@ impl App {
     pub fn sync_servers(&mut self) {
         for server in &mut self.lsp.servers {
             let (client, paths) = (&server.client, &server.paths);
+            let tool = &server.tool;
             server.open.retain(|id, opened| {
-                let same = |doc: &Doc| doc.id == *id && doc.path.as_ref() == Some(&opened.path);
+                let same = |doc: &Doc| {
+                    let language = doc.language.as_ref();
+                    doc.id == *id
+                        && doc.path.as_ref() == Some(&opened.path)
+                        && language.is_some_and(|language| {
+                            language.name == opened.language && language.lsp.contains(tool)
+                        })
+                };
                 let keep = self.docs.iter().any(same);
                 if !keep {
                     let uri = paths.to_uri(&opened.path);
@@ -305,6 +314,7 @@ impl App {
                             path: path.clone(),
                             revision,
                             version: 1,
+                            language: language.name.clone(),
                         };
                         server.open.insert(doc.id, opened);
                     }
@@ -730,6 +740,8 @@ fn bytes_of(
 fn apply_edits(edit: &mut TextEdit, mut edits: Vec<(Range<usize>, String)>) {
     edits.sort_by_key(|(range, _)| std::cmp::Reverse((range.start, range.end)));
     let mut ends = [edit.anchor, edit.focus];
+    // An edit in a hidden part would go around it.
+    edit.clear_concealed();
     edit.clear_extra_carets();
     edit.undo_group(|edit| {
         for (range, text) in edits {
@@ -778,6 +790,8 @@ fn language_id(language: &Language, path: &Path) -> String {
         (_, Some("tsx")) => "typescriptreact".into(),
         (_, Some("jsx")) => "javascriptreact".into(),
         ("C++", _) => "cpp".into(),
+        ("Go Module", Some("work")) => "go.work".into(),
+        ("Go Module", _) => "go.mod".into(),
         ("Shell", _) => "shellscript".into(),
         (name, _) => name.to_lowercase(),
     }

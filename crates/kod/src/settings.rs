@@ -1,6 +1,7 @@
 //! The user's settings, from `settings.toml` in kod's configuration folder.
 
 mod about;
+mod languages;
 mod window;
 
 use std::collections::HashSet;

@@ -4,6 +4,7 @@
 
 mod app;
 mod background;
+mod colors;
 mod columns;
 mod crumbs;
 mod debug;
@@ -14,6 +15,7 @@ mod guides;
 mod history;
 mod lines;
 mod lint;
+mod long;
 mod lsp;
 mod menu;
 mod minimap;

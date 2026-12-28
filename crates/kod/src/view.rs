@@ -20,6 +20,7 @@ use rune_kit::{
 };
 
 use crate::app::{App, CARET_KEY, Doc, Prompt, START_KEY, editor_key};
+use crate::colors;
 use crate::columns;
 use crate::crumbs;
 use crate::debug;
@@ -27,12 +28,13 @@ use crate::files;
 use crate::find;
 use crate::git;
 use crate::guides;
+use crate::long;
 use crate::lsp::{Show, What};
 use crate::menu;
 use crate::minimap;
 use crate::modes;
 use crate::peek;
-use crate::picker::{Choice, Picker, PickerKind, Source};
+use crate::picker::{self, Choice, Picker, PickerKind, Source};
 use crate::settings::{self, Appearance};
 use crate::status;
 use crate::tabs::{self, ContextMenu, Target};
@@ -166,6 +168,13 @@ fn title_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .gap(8.0)
         .center_y()
         .fill(k.c.bg_deep)
+        .child(
+            el().key("title-line")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .h(1.0)
+                .fill(k.c.border_base)
+                .a11y_hidden(),
+        )
         .window_drag();
     let space = el().grow(1.0);
     if cfg!(target_os = "macos") {
@@ -454,7 +463,6 @@ fn editor(
         })
         .auto_close_pairs(true)
         .reveal_caret_on_focus(false)
-        .layout_handle(&doc.layout)
         .text_highlights(find_highlights(app, k))
         .text_highlights(stop_highlights(doc, k))
         .text_highlight(TextHighlight::caret(doc.edit.focus, Color::TRANSPARENT).key(CARET_KEY))
@@ -478,7 +486,9 @@ fn editor(
             let byte = app.lsp.links.start().unwrap_or(byte);
             // Going back leads to what was clicked.
             if let Some(doc) = app.doc_mut(id) {
+                doc.show_long_lines();
                 doc.edit.set_caret(byte);
+                doc.hide_long_lines();
             }
             app.find_places(What::Definition, Show::Go, byte)
         })
@@ -496,6 +506,12 @@ fn editor(
         editor = editor
             .highlight_spans(move |text| columns::spans(text, separator, &syntax))
             .highlight_key((separator, syntax));
+    }
+    if let Some(language) = doc.language.clone().filter(|l| !l.rule.is_empty()) {
+        let key = (format!("{:?}", language.rule), syntax);
+        editor = editor
+            .highlight_spans(move |text| colors::spans(Some(&language), text, &syntax))
+            .highlight_key(key);
     }
     if app.modes.has_blocks() {
         editor = editor.caret_color(modes::HIDDEN);
@@ -518,7 +534,14 @@ fn editor(
                 true
             });
     }
-    let mut editor = editor.build(&look);
+    // It would lay out also what is hidden.
+    let mut editor = if doc.hides() {
+        let mut editor = editor.build(&look);
+        long::watch(&mut editor, doc);
+        editor
+    } else {
+        editor.layout_handle(&doc.layout).build(&look)
+    };
     let scroll = minimap::scrolled(doc, cx);
     guides::draw(&mut editor, app, doc, scroll, height, k);
     let stuck = guides::stuck(app, doc, scroll, height, &syntax, cx, k);
@@ -602,18 +625,18 @@ fn problem_lines(doc: &Doc, k: &Kit) -> Vec<TextDecoration> {
 }
 
 /// Where a byte of the text is in the window.
-fn byte_rect(doc: &Doc, byte: usize) -> Option<[f32; 4]> {
-    let [left, top, ..] = doc.layout.text_rect()?;
-    let [x, y] = doc.layout.position_for_byte(byte)?;
-    let height = doc.layout.visual_row_for_byte(byte)?.height;
-    Some([left + x, top + y, 1.0, height])
+fn byte_rect(app: &App, doc: &Doc, byte: usize) -> Option<[f32; 4]> {
+    let [left, top, ..] = doc.text_rect()?;
+    let style = app.config.style;
+    let [x, y] = doc.position(byte, style)?;
+    Some([left + x, top + y, 1.0, style.line_height])
 }
 
 fn completion_menu(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
     let Some(menu) = app.lsp.menu.as_ref().filter(|menu| menu.doc == doc.id) else {
         return;
     };
-    let Some(rect) = byte_rect(doc, menu.start) else {
+    let Some(rect) = byte_rect(app, doc, menu.start) else {
         return;
     };
     let (items, shown) = (menu.items.clone(), menu.shown.clone());
@@ -707,7 +730,7 @@ fn call_card(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
     let Some(call) = app.lsp.call.as_ref().filter(|call| call.doc == doc.id) else {
         return;
     };
-    let (Some(signature), Some(rect)) = (&call.signature, byte_rect(doc, call.at)) else {
+    let (Some(signature), Some(rect)) = (&call.signature, byte_rect(app, doc, call.at)) else {
         return;
     };
     let mut label = text(signature.label.clone())
@@ -749,7 +772,7 @@ fn hover_card(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
     let Some(card) = app.lsp.card.as_ref().filter(|card| card.doc == doc.id) else {
         return;
     };
-    let Some(rect) = byte_rect(doc, card.range.start) else {
+    let Some(rect) = byte_rect(app, doc, card.range.start) else {
         return;
     };
     let mut body = col().w_full().gap(8.0).padding(10.0);
@@ -809,6 +832,7 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::Commands => ("Commands", "Command"),
         PickerKind::Line => ("Go to Line", "Line, or line:column"),
         PickerKind::Search => ("Search in Folder", "Text"),
+        PickerKind::Languages => ("Choose Language", "Language"),
         PickerKind::Themes => ("Choose Theme", "Theme"),
         PickerKind::Fonts => ("Choose Font", "Font"),
         PickerKind::TerminalFonts => ("Choose Terminal Font", "Font"),
@@ -956,6 +980,7 @@ fn picker_row(index: usize, choice: &Choice, source: &Source, k: &Kit) -> PopupI
             PopupItem::new(id, offers.actions[*at].title.clone())
         }
         Choice::Line(line, _) => PopupItem::new(id, format!("Go to line {}", line + 1)),
+        Choice::Language(name) => PopupItem::new(id, picker::language_title(name.as_deref())),
         Choice::Theme(index) => PopupItem::new(id, theme::all()[*index].name.clone()),
         Choice::Font(index) => {
             let Source::Fonts(names) = source else {
@@ -1139,7 +1164,15 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(label(format!("Ln {line}, Col {column}")).key("caret"))
                 .child(status::indent_menu(app, doc, k, layer))
                 .child(status::ending_menu(app, doc, k, layer))
-                .child(label(language_name(doc.language.as_ref())));
+                .child(
+                    label(language_name(doc.language.as_ref()))
+                        .key("language")
+                        .role("button")
+                        .help("Choose the language of this file")
+                        .on_press(|app: &mut App, tx: &mut Tx| {
+                            app.run(Command::ChooseLanguage, tx)
+                        }),
+                );
         }
     }
     right = right.child(status::zoom_menu(app, k, layer));

@@ -9,6 +9,7 @@ pub mod lines;
 pub mod lint;
 pub mod modal;
 pub mod outline;
+pub mod rules;
 pub mod runnable;
 pub mod search;
 pub mod text;

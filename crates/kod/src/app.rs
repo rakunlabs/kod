@@ -31,6 +31,7 @@ use crate::guides::Outline;
 use crate::history::{Authors, Diffs};
 use crate::lines::Steps;
 use crate::lint::{Linters, Report};
+use crate::long::LongLines;
 use crate::lsp::{
     ALL_ACTIONS, Lsp, Mark, REFACTORS, Reference, SOURCE_ACTIONS, ServerId, Show, Stops, Symbols,
     What,
@@ -85,6 +86,9 @@ pub struct Doc {
     pub viewer: Option<Viewer>,
     pub preview: Preview,
     pub language: Option<Language>,
+    /// The name of the language that the user has chosen in place of the one for the file. Empty for
+    /// plain text.
+    pub chosen_language: Option<String>,
     pub format: Format,
     /// The indentation chosen for this file, in place of its language's.
     pub chosen_indent: Option<Indent>,
@@ -109,6 +113,7 @@ pub struct Doc {
     pub base: Base,
     pub minimap: Minimap,
     pub outline: Outline,
+    pub long: LongLines,
     pub symbols: Symbols,
     pub authors: Authors,
     pub runs: Runnables,
@@ -166,6 +171,7 @@ impl Doc {
 
     /// Replaces the whole text in one step to undo.
     pub fn set_text(&mut self, text: &str, caret: usize) {
+        self.show_long_lines();
         self.edit.clear_extra_carets();
         self.edit.set_selection(0, self.edit.text.len());
         self.edit.insert(text);
@@ -180,6 +186,7 @@ impl Doc {
         self.mixed_endings = self.edit.text.contains("\r\n");
         let grown = self.edit.text.len() as isize - self.len as isize;
         self.len = self.edit.text.len();
+        self.hide_long_lines();
         self.move_marks(grown);
         let caret = self.edit.focus;
         self.stops.take_if(|stops| !stops.typed(grown, caret));
@@ -375,6 +382,8 @@ pub struct App {
     /// Counts folder searches, so that an outdated one can tell and stop.
     pub search_generation: Arc<AtomicU64>,
     pub languages: Registry,
+    /// Where the user's own language packs are.
+    pub language_dir: Option<PathBuf>,
     keys: Vec<(Chord, Command)>,
     next_id: DocId,
     /// Quit once every document is saved.
@@ -441,6 +450,7 @@ impl App {
             pictures: None,
             search_generation: Arc::default(),
             languages,
+            language_dir: language_dir.map(Path::to_owned),
             keys: keys.collect(),
             next_id: 1,
             quitting: false,
@@ -584,6 +594,7 @@ impl App {
             }
         }
         self.sync_modes();
+        changed |= self.sync_long_lines(tx);
         self.sync_files();
         self.sync_places();
         self.sync_font(tx);
@@ -710,7 +721,9 @@ impl App {
             RunHere | DebugHere => self.active_doc().is_some_and(|doc| !doc.runs.is_empty()),
             Save | SaveAs | Undo | Redo | Cut | Copy | Paste | SelectAll | Find | Replace
             | FindNext | FindPrevious | GoToLine | Complete | ShowParameters | NextProblem
-            | ToggleComment => self.active_doc().is_some_and(|doc| doc.viewer.is_none()),
+            | ChooseLanguage | ToggleComment => {
+                self.active_doc().is_some_and(|doc| doc.viewer.is_none())
+            }
             GoToFile | SearchFolder | ReplaceInFolder | ToggleSidebar | RefreshFiles => {
                 self.root.is_some()
             }
@@ -801,6 +814,7 @@ impl App {
             }
             Command::SelectAll => {
                 if let Some(doc) = self.active.and_then(|id| self.doc_mut(id)) {
+                    doc.show_long_lines();
                     doc.edit.clear_extra_carets();
                     doc.edit.set_selection(0, doc.edit.text.len());
                 }
@@ -850,6 +864,7 @@ impl App {
             Command::ToggleSidebar => self.sidebar.toggle(),
             Command::TrustFolder => self.ask_trust(),
             Command::RefreshFiles => self.refresh_files(),
+            Command::ChooseLanguage => self.open_picker(PickerKind::Languages, tx),
             Command::ChooseTheme => self.open_picker(PickerKind::Themes, tx),
             Command::ChooseTerminalFont => self.choose_font(PickerKind::TerminalFonts, tx),
             Command::ChooseFont => self.choose_font(PickerKind::Fonts, tx),
@@ -1058,6 +1073,7 @@ impl App {
         let doc = Doc {
             id,
             language,
+            chosen_language: None,
             path,
             edit,
             viewer: None,
@@ -1078,6 +1094,7 @@ impl App {
             base: Base::default(),
             minimap: Minimap::default(),
             outline: Outline::default(),
+            long: LongLines::default(),
             symbols: Symbols::default(),
             authors: Authors::default(),
             runs: Runnables::default(),
@@ -1094,6 +1111,7 @@ impl App {
             close_after_save: false,
         };
         self.docs.insert(at, doc);
+        self.docs[at].hide_long_lines();
         id
     }
 
@@ -1133,12 +1151,47 @@ impl App {
         self.languages.for_path(path?).cloned()
     }
 
+    /// Uses another language for the active document. `None` goes by the name of the file again, and
+    /// an empty name is for plain text.
+    pub fn set_language(&mut self, name: Option<&str>) {
+        let Some(doc) = self.active.and_then(|id| self.doc_mut(id)) else {
+            return;
+        };
+        doc.chosen_language = name.map(str::to_owned);
+        let id = doc.id;
+        self.update_language(id);
+    }
+
+    /// Gives a document its language again, which may have changed.
+    pub fn update_language(&mut self, id: DocId) {
+        let Some(doc) = self.doc(id) else { return };
+        let language = match &doc.chosen_language {
+            Some(name) => {
+                let mut all = self.languages.all().into_iter();
+                let found = all.find(|(_, language)| language.name == *name);
+                found.map(|(_, language)| language.clone())
+            }
+            None => self.language_for(doc.path.as_deref()),
+        };
+        if let Some(doc) = self.doc_mut(id).filter(|doc| doc.language != language) {
+            doc.language = language;
+            doc.marks.clear();
+            doc.columns = None;
+            doc.linted = None;
+            doc.minimap = Minimap::default();
+            doc.runs = Runnables::default();
+            doc.forget_symbols();
+        }
+    }
+
     /// Gives a document the path that its file has now.
     pub fn set_path(&mut self, id: DocId, path: PathBuf) {
         let language = self.language_for(Some(&path));
         if let Some(doc) = self.doc_mut(id) {
             doc.path = Some(path);
-            doc.language = language;
+            if doc.chosen_language.is_none() {
+                doc.language = language;
+            }
             doc.marks.clear();
             doc.columns = None;
             doc.forget_symbols();
@@ -1162,6 +1215,7 @@ impl App {
             Ok(loaded) => {
                 let caret = loaded.text.floor_char_boundary(doc.edit.focus);
                 // An edit rather than a new buffer, so undo brings the discarded text back.
+                doc.show_long_lines();
                 doc.edit.set_selection(0, doc.edit.text.len());
                 doc.edit.insert(&loaded.text);
                 doc.edit.set_caret(caret);
@@ -1198,8 +1252,10 @@ impl App {
         let Some(doc) = self.doc_mut(id) else { return };
         let byte = |at| doc.edit.text.floor_char_boundary(at);
         let (start, end) = (byte(range.start), byte(range.end));
+        doc.show_long_lines();
         doc.edit.clear_extra_carets();
         doc.edit.set_selection(start, end);
+        doc.hide_long_lines();
         self.active = Some(id);
         self.focus_editor(tx);
         self.reveal_caret(tx);
@@ -1264,6 +1320,7 @@ impl App {
         let Some(doc) = self.active.and_then(|id| self.doc_mut(id)) else {
             return;
         };
+        doc.show_long_lines();
         edit(&mut doc.edit);
         doc.changed();
         self.focus_editor(tx);
@@ -1294,6 +1351,7 @@ impl App {
         else {
             return;
         };
+        doc.show_long_lines();
         let edit = &mut doc.edit;
         edit.clear_extra_carets();
         let (start, end) = edit.range();
@@ -1442,7 +1500,9 @@ impl App {
         let is_new = doc.stamp.is_none() || doc.path.as_ref() != Some(&path);
         doc.path = Some(path);
         doc.project = Some(project);
-        doc.language = language;
+        if doc.chosen_language.is_none() {
+            doc.language = language;
+        }
         doc.stamp = Some(stamp);
         doc.saved = text;
         doc.saved_format = format;
@@ -1455,6 +1515,10 @@ impl App {
         let path = self.doc(id).and_then(|doc| doc.path.as_ref());
         if path.is_some() && path == self.config.file().as_ref() {
             self.reload_settings();
+        }
+        let folder = self.doc(id).and_then(|doc| doc.path.as_ref()?.parent());
+        if folder.is_some() && folder == self.language_dir.as_deref() {
+            self.reload_languages();
         }
         if save_again {
             self.save(id, tx);

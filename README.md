@@ -178,7 +178,7 @@ The path above the text shows the folders, the file, and the function or type th
 
 While you hold `Ctrl`, the name under the pointer is underlined if a click leads somewhere. When there are several places, a panel opens next to the line. `Up` and `Down` choose a place, `Enter` or a double click goes there, and `Esc` closes it. Right click the text for all of this, and for refactoring, call and type hierarchies and git.
 
-Files over 48 KB are drawn without ligatures, which would make them slow.
+Files over 48 KB are drawn without ligatures, which would make them slow. Of a line with more than 10,000 bytes, as in minified files, only the part around the cursor is drawn. Searching, editing and saving still use all of it.
 
 ### Run and debug tests
 
@@ -202,13 +202,15 @@ Or pick the folder under `Linux` in the Open Folder dialog. The status bar shows
 
 ## Languages
 
-A TOML file describes each language. The [built-in ones](languages) come with kod. To add a language or change one, put a file in `~/.config/kod/languages`, or in `%APPDATA%\kod\languages` on Windows, and restart kod.
+A TOML file describes each language. The [built-in ones](languages) come with kod. To add a language or change one, use `Languages` in the settings, or put a file in `~/.config/kod/languages`, or in `%APPDATA%\kod\languages` on Windows. Changes apply when you save the file in kod. Click the language in the status bar to use another one for the open file.
 
 A file with the name of a built-in one only replaces the settings it contains. For example, `go.toml`:
 
 ```toml
 indent = { style = "tab", width = 8 }
 ```
+
+For a language that the highlighter doesn't know, `rule` sections with a regular expression and a color do the same, as in [`gomod.toml`](languages/gomod.toml).
 
 The `formatter` setting is not used yet. Tabs are always drawn four columns wide.
 

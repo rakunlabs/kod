@@ -121,6 +121,7 @@ impl App {
         let new = query.replacement(&doc.edit.text, &found, with);
         let id = doc.id;
         if let Some(doc) = self.doc_mut(id) {
+            doc.show_long_lines();
             doc.edit.insert(&new);
             doc.changed();
         }
@@ -299,8 +300,10 @@ impl App {
             return;
         };
         if let Some(doc) = self.doc_mut(id) {
+            doc.show_long_lines();
             doc.edit.clear_extra_carets();
             doc.edit.set_selection(found.start, found.end);
+            doc.hide_long_lines();
             // The caret is at the end, so showing that could leave the start out of view.
             tx.scroll_center_unless_visible_in_instant(editor_key(id), START_KEY);
         }

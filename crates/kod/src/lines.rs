@@ -36,6 +36,7 @@ impl Doc {
             .iter()
             .map(|s| Caret::selection(s.anchor, s.focus));
         if let Some(first) = carets.next() {
+            self.show_long_lines();
             self.edit.set_carets(first, carets);
         }
     }
@@ -123,6 +124,7 @@ impl Doc {
     /// Makes a change as one undo step.
     pub fn change(&mut self, change: Change) {
         if !change.edits.is_empty() {
+            self.show_long_lines();
             self.edit.undo_group(|edit| {
                 for (range, text) in change.edits.into_iter().rev() {
                     edit.set_selection(range.start, range.end);

@@ -80,6 +80,7 @@ const VIEW: Entries = &[
     Some(Command::TogglePreview),
     Some(Command::RefreshFiles),
     None,
+    Some(Command::ChooseLanguage),
     Some(Command::ChooseTheme),
     Some(Command::ChooseFont),
     Some(Command::SwitchAppearance),

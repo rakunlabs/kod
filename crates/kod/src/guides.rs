@@ -9,16 +9,17 @@ use kod_core::outline::{Indents, columns};
 use kod_lang::IndentStyle;
 use rune::{Color, Cx, El, TextStyle, Tx, col, el, row, text};
 use rune_kit::Kit;
-use rune_kit::syntax::{Highlighter, SyntaxTheme};
+use rune_kit::syntax::SyntaxTheme;
 
 use crate::app::{App, Doc, editor_key, scroll_key};
+use crate::colors;
 use crate::runs;
 
 /// The space that the editor leaves around the text, and next to the line numbers.
 pub const PAD_Y: f32 = 8.0;
 pub const PAD_X: f32 = 10.0;
 /// Tabs are always drawn this wide.
-const TAB: usize = 4;
+pub const TAB: usize = 4;
 /// So many lines out of view are ready when the text scrolls.
 const AROUND: usize = 20;
 const MAX_LEVELS: usize = 40;
@@ -78,6 +79,10 @@ impl Doc {
         })
     }
 
+    pub fn line_at(&self, byte: usize) -> usize {
+        self.starts().partition_point(|&start| start <= byte) - 1
+    }
+
     pub fn line_count(&self) -> usize {
         self.starts().len()
     }
@@ -94,7 +99,7 @@ impl Doc {
     /// The character at a place in the window, and whether the place is on it rather than next to
     /// the line.
     pub fn byte_at(&self, [x, y]: [f32; 2], style: TextStyle) -> Option<(usize, bool)> {
-        let [left, top, ..] = self.layout.text_rect()?;
+        let [left, top, ..] = self.text_rect()?;
         let (x, row) = (x - left, (y - top) / style.line_height);
         let line = self.line((row.max(0.0) as usize).min(self.line_count() - 1));
         let text = self.edit.text[line.clone()].trim_end_matches('\r');
@@ -102,10 +107,11 @@ impl Doc {
         if text.len() > MAX_LINE {
             // Measuring it takes too long. Nearly all characters are as wide as this one.
             let column = (x / rune::text::advance("0", style)).max(0.0) as usize;
-            let found = text.char_indices().nth(column);
-            return Some(found.map_or((end, false), |(at, _)| (line.start + at, true)));
+            let drawn = self.drawn(line.start..end);
+            let found = self.edit.text[drawn.clone()].char_indices().nth(column);
+            return Some(found.map_or((drawn.end, false), |(at, _)| (drawn.start + at, true)));
         }
-        let starts = |byte: usize| self.layout.x_for_byte(byte);
+        let starts = |byte: usize| self.position(byte, style).map(|[x, _]| x);
         if starts(end)? <= x {
             return Some((end, false));
         }
@@ -225,7 +231,7 @@ fn after(app: &App, doc: &Doc, line: usize, label: String, gap: f32, k: &Kit) ->
     if length > MAX_LINE {
         return None;
     }
-    let [x, y] = doc.layout.position_for_byte(range.start + length)?;
+    let [x, y] = doc.position(range.start + length, app.config.style)?;
     Some(
         text(label)
             .font(doc.style(app.config.style))
@@ -294,17 +300,16 @@ pub fn stuck(
     let shift = (pane - left - gutter).min(0.0);
     let id = doc.id;
     let language = doc.language.as_ref();
-    let language = language.and_then(|language| language.highlight.as_deref());
     let own_height = lines.len() as f32 * style.line_height + 1.0;
     let rows = lines.into_iter().map(|line| {
         let content = doc.edit.text[doc.line(line)].trim_end();
         let content = &content[..content.floor_char_boundary(MAX_LINE)];
-        let spans = Highlighter::builtin().shared_spans(language, content, syntax, 0);
+        let spans = colors::spans(language, content, syntax);
         let code = text(content.to_owned())
             .font(style)
             .color(k.c.text_base)
             .nowrap()
-            .spans_shared(spans)
+            .spans(spans)
             .pin(Some(PAD_X + shift), Some(0.0), None, None);
         let number = text((line + 1).to_string())
             .font(style)

@@ -1,0 +1,18 @@
+name = "Go Checksums"
+filenames = ["go.sum", "go.work.sum"]
+
+[[rule]]
+pattern = '^\S+'
+color = "string"
+
+[[rule]]
+pattern = '\s(v[^\s/]+)'
+color = "number"
+
+[[rule]]
+pattern = '/go\.mod'
+color = "keyword"
+
+[[rule]]
+pattern = 'h1:\S+'
+color = "comment"

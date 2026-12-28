@@ -7,9 +7,10 @@ use std::rc::Rc;
 use kod_core::git::{Change, ChangeKind};
 use rune::{Color, Cx, Drag, El, ImageFilter, Phase, Pixels, Tx, col, el};
 use rune_kit::Kit;
-use rune_kit::syntax::{Highlight, Highlighter, SyntaxTheme};
+use rune_kit::syntax::{Highlight, SyntaxTheme};
 
 use crate::app::{App, Doc, editor_key, scroll_key};
+use crate::colors;
 use crate::columns;
 
 pub const WIDTH: f32 = 100.0;
@@ -198,12 +199,10 @@ impl Minimap {
         } else {
             to
         };
-        let language = doc.language.as_ref();
-        let language = language.and_then(|language| language.highlight.as_deref());
         let highlights = if let Some(columns) = &doc.columns {
             columns::highlight(&edit.text[from..to], columns.separator, &wanted.theme).into()
-        } else if language.is_some() && to - from <= MAX_HIGHLIGHT {
-            Highlighter::builtin().highlight(language, &edit.text[from..to])
+        } else if to - from <= MAX_HIGHLIGHT {
+            colors::highlight(doc.language.as_ref(), &edit.text[from..to])
         } else {
             Rc::new([])
         };

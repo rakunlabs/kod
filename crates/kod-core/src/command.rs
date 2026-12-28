@@ -195,6 +195,7 @@ commands! {
     BreakpointCondition, "debug.condition", "Breakpoint Condition", ["shift+f9"];
     ToggleDebugPanel, "debug.panel", "Toggle Debug Panel", ["mod+shift+d"];
     ChooseTheme, "view.theme", "Choose Theme", [];
+    ChooseLanguage, "file.language", "Choose Language", [];
     ChooseFont, "view.font", "Choose Font", [];
     ChooseTerminalFont, "terminal.font", "Choose Terminal Font", [];
     AlignColumns, "csv.align", "Align CSV Columns", [];

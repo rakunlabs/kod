@@ -1,0 +1,36 @@
+name = "Go Module"
+filenames = ["go.mod", "go.work"]
+comment = "//"
+indent = { style = "tab", width = 4 }
+root = ["go.work", "go.mod"]
+
+[[lsp]]
+command = "gopls"
+
+[[rule]]
+pattern = '(?:^|\s)(//.*)$'
+color = "comment"
+
+[[rule]]
+pattern = '^\s*(module|go|toolchain|require|replace|exclude|retract|tool|ignore|godebug|use)\b'
+color = "keyword"
+
+[[rule]]
+pattern = '^\s*(?:go|toolchain)\s+(\S+)'
+color = "number"
+
+[[rule]]
+pattern = '\bv\d+\.\d+\.\d+[^\s,\])]*'
+color = "number"
+
+[[rule]]
+pattern = '=>'
+color = "operator"
+
+[[rule]]
+pattern = '[^\s()\[\],=]+'
+color = "string"
+
+[[rule]]
+pattern = '[()\[\],=]'
+color = "punctuation"

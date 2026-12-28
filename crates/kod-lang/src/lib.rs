@@ -14,6 +14,8 @@ const BUILTIN: &[(&str, &str)] = &[
     ("css", include_str!("../../../languages/css.toml")),
     ("csv", include_str!("../../../languages/csv.toml")),
     ("go", include_str!("../../../languages/go.toml")),
+    ("gomod", include_str!("../../../languages/gomod.toml")),
+    ("gosum", include_str!("../../../languages/gosum.toml")),
     ("html", include_str!("../../../languages/html.toml")),
     (
         "javascript",
@@ -46,6 +48,9 @@ pub struct Language {
     pub filenames: Vec<String>,
     /// The highlighter's name for the language.
     pub highlight: Option<String>,
+    /// Colors for a language that the highlighter doesn't know. Earlier ones win.
+    #[serde(default)]
+    pub rule: Vec<Rule>,
     /// The characters that can separate columns, if the files have them. The one that fits a file
     /// best is used.
     pub columns: Option<String>,
@@ -98,6 +103,29 @@ pub struct RunDebug {
 
 fn root() -> String {
     "${root}".into()
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    /// A regular expression, where `^` and `$` are the ends of a line. If it has a group, only the
+    /// group gets the color.
+    pub pattern: String,
+    pub color: RuleColor,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleColor {
+    Keyword,
+    String,
+    Number,
+    Comment,
+    Type,
+    Function,
+    Property,
+    Punctuation,
+    Operator,
 }
 
 /// A program that prints the problems in a file.
@@ -221,18 +249,25 @@ impl std::error::Error for PackError {}
 /// Every known language, keyed by pack name.
 pub struct Registry {
     packs: BTreeMap<String, (Table, Language)>,
+    /// Those that come with kod, as they were before the user changed them.
+    builtin: BTreeMap<String, Table>,
 }
 
 impl Registry {
     pub fn builtin() -> Self {
         let mut registry = Self {
             packs: BTreeMap::new(),
+            builtin: BTreeMap::new(),
         };
         for (name, source) in BUILTIN {
             if let Err(message) = registry.merge(name, source) {
                 panic!("built-in language pack {name}: {message}");
             }
         }
+        let tables = registry.packs.iter();
+        registry.builtin = tables
+            .map(|(name, (table, _))| (name.clone(), table.clone()))
+            .collect();
         registry
     }
 
@@ -290,6 +325,39 @@ impl Registry {
         Ok(())
     }
 
+    /// All of them and the names of their packs, by the name that is shown.
+    pub fn all(&self) -> Vec<(&str, &Language)> {
+        let packs = self.packs.iter();
+        let mut all: Vec<_> = packs
+            .map(|(id, (_, language))| (id.as_str(), language))
+            .collect();
+        all.sort_by_key(|(_, language)| language.name.to_lowercase());
+        all
+    }
+
+    /// A pack as it is written, with the user's changes.
+    pub fn table(&self, id: &str) -> Option<&Table> {
+        self.packs.get(id).map(|(table, _)| table)
+    }
+
+    /// A pack that comes with kod.
+    pub fn default_table(&self, id: &str) -> Option<&Table> {
+        self.builtin.get(id)
+    }
+
+    /// The file of a pack that comes with kod.
+    pub fn source(id: &str) -> Option<&'static str> {
+        let mut packs = BUILTIN.iter();
+        packs
+            .find(|(name, _)| *name == id)
+            .map(|(_, source)| *source)
+    }
+
+    /// Whether a user's file for a pack has no mistakes.
+    pub fn check(mut self, id: &str, source: &str) -> Result<(), String> {
+        self.merge(id, source)
+    }
+
     pub fn get(&self, name: &str) -> Option<&Language> {
         self.packs.get(name).map(|(_, language)| language)
     }
@@ -312,9 +380,94 @@ impl Registry {
     }
 }
 
+/// Sets a key in the text of a pack, and leaves the rest as it is written.
+pub fn with_key(text: &str, key: &str, value: &toml::Value) -> Result<String, String> {
+    let error = |e: toml_edit::TomlError| e.to_string();
+    let mut all: toml_edit::DocumentMut = text.parse().map_err(error)?;
+    let new: toml_edit::DocumentMut = format!("value = {value}").parse().map_err(error)?;
+    all[key] = new["value"].clone();
+    Ok(all.to_string())
+}
+
+/// Removes a key from the text of a pack.
+pub fn without_key(text: &str, key: &str) -> Result<String, String> {
+    let mut all: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| e.to_string())?;
+    all.remove(key);
+    Ok(all.to_string())
+}
+
+/// Writes a command and its arguments in one line, which [`split_command`] reads.
+pub fn command_line<'a>(words: impl IntoIterator<Item = &'a str>) -> String {
+    let words = words.into_iter().map(|word| {
+        if word.is_empty() || word.contains([' ', '\t', '"']) {
+            format!("\"{}\"", word.replace('\\', r"\\").replace('"', "\\\""))
+        } else {
+            word.to_owned()
+        }
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// Splits a command at its spaces, except in double quotes. A backslash is only special before a
+/// quote or another one inside of them, as paths on Windows have them too.
+pub fn split_command(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                word.get_or_insert_default();
+            }
+            '\\' if quoted => {
+                let next = chars.next_if(|next| matches!(next, '"' | '\\'));
+                word.get_or_insert_default().push(next.unwrap_or(c));
+            }
+            c if c.is_whitespace() && !quoted => words.extend(word.take()),
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    words
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_are_one_line() {
+        let words = [r"C:\a b\x.exe", "--x=1", "", "say \"hi\"", r"C:\y"];
+        let line = command_line(words);
+        assert_eq!(split_command(&line), words);
+        assert_eq!(split_command(r"  C:\y   -a "), [r"C:\y", "-a"]);
+        assert!(split_command("  ").is_empty());
+    }
+
+    #[test]
+    fn changes_one_key_of_a_pack() {
+        let text = "# mine\ncomment = \"#\" # why\n\n[[lsp]]\ncommand = \"a\"\n";
+        let value: Table = "v = [{ command = \"b\", args = [\"-x\"] }]"
+            .parse()
+            .unwrap();
+        let new = with_key(text, "lsp", &value["v"]).unwrap();
+        assert!(new.starts_with("# mine\ncomment = \"#\" # why\n"), "{new}");
+        let table: Table = new.parse().unwrap();
+        assert_eq!(table["lsp"], value["v"]);
+        assert_eq!(
+            without_key(&new, "lsp").unwrap().trim_end(),
+            text.split("\n\n").next().unwrap()
+        );
+        let mut registry = Registry::builtin();
+        registry.merge("go", &new).unwrap();
+        assert_eq!(registry.get("go").unwrap().lsp[0].command, "b");
+        assert_ne!(registry.table("go"), registry.default_table("go"));
+        assert!(Registry::builtin().check("go", "indent = 3").is_err());
+    }
 
     #[test]
     fn finds_languages_by_extension_and_file_name() {

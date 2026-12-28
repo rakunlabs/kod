@@ -11,7 +11,7 @@ use rune_kit::{
 };
 use toml::{Table, Value};
 
-use super::{Settings, about};
+use super::{Settings, about, languages};
 use crate::app::App;
 use crate::viewer::Viewer;
 
@@ -218,6 +218,7 @@ pub struct SettingsPage {
     /// What is being typed in the number fields, by the setting's name.
     numbers: HashMap<&'static str, NumberFieldState>,
     section: &'static str,
+    pub languages: languages::LanguagesPage,
 }
 
 impl Default for SettingsPage {
@@ -230,6 +231,7 @@ impl Default for SettingsPage {
                 .map(|entry| (entry.name, NumberFieldState::empty()))
                 .collect(),
             section: ENTRIES[0].group,
+            languages: languages::LanguagesPage::default(),
         }
     }
 }
@@ -238,6 +240,7 @@ impl Default for SettingsPage {
 fn sections() -> Vec<&'static str> {
     let mut all: Vec<_> = ENTRIES.iter().map(|entry| entry.group).collect();
     all.dedup();
+    all.push(languages::SECTION);
     all.push(ABOUT);
     all
 }
@@ -345,6 +348,15 @@ pub fn page(app: &App, height: f32, k: &Kit) -> El {
             list = list.child(title.pt(18.0).pb(4.0).key(format!("group-{group}")));
         }
         list = list.child(setting(entry, page, &used, &defaults, k));
+    }
+    if !query.is_empty() || page.section == languages::SECTION {
+        let found = languages::view(app, &query, k);
+        if !found.is_empty() {
+            group = languages::SECTION;
+            let title = text(group).font(k.ty.body_medium).color(k.c.text_base);
+            list = list.child(title.pt(18.0).pb(4.0).key("group-languages"));
+            list = list.children(found);
+        }
     }
     if query.is_empty() && page.section == ABOUT {
         list = list.child(about::view(k));

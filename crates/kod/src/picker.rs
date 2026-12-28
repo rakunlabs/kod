@@ -29,6 +29,7 @@ pub enum PickerKind {
     Line,
     Search,
     Themes,
+    Languages,
     Fonts,
     TerminalFonts,
     References,
@@ -68,6 +69,8 @@ pub enum Choice {
     Match(Match),
     /// An index in [`theme::all`].
     Theme(usize),
+    /// `None` for the one that fits the name of the file, and an empty name for plain text.
+    Language(Option<String>),
     /// An index in [`Source::Fonts`].
     Font(usize),
     /// An index in [`Source::References`].
@@ -157,6 +160,22 @@ impl App {
                 let found = search::fuzzy(&names, &query, names.len());
                 found.into_iter().map(Choice::Theme).collect()
             }
+            PickerKind::Languages => {
+                let all = self.languages.all();
+                let names = all
+                    .into_iter()
+                    .map(|(_, language)| Some(language.name.clone()));
+                let first = [None, Some(String::new())];
+                let all: Vec<_> = first.into_iter().chain(names).collect();
+                let titles: Vec<_> = all
+                    .iter()
+                    .map(|name| language_title(name.as_deref()))
+                    .collect();
+                let found = search::fuzzy(&titles, &query, titles.len()).into_iter();
+                found
+                    .map(|index| Choice::Language(all[index].clone()))
+                    .collect()
+            }
             PickerKind::Fonts | PickerKind::TerminalFonts => {
                 let Source::Fonts(names) = &picker.source else {
                     return;
@@ -213,7 +232,13 @@ impl App {
                 PickerKind::TerminalFonts => &settings.terminal_font,
                 _ => &settings.font,
             };
+            let doc = self
+                .active
+                .and_then(|id| self.docs.iter().find(|doc| doc.id == id));
+            let language = doc.and_then(|doc| doc.language.as_ref());
+            let language = language.map_or("", |language| &language.name);
             let is_used = |choice: &Choice| match (choice, &picker.source) {
+                (Choice::Language(name), _) => name.as_deref() == Some(language),
                 (Choice::Theme(index), _) => *index == self.config.theme,
                 (Choice::Font(index), Source::Fonts(names)) => {
                     names[*index].eq_ignore_ascii_case(font)
@@ -381,6 +406,7 @@ impl App {
             Choice::Theme(index) => {
                 self.change_setting("theme", theme::all()[index].name.as_str());
             }
+            Choice::Language(name) => self.set_language(name.as_deref()),
             Choice::Font(index) => {
                 if let Source::Fonts(names) = source {
                     let setting = match kind {
@@ -394,6 +420,14 @@ impl App {
                 self.open_entry(&found.path, Some(Place::new(found.line, found.columns)), tx);
             }
         }
+    }
+}
+
+pub fn language_title(name: Option<&str>) -> &str {
+    match name {
+        None => "Detect From File Name",
+        Some("") => "Plain Text",
+        Some(name) => name,
     }
 }
 

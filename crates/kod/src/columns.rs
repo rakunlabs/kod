@@ -172,7 +172,9 @@ impl App {
             let columns = doc.columns.as_ref()?;
             Some(columns.rows.get(row)?.get(column)?.start)
         });
+        doc.show_long_lines();
         doc.edit.set_caret(field.unwrap_or(0));
+        doc.hide_long_lines();
         self.focus_editor(tx);
         self.reveal_caret(tx);
     }
@@ -185,8 +187,10 @@ impl App {
             Some(row.first()?.start)
         });
         if let Some(start) = start {
+            doc.show_long_lines();
             doc.edit.clear_extra_carets();
             doc.edit.set_caret(start);
+            doc.hide_long_lines();
             self.reveal_caret(tx);
         }
     }

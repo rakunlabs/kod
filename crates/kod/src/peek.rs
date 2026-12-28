@@ -1,5 +1,6 @@
 //! A panel under a line of the text that shows places in other files without going there.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -8,6 +9,7 @@ use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{CodeView, ControlSize, IconButton, IconButtonVariant, Kit, file_icon};
 
 use crate::app::{App, Doc, DocId, scroll_key};
+use crate::colors;
 use crate::guides::PAD_Y;
 use crate::lsp::{Reference, What};
 
@@ -17,6 +19,8 @@ const ROW: f32 = 24.0;
 /// The code shows this many lines before and after the place.
 const AROUND: usize = 200;
 /// The list has no room for more. `Find All References` shows them all.
+/// Longer lines are cut, as drawing them is slow.
+const MAX_LINE: usize = 1000;
 const MAX_ROWS: usize = 500;
 const CODE_KEY: &str = "peek-code";
 
@@ -31,7 +35,7 @@ pub struct Peek {
 
 /// The lines of a file that the panel shows.
 struct Part<'a> {
-    text: &'a str,
+    text: Cow<'a, str>,
     first: usize,
     /// The place, as bytes of `text`.
     place: std::ops::Range<usize>,
@@ -133,12 +137,43 @@ fn part_of(place: &Reference) -> Part<'_> {
     };
     let end = ends.nth(line - first + AROUND).unwrap_or(place.text.len());
     let within = |byte: usize| byte.clamp(start, end) - start;
+    let (text, at) = (&place.text[start..end], within(at.start)..within(at.end));
+    let (text, at) = if text.split('\n').any(|line| line.len() > MAX_LINE) {
+        let (text, at) = cut(text, at);
+        (Cow::Owned(text), at)
+    } else {
+        (Cow::Borrowed(text), at)
+    };
     Part {
-        text: &place.text[start..end],
+        text,
         first,
-        place: within(at.start)..within(at.end),
+        place: at,
         line: line - first,
     }
+}
+
+/// Cuts long lines to what is around `place`, or to their start.
+fn cut(text: &str, place: std::ops::Range<usize>) -> (String, std::ops::Range<usize>) {
+    let (mut short, mut new, mut start) = (String::new(), 0..0, 0);
+    for line in text.split_inclusive('\n') {
+        let content = line.trim_end_matches('\n');
+        let end = start + content.len();
+        let mut from = 0;
+        if (start..=end).contains(&place.start) {
+            if content.len() > MAX_LINE {
+                from = content.floor_char_boundary((place.start - start).saturating_sub(200));
+            }
+            new.start = short.len() + place.start - start - from;
+        }
+        let to = content.floor_char_boundary((from + MAX_LINE).min(content.len()));
+        short += &content[from..to];
+        if (start..=end).contains(&place.start) {
+            new.end = (new.start + place.len()).min(short.len());
+        }
+        short += &line[content.len()..];
+        start += line.len();
+    }
+    (short, new)
 }
 
 /// Splits a path into its name and the folder to show next to it.
@@ -213,11 +248,10 @@ pub fn panel(
     let body_height = (own_height - HEADER - 2.0).max(1.0);
     let mut look = k.clone();
     look.c.layer_01 = k.c.page;
-    let code = CodeView::new(part.text)
+    let code = CodeView::new(&part.text)
         .key(CODE_KEY)
         .label("The place")
-        .language_opt(language.and_then(|language| language.highlight.clone()))
-        .syntax_theme(syntax)
+        .spans(colors::spans(language, &part.text, &syntax))
         .plain()
         .first_line(part.first + 1)
         .height(body_height)
@@ -350,5 +384,10 @@ mod tests {
             assert_eq!(&part.text[part.place], "line");
             assert_eq!(mark_in(&place), Some(0..4));
         }
+        let text = format!("a\n{}ğ needle{}\nb", "x".repeat(5000), "y".repeat(5000));
+        let start = text.find("needle").unwrap();
+        let (short, at) = cut(&text, start..start + 6);
+        assert_eq!(&short[at], "needle");
+        assert!(short.len() < 1100 && short.starts_with("a\n") && short.ends_with("\nb"));
     }
 }

@@ -6,7 +6,7 @@ A plugin will be a folder with a TOML file that says what it adds. The first one
 
 | What a plugin could add | Now | Still needed |
 |---|---|---|
-| Languages and their servers | TOML files, also from the user's folder | Reading them from a plugin's folder |
+| Languages, their colors and servers | TOML files, also from the user's folder, and the settings change them | Reading them from a plugin's folder |
 | Linters | A section in the language's TOML file | The same |
 | Debuggers | A section in the language's TOML file | The same |
 | Buttons that run tests and programs | `run` sections in the language's TOML file | The same |

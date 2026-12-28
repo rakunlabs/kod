@@ -1988,3 +1988,169 @@ fn large_files_have_no_ligatures() {
         assert_eq!(doc.line(line), doc.edit.line_range(line));
     }
 }
+
+#[test]
+fn draws_only_a_part_of_a_long_line() {
+    let long: String = (0..20_000).map(|n| format!("ğ{n};")).collect();
+    let (_dir, path, mut rt) = open_file(&format!("first\n{long}\nlast\n"));
+    rt.settle_all();
+    let drawn = |rt: &Runtime<App>| {
+        let doc = &rt.state.docs[0];
+        doc.edit.text[doc.drawn(doc.line(1))].to_owned()
+    };
+    assert!(drawn(&rt).len() < 10_000 && drawn(&rt).starts_with("ğ0;"));
+    assert_eq!(rt.state.docs[0].drawn(0..5), 0..5);
+    // The part follows the caret, and the text stays whole.
+    let at = rt.state.docs[0].edit.text.find("ğ15000;").unwrap();
+    rt.update(|app, tx| app.show_bytes(app.docs[0].id, at..at, tx));
+    wait(&mut rt, "the part", |app| {
+        let doc = &app.docs[0];
+        doc.edit.text[doc.drawn(doc.line(1))].contains("ğ15000;")
+    });
+    rt.settle_all();
+    // A place left of the caret, which is at the edge of what is in view.
+    let at = rt.state.docs[0].edit.text.find("ğ14990;").unwrap();
+    // The computed place is where a click on it leads back to.
+    let style = rt.state.config.style;
+    let doc = &rt.state.docs[0];
+    let [left, top, ..] = doc.text_rect().unwrap();
+    let [x, y] = doc.position(at, style).unwrap();
+    assert!((60.0..900.0).contains(&(left + x)), "in view: {}", left + x);
+    let place = [left + x + 2.0, top + y + 4.0];
+    assert_eq!(doc.byte_at(place, style), Some((at, true)));
+    rt.update(|app, _| app.point_at(app.docs[0].id, place));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(selected(&rt), (at, at));
+    type_text(&mut rt, "new");
+    command(&mut rt, 's');
+    wait(&mut rt, "the save", |app| !app.docs[0].dirty);
+    let saved = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        saved,
+        format!("first\n{}\nlast\n", long.replace("ğ14990;", "newğ14990;"))
+    );
+    // Without long lines, nothing is hidden.
+    rt.state.docs[0].set_text("short", 0);
+    assert!(!rt.state.docs[0].hides());
+}
+
+#[test]
+fn edits_the_hidden_parts_of_a_long_line() {
+    let long: String = (0..5_000).map(|n| format!("a{n};")).collect();
+    let (_dir, _path, mut rt) = open_file(&format!("{long}\n"));
+    rt.settle_all();
+    assert!(rt.state.docs[0].hides());
+    // Replaces all, most of which are hidden.
+    command(&mut rt, 'f');
+    rt.settle_all();
+    type_text(&mut rt, "a");
+    rt.state.find.replacing = true;
+    rt.state.find.replacement = rune::TextEdit::new("bc");
+    rt.update(|app, tx| app.run(kod_core::command::Command::ReplaceAll, tx));
+    rt.settle_all();
+    assert_eq!(
+        rt.state.docs[0].edit.text,
+        format!("{}\n", long.replace('a', "bc"))
+    );
+    rt.update(|app, tx| app.run(kod_core::command::Command::Undo, tx));
+    assert_eq!(rt.state.docs[0].edit.text, format!("{long}\n"));
+    rt.settle_all();
+    assert!(rt.state.docs[0].hides());
+
+    rt.update(|app, tx| app.run(kod_core::command::Command::SelectAll, tx));
+    rt.settle_all();
+    assert_eq!(rt.state.docs[0].edit.selected(), format!("{long}\n"));
+    let at = long.find("a4000;").unwrap();
+    rt.update(|app, tx| app.show_bytes(app.docs[0].id, at..at + 5, tx));
+    rt.settle_all();
+    assert_eq!(rt.state.docs[0].edit.selected(), "a4000");
+    // Other cursors stay in the part that is drawn.
+    rt.update(|app, tx| app.show_bytes(app.docs[0].id, 0..1, tx));
+    rt.update(|app, tx| app.run(kod_core::command::Command::SelectAllMatches, tx));
+    rt.settle_all();
+    type_text(&mut rt, "b");
+    let text = &rt.state.docs[0].edit.text;
+    assert_eq!(text.replace('b', "a"), format!("{long}\n"));
+    assert!(text.starts_with("b0;b1;") && text.ends_with("a4999;\n"));
+}
+
+#[test]
+fn chooses_the_language() {
+    let (_dir, _path, mut rt) = open_file("a = 1\n");
+    let name = |app: &App| {
+        let language = app.docs[0].language.as_ref();
+        language.map(|language| language.name.clone())
+    };
+    let choose = |rt: &mut Runtime<App>, text: &str| {
+        click(rt, "language");
+        rt.settle_all();
+        type_text(rt, text);
+        press(rt, Key::Enter, Mods::NONE);
+        rt.settle_all();
+    };
+    choose(&mut rt, "python");
+    assert_eq!(name(&rt.state).as_deref(), Some("Python"));
+    // Saving doesn't go back to the one that fits the name.
+    type_text(&mut rt, "b");
+    command(&mut rt, 's');
+    wait(&mut rt, "the save", |app| !app.docs[0].dirty);
+    assert_eq!(name(&rt.state).as_deref(), Some("Python"));
+    choose(&mut rt, "plain");
+    assert_eq!(name(&rt.state), None);
+    choose(&mut rt, "detect");
+    assert_eq!(name(&rt.state).as_deref(), Some("Rust"));
+}
+
+#[test]
+fn changes_a_language_in_the_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let packs = dir.path().join("packs");
+    let path = dir.path().join("go.mod");
+    fs::write(&path, "module a // x\n").unwrap();
+    let mut rt = start(App::new(vec![path], Some(&packs)));
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    let language = |rt: &Runtime<App>| rt.state.docs[0].language.clone().unwrap();
+    assert_eq!(language(&rt).name, "Go Module");
+    let text = &rt.state.docs[0].edit.text;
+    assert_eq!(
+        crate::colors::highlight(Some(&language(&rt)), text).len(),
+        3
+    );
+
+    rt.update(|app, tx| app.open_settings(tx));
+    rt.settle_all();
+    click(&mut rt, "settings-query");
+    type_text(&mut rt, "go module");
+    click(&mut rt, "language-gomod");
+    let fill = |rt: &mut Runtime<App>, key: &str, text: &str| {
+        rt.settle_all();
+        click(rt, key);
+        rt.settle_all();
+        command(rt, 'a');
+        type_text(rt, text);
+        press(rt, Key::Enter, Mods::NONE);
+        rt.settle_all();
+    };
+    let file = || fs::read_to_string(packs.join("gomod.toml")).unwrap();
+    fill(&mut rt, "language-lsp-0", "gopls -v \"a b\"");
+    assert_eq!(language(&rt).lsp[0].args, ["-v", "a b"]);
+    fill(&mut rt, "language-lsp-1", "other");
+    assert_eq!(language(&rt).lsp.len(), 2);
+    // A width that is not possible isn't written.
+    let before = file();
+    fill(&mut rt, "language-indent", "99");
+    assert_eq!(file(), before);
+    fill(&mut rt, "language-indent", "8");
+    assert_eq!(language(&rt).indent.width, 8);
+    click(&mut rt, "language-reset-lsp");
+    assert_eq!(language(&rt).lsp.len(), 1);
+    assert!(
+        !file().contains("lsp") && file().contains("indent"),
+        "{}",
+        file()
+    );
+    // Without its name, the file is plain text at once.
+    fill(&mut rt, "language-filenames", "x.mod");
+    assert_eq!(rt.state.docs[0].language, None);
+    assert_eq!(rt.state.notice, None);
+}

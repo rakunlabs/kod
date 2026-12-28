@@ -383,7 +383,6 @@ pub enum Message {
         installed: bool,
     },
     FontsListed(Vec<String>),
-    SymbolsFound(Option<String>),
     HoverRested {
         generation: u64,
     },
@@ -649,7 +648,6 @@ impl App {
                         self.notice = Some(format!("The font {font} is not installed"));
                     }
                 }
-                Message::SymbolsFound(font) => self.symbols_found(font),
                 Message::FontsListed(names) => self.fonts_listed(names),
                 Message::HoverRested { generation } => self.hover_rested(generation),
                 Message::FilesDone(done) => self.files_done(done, tx),
@@ -714,6 +712,7 @@ impl App {
         self.sync_authors();
         self.sync_linters();
         self.sync_terminals();
+        self.sync_covered(tx);
         changed |= self.sync_columns();
         changed |= self.sync_typing();
         changed |= self.sync_find();
@@ -1046,6 +1045,7 @@ impl App {
             Command::ToggleMinimap => self.change_setting("minimap", !self.config.settings.minimap),
             Command::ToggleTerminal => self.toggle_terminal(tx),
             Command::NewTerminal => self.new_terminal(tx),
+            Command::MaximizeTerminal => self.maximize_terminal(tx),
             Command::CloseTerminal => self.close_active_terminal(tx),
             Command::TogglePreview => self.toggle_preview(),
             Command::ZoomIn => self.step_zoom(1),
@@ -1413,8 +1413,22 @@ impl App {
             tx.scroll_to_instant(scroll_key(id), x, y);
         }
         self.scrolls.restore(id, tx);
+        self.terminals.maximized = false;
         self.active = Some(id);
         self.focus_editor(tx);
+    }
+
+    /// Shows the editor where it was, after the terminal had all of its space.
+    fn sync_covered(&mut self, tx: &mut Tx) {
+        let covers = self.terminals.covers_editor();
+        let covered = std::mem::replace(&mut self.terminals.covered, covers);
+        if let Some(doc) = self.active_doc().filter(|_| covered && !covers) {
+            if doc.viewer.is_none() {
+                let [x, y] = doc.layout.scroll_offset();
+                tx.scroll_to_instant(scroll_key(doc.id), x, y);
+            }
+            self.scrolls.restore(doc.id, tx);
+        }
     }
 
     /// Selects a document, and `place` in it when given.
@@ -1436,6 +1450,7 @@ impl App {
         doc.edit.clear_extra_carets();
         doc.edit.set_selection(start, end);
         doc.hide_long_lines();
+        self.terminals.maximized = false;
         self.active = Some(id);
         self.focus_editor(tx);
         self.reveal_caret(tx);

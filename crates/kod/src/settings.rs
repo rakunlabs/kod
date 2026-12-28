@@ -24,7 +24,15 @@ pub use window::{ICON, SAME_FONT, SettingsPage, page};
 pub const SANS: &str = "Inter";
 const TERMINAL_LINE_HEIGHT: f32 = 1.25;
 const DEFAULT_FONT: &str = "OpenMono";
-const DEFAULT_FONT_FILE: &[u8] = include_bytes!("../../../assets/fonts/OpenMono-Regular.ttf");
+/// The same font with the symbols that prompts use.
+const SYMBOL_FONT: &str = "OpenMono Nerd";
+const FONT_FILES: [&[u8]; 5] = [
+    include_bytes!("../../../assets/fonts/OpenMono-Regular.ttf"),
+    include_bytes!("../../../assets/fonts/OpenMono-Bold.ttf"),
+    include_bytes!("../../../assets/fonts/OpenMono-Italic.ttf"),
+    include_bytes!("../../../assets/fonts/OpenMono-BoldItalic.ttf"),
+    include_bytes!("../../../assets/fonts/OpenMonoNerd-Regular.ttf"),
+];
 /// What a new settings file contains.
 const TEMPLATE: &str = include_str!("settings.toml");
 
@@ -156,10 +164,12 @@ impl Settings {
         }
     }
 
-    /// How the text in the terminal is drawn. `symbols` is a font for what its own doesn't have.
-    fn terminal(&self, symbols: Option<&str>) -> TextStyle {
-        let fonts = [&self.terminal_font, &self.font, DEFAULT_FONT];
-        let fonts = fonts.into_iter().chain(symbols);
+    /// How the text in the terminal is drawn.
+    fn terminal(&self) -> TextStyle {
+        // The one with the symbols comes last, as it has no bold letters.
+        let own = [self.terminal_font.as_str(), &self.font];
+        let own = own.into_iter().filter(|font| *font != SYMBOL_FONT);
+        let fonts = own.chain([DEFAULT_FONT, SYMBOL_FONT]);
         let fonts = fonts.map(|font| font.replace(['"', ','], ""));
         let fonts = fonts.filter(|font| !font.trim().is_empty());
         let fonts: Vec<_> = fonts.map(|font| format!("\"{font}\"")).collect();
@@ -190,9 +200,6 @@ impl Settings {
 pub struct Config {
     pub style: TextStyle,
     pub terminal: TextStyle,
-    /// An installed font with the symbols that prompts use. The outer one is `None` until kod
-    /// has looked for it.
-    symbols: Option<Option<String>>,
     /// What [`Family::Mono`] stands for.
     pub families: &'static str,
     /// What it stands for in the window.
@@ -212,14 +219,16 @@ impl Default for Config {
         let settings = Settings::default();
         Self {
             style: settings.style(),
-            terminal: settings.terminal(None),
-            symbols: None,
+            terminal: settings.terminal(),
             families: settings.families(),
             families_shown: "",
             theme: 0,
             settings,
             dir: None,
-            fonts: rune::text::add_static_font(DEFAULT_FONT_FILE),
+            fonts: FONT_FILES
+                .into_iter()
+                .flat_map(rune::text::add_static_font)
+                .collect(),
             font_files: HashSet::new(),
         }
     }
@@ -272,8 +281,7 @@ impl App {
             }
         };
         self.config.style = settings.style();
-        let symbols = self.config.symbols.as_ref().and_then(Option::as_deref);
-        self.config.terminal = settings.terminal(symbols);
+        self.config.terminal = settings.terminal();
         self.config.families = settings.families();
         self.config.theme = theme::find(&settings.theme).unwrap_or_default();
         let font = settings.font.clone();
@@ -305,33 +313,6 @@ impl App {
         }
     }
 
-    /// Looks for a Nerd Font once, as terminals are full of its symbols.
-    pub fn find_symbols(&mut self) {
-        if self.config.symbols.is_some() {
-            return;
-        }
-        self.config.symbols = Some(None);
-        let mut names = self.config.fonts.clone();
-        self.spawn(move || {
-            let installed = rune::text::installed_families().iter();
-            names.extend(installed.map(|family| family.name().to_owned()));
-            let best = |end: &str| names.iter().find(|name| name.ends_with(end)).cloned();
-            let ends = [
-                "Symbols Nerd Font Mono",
-                "Nerd Font Mono",
-                "Nerd Font",
-                "NFM",
-                "NF",
-            ];
-            Message::SymbolsFound(ends.into_iter().find_map(best))
-        });
-    }
-
-    pub fn symbols_found(&mut self, font: Option<String>) {
-        self.config.terminal = self.config.settings.terminal(font.as_deref());
-        self.config.symbols = Some(font);
-    }
-
     pub fn sync_font(&mut self, tx: &mut Tx) {
         let config = &mut self.config;
         if config.families_shown != config.families {
@@ -347,6 +328,7 @@ impl App {
             let installed = rune::text::installed_families().iter();
             let installed = installed.filter(|family| family.monospace());
             names.extend(installed.map(|family| family.name().to_owned()));
+            names.retain(|name| name != SYMBOL_FONT);
             names.sort_by_key(|name| name.to_lowercase());
             names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
             Message::FontsListed(names)

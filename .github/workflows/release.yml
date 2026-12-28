@@ -50,9 +50,10 @@ jobs:
           case "$NAME" in
             windows-*)
               cp "$out/kod.exe" scripts/kod LICENSE README.md assets/fonts/OpenMono-OFL.txt dist
-              (cd dist && 7z a "kod-$NAME.zip" kod.exe kod LICENSE README.md OpenMono-OFL.txt && rm kod.exe kod LICENSE README.md OpenMono-OFL.txt)
+              cp -r assets/fonts/nerd dist/font-licenses
+              (cd dist && 7z a "kod-$NAME.zip" kod.exe kod LICENSE README.md OpenMono-OFL.txt font-licenses && rm -r kod.exe kod LICENSE README.md OpenMono-OFL.txt font-licenses)
               ;;
-            *) tar -czf "dist/kod-$NAME.tar.gz" -C "$out" kod -C "$PWD" LICENSE README.md -C assets/fonts OpenMono-OFL.txt ;;
+            *) tar -czf "dist/kod-$NAME.tar.gz" -C "$out" kod -C "$PWD" LICENSE README.md -C assets/fonts OpenMono-OFL.txt nerd ;;
           esac
       - uses: actions/upload-artifact@v4
         with:

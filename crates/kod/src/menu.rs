@@ -178,6 +178,7 @@ const DEBUG: Entries = &[
 const TERMINAL: Entries = &[
     Some(Command::NewTerminal),
     Some(Command::ToggleTerminal),
+    Some(Command::MaximizeTerminal),
     Some(Command::CloseTerminal),
 ];
 

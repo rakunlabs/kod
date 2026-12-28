@@ -111,7 +111,9 @@ kod shows images (PNG, JPEG, GIF, WebP, BMP, ICO) and PDF files in a tab. `Ctrl+
 
 The terminal opens under the editor, in the open folder. It runs your shell, or PowerShell on Windows. For a folder in WSL, it runs your shell inside WSL.
 
-The terminal has its own font, size and colors in the settings. Symbols that its font does not have come from a [Nerd Font](https://www.nerdfonts.com), if one is installed.
+The terminal has its own font, size and colors in the settings. Symbols that its font does not have come from OpenMono Nerd, which has those of the [Nerd Fonts](https://www.nerdfonts.com) and comes with kod.
+
+The square at the right of the panel gives the terminal the space of the editor, and gives it back. Opening a file does that too.
 
 While you type in the terminal, most shortcuts go to the program in it. `Ctrl+Shift+C` copies and `Ctrl+Shift+V` pastes (`Cmd+C` and `Cmd+V` on macOS). `Shift+PageUp` scrolls back. If a program uses the mouse, hold `Shift` to select text.
 

@@ -33,6 +33,7 @@ use rune_kit::{IconButton, IconButtonVariant, Kit, glyphs};
 use crate::app::{App, Message};
 use crate::minimap::bytes;
 use crate::settings::TerminalColors;
+use crate::theme;
 
 pub type TerminalId = u64;
 
@@ -351,6 +352,10 @@ pub struct Terminals {
     runs: Option<TerminalId>,
     /// `None` until it is first dragged.
     height: Option<f32>,
+    /// The panel takes the space of the editor too.
+    pub maximized: bool,
+    /// Whether that was so when kod last looked.
+    pub covered: bool,
     /// The space for the text, in points.
     area: Option<[f32; 2]>,
     wheel: f32,
@@ -363,6 +368,11 @@ pub struct Terminals {
 }
 
 impl Terminals {
+    /// Whether the panel is shown in place of the editor.
+    pub fn covers_editor(&self) -> bool {
+        self.open && self.maximized && self.active().is_some()
+    }
+
     pub fn active(&self) -> Option<&Terminal> {
         self.all.iter().find(|terminal| terminal.id == self.active)
     }
@@ -398,6 +408,17 @@ impl App {
             self.new_terminal(tx);
         } else {
             self.show_terminal(self.terminals.active, tx);
+        }
+    }
+
+    /// Gives the panel the space of the editor, or takes it back.
+    pub fn maximize_terminal(&mut self, tx: &mut Tx) {
+        if self.terminals.open {
+            self.terminals.maximized = !self.terminals.maximized;
+            tx.focus_when_shown(KEY, false);
+        } else {
+            self.toggle_terminal(tx);
+            self.terminals.maximized = self.terminals.open;
         }
     }
 
@@ -449,7 +470,6 @@ impl App {
         folder: Option<PathBuf>,
         first: Option<String>,
     ) -> io::Result<TerminalId> {
-        self.find_symbols();
         let id = self.terminals.next_id;
         let listener = || {
             let deliver = self.deliver();
@@ -774,7 +794,11 @@ pub fn panel(app: &App, syntax: &SyntaxTheme, room: f32, cx: &mut Cx<App>, k: &K
     let terminal = terminals.active().filter(|_| terminals.open)?;
     let most = (room - EDITOR_HEIGHT).max(MIN_HEIGHT);
     let height = terminals.height.unwrap_or(room * 0.35);
-    let height = height.clamp(MIN_HEIGHT, most);
+    let height = if terminals.maximized {
+        room
+    } else {
+        height.clamp(MIN_HEIGHT, most)
+    };
 
     let handle = el()
         .key("terminal-resize")
@@ -797,7 +821,7 @@ pub fn panel(app: &App, syntax: &SyntaxTheme, room: f32, cx: &mut Cx<App>, k: &K
         .child(el().w_full().h(1.0).fill(k.c.border_base))
         .child(header(terminals, k))
         .child(screen)
-        .child(handle);
+        .children((!terminals.maximized).then_some(handle));
     Some(panel)
 }
 
@@ -869,6 +893,20 @@ fn header(terminals: &Terminals, k: &Kit) -> El {
             Command::NewTerminal,
         ))
         .child(el().grow(1.0))
+        .child(button(
+            "terminal-maximize",
+            if terminals.maximized {
+                &theme::RESTORE
+            } else {
+                &theme::MAXIMIZE
+            },
+            if terminals.maximized {
+                "Restore Panel"
+            } else {
+                "Maximize Panel"
+            },
+            Command::MaximizeTerminal,
+        ))
         .child(hide)
 }
 

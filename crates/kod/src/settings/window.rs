@@ -169,7 +169,7 @@ pub const ENTRIES: &[Entry] = &[
         name: "terminal_font",
         group: "Terminal",
         title: "Terminal font",
-        help: "Symbols that it doesn't have come from a Nerd Font, if one is installed.",
+        help: "Symbols that it doesn't have come from OpenMono Nerd, which is a part of kod.",
         control: Control::List(Command::ChooseTerminalFont),
     },
     Entry {

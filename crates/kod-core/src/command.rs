@@ -251,6 +251,7 @@ commands! {
     TogglePreview, "view.toggle_preview", "Toggle Preview", ["mod+shift+v"];
     ToggleTerminal, "terminal.toggle", "Toggle Terminal", ["ctrl+`", "mod+j"];
     NewTerminal, "terminal.new", "New Terminal", ["ctrl+shift+`"];
+    MaximizeTerminal, "terminal.maximize", "Maximize or Restore Terminal", [];
     CloseTerminal, "terminal.close", "Close Terminal", [];
     ZoomIn, "view.zoom_in", "Zoom In", ["mod+=", "mod+plus"];
     ZoomOut, "view.zoom_out", "Zoom Out", ["mod+-"];

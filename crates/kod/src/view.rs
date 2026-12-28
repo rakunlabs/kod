@@ -82,6 +82,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let syntax = theme.syntax(dark, &k);
     let room = cx.layout_size("main").map_or(600.0, |size| size[1]);
     main = match app.active_doc() {
+        _ if app.terminals.covers_editor() => main,
         Some(doc) => main
             .child(tab_bar(app, cx, &k, &mut layer))
             .children(crumbs::bar(app, doc, &k))

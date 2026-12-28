@@ -933,6 +933,39 @@ fn runs_commands_in_a_terminal() {
     command(&mut rt, 'j');
     wait(&mut rt, "the terminal", |app| app.terminals.focused);
     assert!(shows(&rt.state, "four-two"));
+
+    // It can have the space of the editor, which is where it was after that.
+    let path = dir.path().join("made");
+    fs::write(&path, "line\n".repeat(300)).unwrap();
+    rt.update(|app, _| app.open_file(path, None));
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    let draw = |rt: &mut Runtime<App>| {
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    draw(&mut rt);
+    let offset = |app: &App| app.active_doc().unwrap().layout.scroll_offset()[1];
+    let key = crate::app::scroll_key(rt.state.active.unwrap());
+    rt.update(|_, tx| tx.scroll_to_instant(key, 0.0, 500.0));
+    draw(&mut rt);
+    assert_eq!(offset(&rt.state), 500.0);
+    let height = |rt: &Runtime<App>| rt.presented("terminal-panel").unwrap().0[3];
+    let before = height(&rt);
+    click(&mut rt, "terminal-maximize");
+    draw(&mut rt);
+    assert!(height(&rt) > before + 200.0 && rt.find("tab-bar").is_none());
+    click(&mut rt, "terminal-maximize");
+    draw(&mut rt);
+    assert_eq!((height(&rt), offset(&rt.state)), (before, 500.0));
+    click(&mut rt, "terminal-maximize");
+    let id = rt.state.active.unwrap();
+    rt.update(|app, tx| app.select(id, tx));
+    draw(&mut rt);
+    assert_eq!((height(&rt), offset(&rt.state)), (before, 500.0));
+    rt.update(|app, tx| app.toggle_terminal(tx));
+    wait(&mut rt, "the terminal", |app| app.terminals.focused);
+
     type_text(&mut rt, "exit");
     press(&mut rt, Key::Enter, Mods::NONE);
     wait(&mut rt, "the end", |app| app.terminals.active().is_none());

@@ -21,7 +21,11 @@ macro_rules! commands {
 
             /// The default shortcuts. `mod` is Cmd on macOS and Ctrl elsewhere.
             pub fn keys(self) -> &'static [&'static str] {
-                match self { $(Command::$variant => &[$($key),*],)* }
+                match self {
+                    // Alt+Left moves by a word there.
+                    Command::GoBack if cfg!(target_os = "macos") => &["ctrl+-"],
+                    $(Command::$variant => &[$($key),*],)*
+                }
             }
 
             /// The shortcut to show next to the title.
@@ -66,12 +70,15 @@ commands! {
     Complete, "edit.complete", "Show Completions", ["ctrl+space"];
     Format, "edit.format", "Format File", ["shift+alt+f"];
     GoToDefinition, "go.definition", "Go to Definition", ["f12"];
-    GoBack, "go.back", "Go Back", ["ctrl+-"];
+    GoBack, "go.back", "Go Back", ["alt+left"];
     NextProblem, "go.next_problem", "Next Problem", ["f8"];
     RestartServers, "lsp.restart", "Restart Language Servers", [];
     ToggleComment, "edit.toggle_comment", "Toggle Comment", ["mod+/"];
     ToggleSidebar, "view.toggle_sidebar", "Toggle Sidebar", ["mod+b"];
     RefreshFiles, "workspace.refresh", "Refresh File Tree", ["f5"];
+    ZoomIn, "view.zoom_in", "Zoom In", ["mod+=", "mod+plus"];
+    ZoomOut, "view.zoom_out", "Zoom Out", ["mod+-"];
+    ResetZoom, "view.reset_zoom", "Reset Zoom", ["mod+0"];
     Quit, "app.quit", "Exit", [];
 }
 

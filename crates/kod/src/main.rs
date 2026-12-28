@@ -7,6 +7,7 @@ mod find;
 mod lsp;
 mod menu;
 mod picker;
+mod status;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -39,7 +40,13 @@ fn main() {
                 .map(|arg| absolute(Path::new(arg)))
                 .collect();
             rune::set_app_id("io.github.rakunlabs.kod");
-            build(App::new(paths, language_dir().as_deref())).run();
+            let config = config_dir();
+            let languages = config.as_ref().map(|dir| dir.join("languages"));
+            let mut app = App::new(paths, languages.as_deref());
+            if let Some(dir) = config {
+                app.load_state(dir.join("state.json"));
+            }
+            build(app).run();
         }
     }
 }
@@ -65,8 +72,8 @@ fn build(state: App) -> rune::App<App> {
     }
 }
 
-/// The user's own language packs.
-fn language_dir() -> Option<PathBuf> {
+/// Where the user's own language packs are, and what kod remembers.
+fn config_dir() -> Option<PathBuf> {
     let var = |name| {
         env::var_os(name)
             .filter(|value| !value.is_empty())
@@ -77,7 +84,7 @@ fn language_dir() -> Option<PathBuf> {
     } else {
         var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))?
     };
-    Some(config.join("kod").join("languages"))
+    Some(config.join("kod"))
 }
 
 fn absolute(path: &Path) -> PathBuf {

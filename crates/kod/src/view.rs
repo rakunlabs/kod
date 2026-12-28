@@ -2,7 +2,7 @@ use std::path::Path;
 
 use kod_core::command::Command;
 use kod_core::wsl;
-use kod_lang::{Indent, IndentStyle, Language};
+use kod_lang::{IndentStyle, Language};
 use kod_lsp::Severity;
 use rune::{
     Align, Color, Cx, El, Keybind, MultiCaretClick, ScrollSpec, Side, TextDecoration,
@@ -19,6 +19,7 @@ use rune_kit::{
 use crate::app::{App, CARET_KEY, Doc, Prompt, editor_key};
 use crate::menu;
 use crate::picker::{Choice, Picker, PickerKind};
+use crate::status;
 
 pub const TITLE_BAR_HEIGHT: f32 = 36.0;
 const TAB_BAR_HEIGHT: f32 = 40.0;
@@ -30,6 +31,8 @@ const MAX_MARKED: usize = 2000;
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let k = Kit::neutral(true);
+    cx.zoom(app.zoom.factor());
+    cx.titlebar_height(TITLE_BAR_HEIGHT * app.zoom.factor());
     let mut layer = Vec::new();
 
     let mut main = col().key("main").w_full().h_full().fill(k.c.page);
@@ -53,6 +56,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     }
 
     let mut window = col()
+        .on_wheel(|app: &mut App, wheel, _| app.zoom_wheel(wheel))
         .w_full()
         .h_full()
         .fill(k.c.page)
@@ -61,7 +65,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     if let Some(notice) = &app.notice {
         window = window.child(notice_bar(notice, &k));
     }
-    window = window.child(status_bar(app, &k));
+    window = window.child(status_bar(app, &k, &mut layer));
 
     if let Some(picker) = &app.picker {
         picker_dialog(app, picker, &k, &mut layer);
@@ -190,11 +194,7 @@ fn tabs(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
 fn editor(app: &App, doc: &Doc, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
     let id = doc.id;
     let height = cx.layout_size("editor-area").map_or(600.0, |size| size[1]);
-    let indent = doc
-        .language
-        .as_ref()
-        .map(|language| language.indent)
-        .unwrap_or_default();
+    let indent = doc.indent();
     let editor = CodeEditor::new(&doc.edit)
         .key(editor_key(id))
         .label(doc.name())
@@ -550,7 +550,7 @@ fn notice_bar(notice: &str, k: &Kit) -> El {
         .child(close)
 }
 
-fn status_bar(app: &App, k: &Kit) -> El {
+fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let label = |label: String| text(label).font(k.ty.small).color(k.c.text_muted);
     let mut left = row().gap(16.0).center_y();
     let mut right = row().gap(16.0).center_y();
@@ -603,17 +603,13 @@ fn status_bar(app: &App, k: &Kit) -> El {
             left = left.child(label(shown.display().to_string()));
         }
         let (line, column) = caret(doc);
-        let indent = doc
-            .language
-            .as_ref()
-            .map(|language| language.indent)
-            .unwrap_or_default();
         right = right
             .child(label(format!("Ln {line}, Col {column}")).key("caret"))
-            .child(label(indent_label(indent)))
-            .child(label(if doc.format.crlf { "CRLF" } else { "LF" }.into()))
+            .child(status::indent_menu(app, doc, k, layer))
+            .child(status::ending_menu(app, doc, k, layer))
             .child(label(language_name(doc.language.as_ref())));
     }
+    right = right.child(status::zoom_menu(app, k, layer));
     row()
         .key("status")
         .w_full()
@@ -631,13 +627,6 @@ fn caret(doc: &Doc) -> (usize, usize) {
     let line = doc.edit.line_of_byte(focus);
     let start = doc.edit.line_range(line).start;
     (line + 1, doc.edit.text[start..focus].chars().count() + 1)
-}
-
-fn indent_label(indent: Indent) -> String {
-    match indent.style {
-        IndentStyle::Space => format!("Spaces: {}", indent.width),
-        IndentStyle::Tab => format!("Tabs: {}", indent.width),
-    }
 }
 
 fn language_name(language: Option<&Language>) -> String {

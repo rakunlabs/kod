@@ -10,7 +10,7 @@ use kod_core::file::{self, Format, LoadError, Loaded, SaveError, Stamp};
 use kod_core::search::Matches;
 use kod_core::text::toggle_comment;
 use kod_core::workspace::{self, Listing};
-use kod_lang::{Language, Registry};
+use kod_lang::{Indent, Language, Registry};
 use kod_lsp::{Encoding, Position};
 use rune::{
     Chord, CloseResponse, FileDialogOptions, Key, KeyEvent, Mods, QuitResponse, TextEdit, Tx, Waker,
@@ -22,6 +22,7 @@ use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 use crate::find::Find;
 use crate::lsp::{Lsp, Mark, ServerId};
 use crate::picker::{Picker, PickerKind};
+use crate::status::{StatusMenus, Zoom};
 
 pub type DocId = u64;
 
@@ -56,6 +57,10 @@ pub struct Doc {
     pub edit: TextEdit,
     pub language: Option<Language>,
     pub format: Format,
+    /// The indentation chosen for this file, in place of its language's.
+    pub chosen_indent: Option<Indent>,
+    /// Some lines end in `\r\n` and others don't.
+    pub mixed_endings: bool,
     pub dirty: bool,
     pub layout: CodeLayoutHandle,
     /// The directory a language server for the file works in.
@@ -66,6 +71,7 @@ pub struct Doc {
     len: usize,
     /// The text on disk, as last read or written.
     saved: String,
+    saved_format: Format,
     stamp: Option<Stamp>,
     saving: bool,
     /// Saving was asked for again while a save was running.
@@ -81,9 +87,16 @@ impl Doc {
         }
     }
 
+    pub fn indent(&self) -> Indent {
+        self.chosen_indent
+            .or(self.language.as_ref().map(|language| language.indent))
+            .unwrap_or_default()
+    }
+
     /// Has to run after every edit. Returns how much longer the text is.
     pub fn changed(&mut self) -> isize {
-        self.dirty = self.edit.text != self.saved;
+        self.dirty = self.edit.text != self.saved || self.format != self.saved_format;
+        self.mixed_endings = self.edit.text.contains("\r\n");
         let grown = self.edit.text.len() as isize - self.len as isize;
         self.len = self.edit.text.len();
         self.move_marks(grown);
@@ -120,6 +133,7 @@ pub enum Message {
         path: PathBuf,
         project: PathBuf,
         text: String,
+        format: Format,
         result: Result<Stamp, SaveError>,
     },
     Searched {
@@ -145,6 +159,8 @@ pub struct App {
     pub tab_drag: TabDragState,
     pub sidebar: PaneState,
     pub menu: MenubarState,
+    pub status_menus: StatusMenus,
+    pub zoom: Zoom,
     pub notice: Option<String>,
     pub prompt: Option<Prompt>,
     pub find: Find,
@@ -189,6 +205,8 @@ impl App {
             tab_drag: TabDragState::new(),
             sidebar: PaneState::new(240.0).range(160.0, 600.0),
             menu: MenubarState::new(),
+            status_menus: StatusMenus::default(),
+            zoom: Zoom::default(),
             notice: errors
                 .first()
                 .map(|e| format!("Could not load a language pack: {e}")),
@@ -284,8 +302,9 @@ impl App {
                     path,
                     project,
                     text,
+                    format,
                     result,
-                } => self.saved(id, path, project, text, result, tx),
+                } => self.saved(id, path, project, (text, format), result, tx),
                 Message::Searched { generation, result } => self.searched(generation, result),
                 Message::Server { server, event } => self.on_server(server, event, tx),
                 Message::HoverRested { generation } => self.hover_rested(generation),
@@ -320,10 +339,11 @@ impl App {
         }
         if let Some(command) = command {
             self.menu.close();
+            self.status_menus.close();
             self.run(command, tx);
             return true;
         }
-        if self.menu.is_open() {
+        if self.menu.is_open() || self.status_menus.is_open() {
             return false;
         }
         if self.menu_key(event) {
@@ -452,6 +472,9 @@ impl App {
             Command::ToggleComment => self.toggle_comment(),
             Command::ToggleSidebar => self.sidebar.toggle(),
             Command::RefreshFiles => self.refresh_files(),
+            Command::ZoomIn => self.step_zoom(1),
+            Command::ZoomOut => self.step_zoom(-1),
+            Command::ResetZoom => self.set_zoom(100),
             Command::Quit => tx.request_quit(),
         }
     }
@@ -594,12 +617,15 @@ impl App {
             path,
             edit,
             format: loaded.format,
+            chosen_indent: None,
+            mixed_endings: loaded.text.contains("\r\n"),
             dirty: false,
             layout: CodeLayoutHandle::new(),
             project,
             marks: Vec::new(),
             len: loaded.text.len(),
             saved: loaded.text,
+            saved_format: loaded.format,
             stamp: loaded.stamp,
             saving: false,
             save_again: false,
@@ -632,6 +658,7 @@ impl App {
                 doc.edit.set_caret(caret);
                 doc.saved = loaded.text;
                 doc.format = loaded.format;
+                doc.saved_format = loaded.format;
                 doc.stamp = loaded.stamp;
                 doc.changed();
             }
@@ -715,7 +742,7 @@ impl App {
         }
     }
 
-    fn edit_active(&mut self, tx: &mut Tx, edit: impl FnOnce(&mut TextEdit)) {
+    pub fn edit_active(&mut self, tx: &mut Tx, edit: impl FnOnce(&mut TextEdit)) {
         let Some(doc) = self.active.and_then(|id| self.doc_mut(id)) else {
             return;
         };
@@ -817,6 +844,7 @@ impl App {
                 path,
                 project: project(),
                 text,
+                format,
                 result,
             }
         });
@@ -836,7 +864,7 @@ impl App {
         id: DocId,
         path: PathBuf,
         project: PathBuf,
-        text: String,
+        (text, format): (String, Format),
         result: Result<Stamp, SaveError>,
         tx: &mut Tx,
     ) {
@@ -861,6 +889,7 @@ impl App {
         doc.language = language;
         doc.stamp = Some(stamp);
         doc.saved = text;
+        doc.saved_format = format;
         doc.saving = false;
         doc.changed();
         let save_again = std::mem::take(&mut doc.save_again) && doc.dirty;

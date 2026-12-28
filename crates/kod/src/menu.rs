@@ -50,6 +50,10 @@ const VIEW: Entries = &[
     Some(Command::ToggleSidebar),
     Some(Command::RefreshFiles),
     None,
+    Some(Command::ZoomIn),
+    Some(Command::ZoomOut),
+    Some(Command::ResetZoom),
+    None,
     Some(Command::NextTab),
     Some(Command::PreviousTab),
 ];

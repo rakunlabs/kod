@@ -29,6 +29,25 @@ fn indent_len(line: &str) -> usize {
         .count()
 }
 
+/// Rewrites the start of every line with tabs or with spaces. A tab is `width` columns.
+pub fn convert_indent(text: &str, tabs: bool, width: usize) -> String {
+    let width = width.max(1);
+    let lines = text.split('\n').map(|line| {
+        let (indent, rest) = line.split_at(indent_len(line));
+        let columns = indent.bytes().fold(0, |at, byte| match byte {
+            b'\t' => (at / width + 1) * width,
+            _ => at + 1,
+        });
+        if tabs {
+            let (tabs, spaces) = (columns / width, columns % width);
+            format!("{}{}{rest}", "\t".repeat(tabs), " ".repeat(spaces))
+        } else {
+            format!("{}{rest}", " ".repeat(columns))
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41,5 +60,14 @@ mod tests {
         assert_eq!(toggle_comment(commented, "//"), code);
         assert_eq!(toggle_comment("#a\nb", "#"), "# #a\n# b");
         assert_eq!(toggle_comment("", "#"), "");
+    }
+
+    #[test]
+    fn converts_indentation_but_not_other_tabs() {
+        let tabs = "a\n\tb\tc\n\t\t d\n";
+        let spaces = "a\n    b\tc\n         d\n";
+        assert_eq!(convert_indent(tabs, false, 4), spaces);
+        assert_eq!(convert_indent(spaces, true, 4), tabs);
+        assert_eq!(convert_indent("  \tx", false, 4), "    x");
     }
 }

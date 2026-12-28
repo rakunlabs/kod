@@ -432,7 +432,11 @@ fn goes_to_a_definition_and_back() {
     let (_dir, _path, mut rt) = open_with_server("bad\n target");
     press(&mut rt, Key::Function(12), Mods::NONE);
     wait(&mut rt, "the jump", |app| app.docs[0].edit.focus == 5);
-    command(&mut rt, '-');
+    if cfg!(target_os = "macos") {
+        press(&mut rt, Key::Text("-".into()), Mods::CTRL);
+    } else {
+        press(&mut rt, Key::Left, Mods::ALT);
+    }
     assert_eq!(selected(&rt), (0, 0));
 }
 
@@ -513,4 +517,76 @@ fn runs_commands_from_the_menus() {
     click(&mut rt, "menu-menu-File-trigger");
     click(&mut rt, "menu-item-tab.close");
     assert!(matches!(rt.state.prompt, Some(Prompt::CloseTab(_))));
+}
+
+#[test]
+fn zooms_and_remembers_it() {
+    let (dir, _path, mut rt) = open_file("one");
+    let state = dir.path().join("config/state.json");
+    rt.state.load_state(state.clone());
+    command(&mut rt, '=');
+    assert_eq!(rt.state.zoom.percent, 110);
+    command(&mut rt, '-');
+    command(&mut rt, '-');
+    assert_eq!(rt.state.zoom.percent, 90);
+    command(&mut rt, '0');
+    assert_eq!(rt.state.zoom.percent, 100);
+    click(&mut rt, "zoom-button");
+    click(&mut rt, "zoom-150");
+    assert_eq!(rt.state.zoom.percent, 150);
+    assert!(!rt.state.status_menus.is_open());
+
+    let mut wheel = rune::WheelEvent::new(0.0, 50.0).at(400.0, 300.0);
+    wheel.ticks = Some(1.0);
+    rt.wheel_event(wheel);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.zoom.percent, 150);
+    wheel.mods = Mods::CMD;
+    rt.wheel_event(wheel);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.zoom.percent, 160);
+
+    let mut next = App::new(Vec::new(), None);
+    next.load_state(state);
+    assert_eq!(next.zoom.percent, 160);
+}
+
+#[test]
+fn chooses_the_indentation() {
+    let (_dir, _path, mut rt) = open_file("a\n    b");
+    click(&mut rt, "indent-button");
+    click(&mut rt, "indent-Space-2");
+    assert_eq!(rt.state.docs[0].edit.text, "a\n    b");
+    press(&mut rt, Key::Tab, Mods::NONE);
+    assert_eq!(rt.state.docs[0].edit.text, "  a\n    b");
+    command(&mut rt, 'z');
+
+    click(&mut rt, "indent-button");
+    click(&mut rt, "indent-Space-4");
+    rt.state.docs[0].edit.set_caret(7);
+    click(&mut rt, "indent-button");
+    click(&mut rt, "convert-Tab");
+    assert_eq!(rt.state.docs[0].edit.text, "a\n\tb");
+    assert_eq!(rt.state.docs[0].edit.focus, 4);
+    command(&mut rt, 'z');
+    assert_eq!(rt.state.docs[0].edit.text, "a\n    b");
+}
+
+#[test]
+fn chooses_the_line_endings() {
+    let (_dir, path, mut rt) = open_file("a\r\nb\n");
+    assert!(rt.state.docs[0].mixed_endings);
+    click(&mut rt, "ending-button");
+    click(&mut rt, "ending-CRLF");
+    assert!(rt.state.docs[0].dirty && !rt.state.docs[0].mixed_endings);
+    command(&mut rt, 's');
+    wait(&mut rt, "the save", |app| !app.docs[0].dirty);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a\r\nb\r\n");
+
+    click(&mut rt, "ending-button");
+    click(&mut rt, "ending-LF");
+    assert!(rt.state.docs[0].dirty);
+    command(&mut rt, 's');
+    wait(&mut rt, "the save", |app| !app.docs[0].dirty);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a\nb\n");
 }

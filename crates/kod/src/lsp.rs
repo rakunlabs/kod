@@ -352,12 +352,8 @@ impl App {
             "position": position,
         });
         if matches!(purpose, Purpose::Format { .. }) {
-            let language = self
-                .docs
-                .iter()
-                .find(|d| d.id == doc)
-                .and_then(|d| d.language.as_ref());
-            let indent = language.map(|language| language.indent).unwrap_or_default();
+            let indent = self.docs.iter().find(|d| d.id == doc).map(Doc::indent);
+            let indent = indent.unwrap_or_default();
             params["options"] = json!({
                 "tabSize": indent.width,
                 "insertSpaces": indent.style == kod_lang::IndentStyle::Space,

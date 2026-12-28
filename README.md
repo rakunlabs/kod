@@ -31,7 +31,7 @@ kod .               # a folder
 kod . src/main.rs   # a folder and a file in it
 ```
 
-`Ctrl` is `Cmd` on macOS, except in `Ctrl+Tab`, `Ctrl+G`, `Ctrl+-` and `Ctrl+Space`.
+`Ctrl` is `Cmd` on macOS, except in `Ctrl+Tab`, `Ctrl+G`, `Ctrl+-` for going back, and `Ctrl+Space`.
 
 | Key | Does |
 |---|---|
@@ -47,14 +47,18 @@ kod . src/main.rs   # a folder and a file in it
 | `Ctrl+G` | Go to a line |
 | `Alt` | Go to the menus |
 | `F12` `Ctrl+click` | Go to the definition |
-| `Ctrl+-` | Go back |
+| `Alt+Left` (`Ctrl+-` on macOS) | Go back |
 | `F8` | Go to the next problem |
 | `Ctrl+Space` | Show completions |
 | `Shift+Alt+F` | Format the file |
 | `Alt+click` | Add a cursor |
 | `Ctrl+/` | Comment or uncomment lines |
 | `Ctrl+B` | Show or hide the sidebar |
+| `Ctrl+=` `Ctrl+-` `Ctrl+0` | Zoom in, zoom out, reset the zoom |
+| `Ctrl+wheel` | Zoom |
 | `F5` | Refresh the file tree |
+
+Click the zoom, the indentation or the line endings in the status bar to change them. The zoom is kept for the next time. The other two are for the open file only: new lines follow the indentation you choose, and converting the lines already there is a separate choice in the same menu.
 
 The tree and the searches leave out what `.gitignore` excludes. Searches ignore case unless you type a capital letter.
 

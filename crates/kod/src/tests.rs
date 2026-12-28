@@ -630,3 +630,26 @@ fn an_unsaved_tab_is_marked() {
     rt.settle_all();
     assert!(rt.find("unsaved").is_none());
 }
+
+#[test]
+fn double_clicking_beside_the_tabs_opens_a_new_file() {
+    let (_dir, _path, mut rt) = open_file("a");
+    let double_click = |rt: &mut Runtime<App>, x: f32, y: f32| {
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    let (x, y) = rt.find("t-1").unwrap();
+    double_click(&mut rt, x, y);
+    assert_eq!(rt.state.docs.len(), 1);
+    double_click(&mut rt, 900.0, y);
+    assert_eq!(rt.state.docs.len(), 2);
+    assert_eq!(rt.state.active, Some(2));
+    type_text(&mut rt, "new");
+    assert_eq!(rt.state.docs[1].edit.text, "new");
+}

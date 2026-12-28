@@ -38,7 +38,7 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | Key | Does |
 |---|---|
 | `Ctrl+O` `Ctrl+Shift+O` | Open a file, open a folder |
-| `Ctrl+N` | New file |
+| `Ctrl+N`, or double-click beside the tabs | New file |
 | `Ctrl+S` `Ctrl+Shift+S` | Save, save as |
 | `Ctrl+W` | Close the tab |
 | `Ctrl+Tab` `Ctrl+Shift+Tab` | Next tab, previous tab |

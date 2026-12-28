@@ -205,6 +205,8 @@ fn tabs(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
     // The line is under the tabs, so the active one covers it.
     let bottom = el().pin(Some(0.0), None, Some(0.0), Some(0.0));
     row()
+        .key("tab-bar")
+        .on_double_press(|app: &mut App, tx: &mut Tx| app.run(Command::NewFile, tx))
         .w_full()
         .h(TAB_BAR_HEIGHT)
         .fill(k.c.bg_deep)

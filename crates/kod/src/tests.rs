@@ -1575,3 +1575,54 @@ fn searches_the_folder_with_options() {
     click(&mut rt, "find.case");
     wait(&mut rt, "the case", |app| count(app) == Some(1));
 }
+
+#[test]
+fn replaces_in_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(at(name), "one two one\n").unwrap();
+    }
+    let mut rt = open(&[dir.path(), &at("a.txt")]);
+    wait(&mut rt, "the file and the tree", |app| {
+        app.active.is_some() && app.files.contains("c.txt")
+    });
+    let plan = |rt: &mut Runtime<App>, with: &str| {
+        rt.update(|app, tx| app.run(kod_core::command::Command::ReplaceInFolder, tx));
+        rt.settle_all();
+        type_text(rt, "one");
+        wait(rt, "the matches", |app| {
+            app.picker.as_ref().is_some_and(|p| !p.choices.is_empty())
+        });
+        press(rt, Key::Tab, Mods::NONE);
+        rt.settle_all();
+        command(rt, 'a');
+        type_text(rt, with);
+        press(rt, Key::Enter, Mods::NONE);
+        wait(rt, "the question", |app| {
+            app.prompt == Some(Prompt::Replace)
+        });
+    };
+    plan(&mut rt, "1");
+    assert_eq!(rt.state.find.plan.len(), 3);
+    click(&mut rt, "prompt-cancel");
+    assert!(rt.state.find.plan.is_empty() && rt.state.picker.is_some());
+    assert_eq!(fs::read_to_string(at("b.txt")).unwrap(), "one two one\n");
+    press(&mut rt, Key::Escape, Mods::NONE);
+
+    plan(&mut rt, "1");
+    fs::write(at("c.txt"), "changed one\n").unwrap();
+    click(&mut rt, "prompt-accept");
+    wait(&mut rt, "the result", |app| app.notice.is_some());
+    assert!(rt.state.notice.take().unwrap().contains("c.txt"));
+    assert_eq!(rt.state.docs[0].edit.text, "1 two 1\n");
+    assert!(rt.state.docs[0].dirty && rt.state.picker.is_none());
+    let read = |name| fs::read_to_string(at(name)).unwrap();
+    assert_eq!(
+        read("a.txt"),
+        "one two one\n",
+        "it is open, so it is not saved"
+    );
+    assert_eq!(read("b.txt"), "1 two 1\n");
+    assert_eq!(read("c.txt"), "changed one\n");
+}

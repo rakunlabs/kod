@@ -120,6 +120,7 @@ commands! {
     GoToLine, "edit.go_to_line", "Go to Line", ["ctrl+g"];
     GoToFile, "workspace.go_to_file", "Go to File", ["mod+p"];
     SearchFolder, "workspace.search", "Search in Folder", ["mod+shift+f"];
+    ReplaceInFolder, "workspace.replace", "Replace in Folder", ["mod+shift+h"];
     ShowCommands, "view.commands", "Show Commands", ["mod+shift+p", "f1"];
     Complete, "edit.complete", "Show Completions", ["ctrl+space"];
     ShowParameters, "edit.parameters", "Show Parameters", ["mod+shift+space"];

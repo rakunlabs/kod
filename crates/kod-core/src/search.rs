@@ -66,6 +66,19 @@ impl Query {
         found.map(|found| found.range()).collect()
     }
 
+    /// The text with all matches replaced, except empty ones, and how many there were.
+    fn replace_all(&self, text: &str, with: &str) -> (String, usize) {
+        let (mut new, mut done, mut count) = (String::new(), 0, 0);
+        for found in self.regex.find_iter(text).filter(|found| !found.is_empty()) {
+            new.push_str(&text[done..found.start()]);
+            new.push_str(&self.replacement(text, &found.range(), with));
+            done = found.end();
+            count += 1;
+        }
+        new.push_str(&text[done..]);
+        (new, count)
+    }
+
     /// What replaces the match at `found`. In the replacement for a pattern, `$1` is what the
     /// first group matched, `$&` the whole match, and `\n` and `\t` a line break and a tab.
     pub fn replacement(&self, text: &str, found: &Range<usize>, with: &str) -> String {
@@ -132,6 +145,38 @@ pub struct Matches {
     pub truncated: bool,
 }
 
+/// Calls `visit` with the path and the text of each file under `root` that [`workspace::list`]
+/// would list. `open` has the text of files that may differ from what is on disk.
+fn each_text(
+    root: &Path,
+    open: &HashMap<PathBuf, String>,
+    stop: impl Fn() -> bool + Sync,
+    visit: impl Fn(&Path, &str) + Sync,
+) {
+    workspace::walk(root).build_parallel().run(|| {
+        Box::new(|entry| {
+            if stop() {
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else {
+                return WalkState::Continue;
+            };
+            if entry.file_type().is_some_and(|kind| kind.is_file()) {
+                let path = entry.path();
+                match open.get(path) {
+                    Some(text) => visit(path, text),
+                    None => {
+                        if let Ok(loaded) = file::load(path) {
+                            visit(path, &loaded.text);
+                        }
+                    }
+                }
+            }
+            WalkState::Continue
+        })
+    });
+}
+
 /// Searches the files under `root` that [`workspace::list`] would list. `unsaved` has the text of
 /// files that differ from what is on disk. Gives up early once `cancelled` returns true.
 pub fn search_folder(
@@ -142,36 +187,15 @@ pub fn search_folder(
 ) -> Matches {
     let found = Mutex::new(Vec::new());
     let count = AtomicUsize::new(0);
-    workspace::walk(root).build_parallel().run(|| {
-        Box::new(|entry| {
-            if cancelled() || count.load(Ordering::Relaxed) > MAX_MATCHES {
-                return WalkState::Quit;
-            }
-            let Ok(entry) = entry else {
-                return WalkState::Continue;
-            };
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                return WalkState::Continue;
-            }
-            let Some(path) = workspace::relative(root, entry.path()) else {
-                return WalkState::Continue;
-            };
-            let matches = match unsaved.get(entry.path()) {
-                Some(text) => search_text(&path, text, query),
-                None => match file::load(entry.path()) {
-                    Ok(loaded) => search_text(&path, &loaded.text, query),
-                    Err(_) => return WalkState::Continue,
-                },
-            };
-            if !matches.is_empty() {
-                count.fetch_add(matches.len(), Ordering::Relaxed);
-                found
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend(matches);
-            }
-            WalkState::Continue
-        })
+    let stop = || cancelled() || count.load(Ordering::Relaxed) > MAX_MATCHES;
+    each_text(root, unsaved, stop, |path, text| {
+        let Some(path) = workspace::relative(root, path) else {
+            return;
+        };
+        let matches = search_text(&path, text, query);
+        count.fetch_add(matches.len(), Ordering::Relaxed);
+        let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
+        found.extend(matches);
     });
     let mut matches = found.into_inner().unwrap_or_else(|e| e.into_inner());
     matches.sort_by(|a, b| {
@@ -180,6 +204,55 @@ pub fn search_folder(
     let truncated = matches.len() > MAX_MATCHES;
     matches.truncate(MAX_MATCHES);
     Matches { matches, truncated }
+}
+
+/// What replacing would do to a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replacement {
+    pub path: PathBuf,
+    pub old: String,
+    pub new: String,
+    /// How many matches are replaced.
+    pub count: usize,
+}
+
+/// Finds what replacing all matches under `root` would do, without a limit. Changes nothing.
+/// `open` has the text of the files that are open.
+pub fn plan_replace(
+    root: &Path,
+    query: &Query,
+    with: &str,
+    open: &HashMap<PathBuf, String>,
+    cancelled: impl Fn() -> bool + Sync,
+) -> Vec<Replacement> {
+    let plan = Mutex::new(Vec::new());
+    each_text(root, open, cancelled, |path, text| {
+        let (new, count) = query.replace_all(text, with);
+        if new != text {
+            let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
+            plan.push(Replacement {
+                path: path.to_owned(),
+                old: text.to_owned(),
+                new,
+                count,
+            });
+        }
+    });
+    let mut plan = plan.into_inner().unwrap_or_else(|e| e.into_inner());
+    plan.sort_by(|a, b| a.path.cmp(&b.path));
+    plan
+}
+
+/// Changes a file on disk, unless it is no longer what the plan was made for.
+pub fn replace_in_file(change: &Replacement) -> Result<(), String> {
+    let failed = |e: String| format!("Could not change {}: {e}", change.path.display());
+    let loaded = file::load(&change.path).map_err(|e| failed(e.to_string()))?;
+    if loaded.stamp.is_none() || loaded.text != change.old {
+        return Err(failed("it has just changed on disk".into()));
+    }
+    let (format, stamp) = (loaded.format, loaded.stamp);
+    let saved = file::save(&change.path, &change.new, format, stamp, false);
+    saved.map(drop).map_err(|e| failed(e.to_string()))
 }
 
 fn search_text(path: &str, text: &str, query: &Query) -> Vec<Match> {
@@ -337,6 +410,34 @@ mod tests {
             true
         });
         assert!(cancelled.matches.is_empty());
+    }
+
+    #[test]
+    fn replaces_only_what_the_plan_was_made_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::write(at(".gitignore"), "out\n").unwrap();
+        fs::write(at("out"), "ab").unwrap();
+        fs::write(at("a"), "\u{feff}ab\r\nab\r\n").unwrap();
+        fs::write(at("b"), "ab").unwrap();
+        fs::write(at("c"), "ab").unwrap();
+        let regex = Options {
+            regex: true,
+            ..Options::default()
+        };
+        let query = query("(a)(b)", regex);
+        let open = HashMap::from([(at("c"), "x ab".to_owned())]);
+        let plan = plan_replace(dir.path(), &query, "$2$1", &open, || false);
+        let counts: Vec<_> = plan.iter().map(|c| (c.path.clone(), c.count)).collect();
+        assert_eq!(counts, [(at("a"), 2), (at("b"), 1), (at("c"), 1)]);
+        assert_eq!(plan[2].new, "x ba");
+        fs::write(at("b"), "new ab").unwrap();
+        assert_eq!(replace_in_file(&plan[0]), Ok(()));
+        assert!(replace_in_file(&plan[1]).is_err());
+        let read = |name| fs::read_to_string(at(name)).unwrap();
+        assert_eq!(read("a"), "\u{feff}ba\r\nba\r\n");
+        assert_eq!(read("b"), "new ab");
+        assert_eq!(read("out"), "ab");
     }
 
     #[test]

@@ -783,14 +783,20 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         .w_full()
         .gap(6.0)
         .center_y()
+        .children(options.is_some().then(|| {
+            let toggle = find::replace_toggle(app.find.replacing, k);
+            toggle.key("folder-replace-toggle")
+        }))
         .child(row().grow(1.0).min_w(0.0).child(input))
         .children(options);
+    let replaces = picker.kind == PickerKind::Search && app.find.replacing;
+    let replace = replaces.then(|| find::folder_replace(app, !picker.choices.is_empty(), k));
 
     let choices = picker.choices.clone();
     let (kit, source) = (k.clone(), picker.source.clone());
     let list = PopupList::<App>::new("picker-list", "")
         .label(title)
-        .max_height(PICKER_HEIGHT - 80.0)
+        .max_height(PICKER_HEIGHT - if replaces { 114.0 } else { 80.0 })
         .from_count(choices.len(), move |index| {
             picker_row(index, &choices[index], &source, &kit)
         })
@@ -814,6 +820,7 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         .padding(8.0)
         .gap(6.0)
         .child(input)
+        .children(replace)
         .child(list);
     if picker.truncated {
         let note = format!("Showing the first {} matches", picker.choices.len());
@@ -1101,6 +1108,20 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
             "",
             "Move",
         ),
+        Prompt::Replace => {
+            let plan = &app.find.plan;
+            let count: usize = plan.iter().map(|change| change.count).sum();
+            let matches = if count == 1 { "match" } else { "matches" };
+            let files = if plan.len() == 1 { "file" } else { "files" };
+            (
+                format!("Replace {count} {matches} in {} {files}?", plan.len()),
+                "Open files change in the editor, where you can undo it and save them. The others \
+                 change on disk, which can't be undone here."
+                    .into(),
+                "",
+                "Replace",
+            )
+        }
         Prompt::Overwrite(id) => (
             format!("{} changed on disk", name(id)),
             "Another program changed the file since you opened it.".into(),

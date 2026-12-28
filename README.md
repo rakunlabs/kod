@@ -49,6 +49,7 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Alt+C` `Alt+W` `Alt+R` | While searching: match case, whole words, regular expression |
 | `Ctrl+Alt+Enter` | While searching: replace all |
 | `Ctrl+Shift+F` | Search in the folder |
+| `Ctrl+Shift+H` | Replace in the folder |
 | `Ctrl+G` | Go to a line |
 | `Alt` | Go to the menus |
 | `F12` `Ctrl+click` | Go to the definition |
@@ -129,7 +130,9 @@ The font can be one that is installed on the system. Or put its `.ttf` or `.otf`
 
 ### Find and replace
 
-`Enter` in the replacement replaces the selected match and goes to the next one. With regular expressions, `$1` in the replacement is what the first group matched, `$&` the whole match, and `\n` and `\t` a line break and a tab. Searching the folder has the same options, but can't replace yet.
+`Enter` in the replacement replaces the selected match and goes to the next one. With regular expressions, `$1` in the replacement is what the first group matched, `$&` the whole match, and `\n` and `\t` a line break and a tab. 
+
+Replacing in the folder has the same options. kod first says how many matches in how many files it would replace, also those that the list has no room for. Open files change in the editor, so you can undo that and have to save them. The others change on disk. A file that changed in the meantime is left alone. Files that git ignores are not searched.
 
 ### Files
 

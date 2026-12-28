@@ -10,7 +10,7 @@ use std::time::Duration;
 use kod_core::command::Command;
 use kod_core::file::{self, Format, LoadError, Loaded, SaveError, Stamp};
 use kod_core::git::{Change, Status};
-use kod_core::search::Matches;
+use kod_core::search::{Matches, Replacement};
 use kod_core::text::toggle_comment;
 use kod_core::workspace::{self, Listing};
 use kod_lang::{Indent, Language, Registry};
@@ -137,6 +137,15 @@ impl Doc {
         self.saving || self.formatting.is_some()
     }
 
+    /// Replaces the whole text in one step to undo.
+    pub fn set_text(&mut self, text: &str, caret: usize) {
+        self.edit.clear_extra_carets();
+        self.edit.set_selection(0, self.edit.text.len());
+        self.edit.insert(text);
+        self.edit.set_caret(text.floor_char_boundary(caret));
+        self.changed();
+    }
+
     /// Has to run after every edit. Returns how much longer the text is.
     pub fn changed(&mut self) -> isize {
         self.dirty = self.edit.text != self.saved || self.format != self.saved_format;
@@ -164,6 +173,8 @@ pub enum Prompt {
     },
     /// Whether to move [`Files::asked`].
     Move,
+    /// Whether to do [`Find::plan`].
+    Replace,
     /// The file changed on disk since it was opened.
     Overwrite(DocId),
     /// Whether [`Trust::asking`] may run code.
@@ -196,6 +207,14 @@ pub enum Message {
     Searched {
         generation: u64,
         result: Matches,
+    },
+    ReplacePlanned {
+        generation: u64,
+        plan: Vec<Replacement>,
+    },
+    Replaced {
+        written: Vec<PathBuf>,
+        errors: Vec<String>,
     },
     Server {
         server: ServerId,
@@ -454,6 +473,10 @@ impl App {
                     result,
                 } => self.saved(id, path, project, (text, format), result, tx),
                 Message::Searched { generation, result } => self.searched(generation, result),
+                Message::ReplacePlanned { generation, plan } => {
+                    self.replace_planned(generation, plan);
+                }
+                Message::Replaced { written, errors } => self.replaced(&written, &errors),
                 Message::Server { server, event } => self.on_server(server, event, tx),
                 Message::Viewed { id, path, result } => self.viewed(id, path, result, tx),
                 Message::PageDrawn { id, index, page } => self.page_drawn(id, index, page),
@@ -512,10 +535,12 @@ impl App {
             .find(|(chord, _)| chord.matches_tx(event, tx));
         let command = found.map(|&(_, command)| command);
         if self.picker.is_some() {
-            use Command::{GoToFile, GoToLine, SearchFolder, ShowCommands};
+            use Command::{GoToFile, GoToLine, ReplaceInFolder, SearchFolder, ShowCommands};
             let searching = self.is_searching_folder();
             return match command {
-                Some(command @ (GoToFile | GoToLine | SearchFolder | ShowCommands)) => {
+                Some(
+                    command @ (GoToFile | GoToLine | SearchFolder | ReplaceInFolder | ShowCommands),
+                ) => {
                     self.run(command, tx);
                     true
                 }
@@ -593,7 +618,9 @@ impl App {
             | FixProblem | GoToDefinition | FindReferences | NextProblem | ToggleComment => {
                 self.active_doc().is_some_and(|doc| doc.viewer.is_none())
             }
-            GoToFile | SearchFolder | ToggleSidebar | RefreshFiles => self.root.is_some(),
+            GoToFile | SearchFolder | ReplaceInFolder | ToggleSidebar | RefreshFiles => {
+                self.root.is_some()
+            }
             _ => true,
         }
     }
@@ -697,6 +724,10 @@ impl App {
             }
             Command::GoToFile => self.open_picker(PickerKind::Files, tx),
             Command::SearchFolder => self.open_picker(PickerKind::Search, tx),
+            Command::ReplaceInFolder => {
+                self.find.replacing = true;
+                self.open_picker(PickerKind::Search, tx);
+            }
             Command::ShowCommands => self.open_picker(PickerKind::Commands, tx),
             Command::Complete => self.complete(),
             Command::ShowParameters => {
@@ -1429,6 +1460,7 @@ impl App {
         match self.prompt.take() {
             Some(Prompt::Quit) => tx.cancel_quit(),
             Some(Prompt::CloseTabs) => self.closing.clear(),
+            Some(Prompt::Replace) => self.find.plan.clear(),
             Some(Prompt::Trust) => self.answer_trust(false, tx),
             _ => {}
         }
@@ -1450,6 +1482,7 @@ impl App {
             }
             Some(Prompt::Delete { permanent }) => self.delete_asked(permanent, tx),
             Some(Prompt::Move) => self.move_asked(),
+            Some(Prompt::Replace) => self.replace_planned_files(tx),
             Some(Prompt::Overwrite(id)) => {
                 if let Some(path) = self.doc(id).and_then(|doc| doc.path.clone()) {
                     self.write(id, path, true);
@@ -1470,7 +1503,7 @@ impl App {
                 }
             }
             Some(Prompt::Quit) => tx.quit(),
-            Some(Prompt::Delete { .. } | Prompt::Move) => {}
+            Some(Prompt::Delete { .. } | Prompt::Move | Prompt::Replace) => {}
             Some(Prompt::Overwrite(id)) => self.reload(id),
             Some(Prompt::Trust) => self.answer_trust(false, tx),
             None => {}

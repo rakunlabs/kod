@@ -1,21 +1,26 @@
 //! Finding text in the active document.
 
 use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use kod_core::command::Command;
-use kod_core::search::{Options, Query};
-use rune::{El, Icon, Key, KeyEvent, Mods, TextDecoration, TextEdit, Tx, col, row, text};
+use kod_core::search::{self, Options, Query, Replacement};
+use rune::{El, Icon, Key, KeyEvent, Mods, TextDecoration, TextEdit, Tx, col, el, row, text};
 use rune_kit::{
     ControlSize, FindBar, FindBarAppearance, IconButton, IconButtonVariant, Kit, TextInput,
 };
 
-use crate::app::{App, DocId, START_KEY, editor_key};
+use crate::app::{App, Doc, DocId, Message, Prompt, START_KEY, editor_key};
 use crate::view::shortcut;
 
 /// The key of what holds the find bar.
 pub const PLACE: &str = "find-place";
 const FIND_KEY: &str = "find";
 const REPLACE_KEY: &str = "replace";
+/// The same for the whole folder.
+pub const FOLDER_REPLACE_KEY: &str = "folder-replace";
 const WIDTH: f32 = 460.0;
 
 static REPLACE: Icon = Icon {
@@ -47,6 +52,8 @@ pub struct Find {
     pub options: Options,
     pub replacing: bool,
     pub replacement: TextEdit,
+    /// What replacing in the folder would do, while kod asks about it.
+    pub plan: Vec<Replacement>,
     /// The query is not a regular expression.
     mistake: bool,
     /// Matches in the active document, up to date after [`App::sync_find`].
@@ -79,6 +86,7 @@ impl App {
             Command::FindCase => options.case = !options.case,
             Command::FindWord => options.word = !options.word,
             Command::FindRegex => options.regex = !options.regex,
+            Command::ReplaceAll if self.is_searching_folder() => return self.plan_replace(),
             Command::ReplaceAll => return self.replace_all(),
             _ => return,
         }
@@ -134,12 +142,73 @@ impl App {
             return;
         }
         if let Some(doc) = self.doc_mut(id) {
-            doc.edit.clear_extra_carets();
-            doc.edit.set_selection(0, doc.edit.text.len());
-            doc.edit.insert(&new);
-            doc.edit.set_caret(caret);
-            doc.changed();
+            doc.set_text(&new, caret);
         }
+    }
+
+    /// Finds what replacing in the folder would do, to ask about it.
+    pub fn plan_replace(&mut self) {
+        let Some(picker) = &self.picker else { return };
+        let query = Query::new(&picker.query.text, self.find.options);
+        let (Ok(Some(query)), Some(root)) = (query, self.root.clone()) else {
+            return;
+        };
+        let docs = self.docs.iter().filter(|doc| doc.viewer.is_none());
+        let open = docs.filter_map(|doc| Some((doc.path.clone()?, doc.edit.text.clone())));
+        let open = open.collect();
+        let with = self.find.replacement.text.clone();
+        // Another search, or closing the window, makes this one outdated.
+        let current = Arc::clone(&self.search_generation);
+        let generation = current.load(Ordering::Relaxed);
+        self.spawn(move || {
+            let cancelled = || current.load(Ordering::Relaxed) != generation;
+            let plan = search::plan_replace(&root, &query, &with, &open, cancelled);
+            Message::ReplacePlanned { generation, plan }
+        });
+    }
+
+    pub fn replace_planned(&mut self, generation: u64, plan: Vec<Replacement>) {
+        let current = self.search_generation.load(Ordering::Relaxed) == generation;
+        if current && self.prompt.is_none() && !plan.is_empty() {
+            self.find.plan = plan;
+            self.prompt = Some(Prompt::Replace);
+        }
+    }
+
+    /// Replaces in the open files in the editor, and in the others on disk.
+    pub fn replace_planned_files(&mut self, tx: &mut Tx) {
+        let (mut closed, mut errors) = (Vec::new(), Vec::new());
+        for change in std::mem::take(&mut self.find.plan) {
+            let mut docs = self.docs.iter_mut();
+            let is_same =
+                |doc: &&mut Doc| doc.viewer.is_none() && doc.path.as_ref() == Some(&change.path);
+            match docs.find(is_same) {
+                Some(doc) if doc.edit.text == change.old => {
+                    doc.set_text(&change.new, doc.edit.focus);
+                }
+                Some(doc) => errors.push(format!("{} has changed, so try again", doc.name())),
+                None => closed.push(change),
+            }
+        }
+        self.close_picker(tx);
+        self.spawn(move || {
+            let mut written = Vec::new();
+            for change in closed {
+                match search::replace_in_file(&change) {
+                    Ok(()) => written.push(change.path),
+                    Err(e) => errors.push(e),
+                }
+            }
+            Message::Replaced { written, errors }
+        });
+    }
+
+    pub fn replaced(&mut self, written: &[PathBuf], errors: &[String]) {
+        self.tell_changed(written);
+        if !errors.is_empty() {
+            self.notice = Some(errors.join("\n"));
+        }
+        self.refresh_git();
     }
 
     pub fn close_find(&mut self, tx: &mut Tx) {
@@ -259,6 +328,46 @@ pub fn option_buttons(options: Options, k: &Kit) -> [El; 3] {
     ]
 }
 
+fn icon(glyph: &'static Icon, label: String) -> IconButton {
+    IconButton::new(glyph)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label(label)
+}
+
+pub fn replace_toggle(open: bool, k: &Kit) -> El {
+    icon(
+        if open { &OPEN } else { &CLOSED },
+        "Show or Hide Replace".into(),
+    )
+    .on_press(|app: &mut App| app.find.replacing = !app.find.replacing)
+    .build(k)
+}
+
+/// The replacement for the whole folder.
+pub fn folder_replace(app: &App, any: bool, k: &Kit) -> El {
+    let input = TextInput::new(&app.find.replacement)
+        .label("Replace")
+        .placeholder("Replace")
+        .width(None)
+        .on_edit(|app: &mut App| &mut app.find.replacement)
+        .build(k)
+        .key(FOLDER_REPLACE_KEY);
+    let all = icon(&REPLACE_ALL, with_shortcut(Command::ReplaceAll))
+        .disabled(!any)
+        .on_press(|app: &mut App, _: &mut Tx| app.plan_replace())
+        .build(k)
+        .key("folder-replace-all");
+    row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        // As wide as the button that shows this.
+        .child(el().w(24.0))
+        .child(row().grow(1.0).min_w(0.0).child(input))
+        .child(all)
+}
+
 pub fn bar(app: &App, k: &Kit) -> El {
     let find = &app.find;
     let mut bar = FindBar::new(&find.query)
@@ -282,17 +391,7 @@ pub fn bar(app: &App, k: &Kit) -> El {
     if find.mistake {
         bar = bar.status_text("Not a valid pattern");
     }
-    let icon = |glyph, label: String| {
-        IconButton::new(glyph)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .label(label)
-    };
-    let glyph = if find.replacing { &OPEN } else { &CLOSED };
-    let toggle = icon(glyph, "Show or Hide Replace".into())
-        .on_press(|app: &mut App| app.find.replacing = !app.find.replacing)
-        .build(k)
-        .key("find-toggle");
+    let toggle = replace_toggle(find.replacing, k).key("find-toggle");
     let mut rows = col().grow(1.0).min_w(0.0).child(bar.build(k).key(FIND_KEY));
     if find.replacing {
         let none = find.matches.is_empty();

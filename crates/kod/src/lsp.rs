@@ -326,6 +326,22 @@ impl App {
         self.lsp.servers.retain(|server| !server.open.is_empty());
     }
 
+    /// Tells the servers about files that are not open.
+    pub fn tell_changed(&self, written: &[PathBuf]) {
+        for server in &self.lsp.servers {
+            let own = written.iter().filter(|path| path.starts_with(&server.root));
+            let changes: Vec<_> = own
+                // 2 means changed.
+                .map(|path| json!({ "uri": server.paths.to_uri(path), "type": 2 }))
+                .collect();
+            if !changes.is_empty() {
+                let method = "workspace/didChangeWatchedFiles";
+                let params = json!({ "changes": changes });
+                server.client.notify(method, params);
+            }
+        }
+    }
+
     pub fn tell_saved(&self, id: DocId) {
         for server in self.lsp.servers.iter() {
             if let Some(opened) = server.open.get(&id) {

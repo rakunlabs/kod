@@ -43,6 +43,7 @@ const EDIT: Entries = &[
     Some(Command::FindNext),
     Some(Command::FindPrevious),
     Some(Command::SearchFolder),
+    Some(Command::ReplaceInFolder),
     None,
     Some(Command::ToggleComment),
     Some(Command::Format),

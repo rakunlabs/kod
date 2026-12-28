@@ -10,6 +10,7 @@ use kod_core::search::{self, Match, Matches, Query};
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use crate::app::{App, Message, Place};
+use crate::find::FOLDER_REPLACE_KEY;
 use crate::lsp::{Offers, Reference};
 use crate::theme;
 
@@ -255,10 +256,26 @@ impl App {
             return false;
         };
         // The keys belong to the input method while it is composing.
-        if picker.query.preedit().is_some() {
+        let replacement = &self.find.replacement;
+        if picker.query.preedit().is_some() || replacement.preedit().is_some() {
             return false;
         }
+        let replaces = picker.kind == PickerKind::Search && self.find.replacing;
+        let in_replacement = replaces && tx.focus_within(FOLDER_REPLACE_KEY);
         let step = match event.key {
+            Key::Tab if replaces => {
+                let next = if in_replacement {
+                    "picker-query"
+                } else {
+                    FOLDER_REPLACE_KEY
+                };
+                tx.focus(next, false);
+                return true;
+            }
+            Key::Enter if in_replacement => {
+                self.plan_replace();
+                return true;
+            }
             Key::Escape => {
                 self.close_picker(tx);
                 return true;

@@ -267,6 +267,51 @@ pub fn details(folder: &Path, id: &str) -> Option<Details> {
     })
 }
 
+/// Larger commits are shown in part.
+const MAX_PATCH: usize = 2 * 1024 * 1024;
+/// Longer lines are cut, as drawing them is slow.
+const MAX_LINE: usize = 1000;
+
+/// What a commit has changed, as text, and whether that is all of it. For a merge, it is the
+/// difference from its first parent.
+pub fn patch(folder: &Path, id: &str) -> (String, bool) {
+    let args = [
+        "-c",
+        "core.quotePath=false",
+        "show",
+        "-m",
+        "--first-parent",
+        "--patch",
+        "-M",
+        "--no-color",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--format=",
+        id,
+        "--",
+    ];
+    shorten(&text(run(folder, &args).unwrap_or_default()))
+}
+
+fn shorten(patch: &str) -> (String, bool) {
+    let mut short = String::new();
+    for line in patch.split_inclusive('\n') {
+        // Only whole files, as half of one can't be read.
+        if line.starts_with("diff --git ") && short.len() > MAX_PATCH {
+            return (short, false);
+        }
+        let content = line.trim_end_matches(['\n', '\r']);
+        let end = content.floor_char_boundary(MAX_LINE);
+        short += &content[..end];
+        if end < content.len() {
+            short.push('…');
+        }
+        short.push('\n');
+    }
+    (short, true)
+}
+
 fn parse_files(output: &str) -> Vec<Touched> {
     let mut fields = output
         .split('\0')
@@ -359,6 +404,16 @@ mod tests {
                 pair[1].id
             );
         }
+    }
+
+    #[test]
+    fn shortens_large_patches() {
+        let file = |name: &str| format!("diff --git a/{name} b/{name}\n+{}\r\n", "ğ".repeat(9000));
+        let (short, whole) = shorten(&file("x"));
+        assert!(whole && short.len() < 1100 && short.ends_with("ğ…\n"));
+        let many = file("x").repeat(3000);
+        let (short, whole) = shorten(&many);
+        assert!(!whole && short.len() < MAX_PATCH + 2000);
     }
 
     #[test]

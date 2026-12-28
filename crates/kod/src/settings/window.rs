@@ -12,7 +12,7 @@ use rune_kit::{
 use toml::{Table, Value};
 
 use super::{Settings, about, languages};
-use crate::app::App;
+use crate::app::{App, DocId};
 use crate::viewer::Viewer;
 
 /// The page is not wider than this.
@@ -291,7 +291,7 @@ impl Entry {
     }
 }
 
-pub fn page(app: &App, height: f32, k: &Kit) -> El {
+pub fn page(app: &App, id: DocId, height: f32, k: &Kit) -> El {
     let page = &app.settings_page;
     let query = page.query.text.trim().to_lowercase();
     let menu = sections().into_iter().map(|section| {
@@ -378,6 +378,7 @@ pub fn page(app: &App, height: f32, k: &Kit) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .chain_scroll_offset(app.scrolls.keep(id, "settings-list"))
         .child(list);
     row()
         .key("settings")

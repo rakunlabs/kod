@@ -2248,7 +2248,11 @@ fn stages_and_commits_in_the_panel() {
         }
     }
     assert!(shown);
+    // Its changes are next to the list of files.
+    wait(&mut rt, "the changes", |app| app.graph.shown_files() == 1);
     click(&mut rt, "touched-a.txt");
+    assert_eq!(rt.state.active_doc().unwrap().name(), "Git Graph");
+    click(&mut rt, "commit-open-0");
     wait(&mut rt, "the difference", |app| {
         let name = app.active_doc().unwrap().name();
         name == format!("a.txt ({})", &id[..8])
@@ -2556,4 +2560,85 @@ fn changes_commits_in_the_rebase_tab() {
     let titles = log("%s");
     assert_eq!((&*titles[0], titles.len()), ("c", 3));
     assert!(titles[1].contains("New") && titles[1].contains('d'));
+}
+
+#[test]
+fn the_graph_stays_as_it_was() {
+    use kod_core::command::Command;
+    let dir = repository(&[("a.txt", "a\n")]);
+    for at in 0..60 {
+        let name = format!("{at}.txt");
+        fs::write(dir.path().join(&name), format!("{at}\n").repeat(80)).unwrap();
+        fs::write(dir.path().join("a.txt"), format!("{at}\n")).unwrap();
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-qm", &name]);
+    }
+    let path = dir.path().join("a.txt");
+    let state = dir.path().join(".git/state.json");
+    let mut app = App::new(vec![dir.path().into(), path], None);
+    app.load_state(state.clone());
+    app.trust.folders.push("/".into());
+    let mut rt = start(app);
+    wait(&mut rt, "git", |app| {
+        app.active.is_some() && app.git.repo.is_some()
+    });
+    let text = rt.state.active.unwrap();
+    rt.update(|app, tx| app.run(Command::GitGraph, tx));
+    wait(&mut rt, "the graph", |app| app.graph.len() == 61);
+    rt.settle_all();
+    let id = rt.state.active.unwrap();
+    let row = format!("commit-{}", rt.state.graph.id(2).unwrap());
+    click(&mut rt, &row);
+    wait(&mut rt, "the changes", |app| app.graph.shown_files() == 2);
+    // The details fade in.
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // The line above the details moves with the mouse.
+    let top = |rt: &Runtime<App>| rt.presented("commit-details").unwrap().0[1];
+    let before = top(&rt);
+    let (x, y) = rt.find("commit-resize").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(x, y);
+    for step in 1..=6 {
+        rt.pointer_move(x, y - 10.0 * step as f32);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_up(x, y - 60.0);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!((before - top(&rt) - 60.0).abs() < 1.5);
+    let kept = fs::read_to_string(&state).unwrap();
+    assert!(kept.contains("graph_height"));
+
+    // Settling doesn't say where things are scrolled to.
+    let draw = |rt: &mut Runtime<App>| {
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    // Each part is where it was after another tab was shown.
+    let diff = format!(
+        "{}/scroll-scroll-area/scroll",
+        row.replace("commit-", "commit-diff-")
+    );
+    rt.update(|_, tx| {
+        tx.scroll_to_instant("graph-list", 0.0, 400.0);
+        tx.scroll_to_instant(diff.clone(), 0.0, 300.0);
+    });
+    draw(&mut rt);
+    let places = |rt: &Runtime<App>| {
+        let at = |start| rt.state.scrolls.at(id, start).unwrap();
+        (at("graph-list"), at("commit-diff-"))
+    };
+    assert_eq!(places(&rt), (400.0, 300.0));
+    rt.update(|app, tx| app.select(text, tx));
+    draw(&mut rt);
+    assert!(rt.find("graph-list").is_none());
+    rt.update(|app, tx| app.select(id, tx));
+    draw(&mut rt);
+    assert_eq!(places(&rt), (400.0, 300.0));
 }

@@ -225,6 +225,7 @@ pub fn view(app: &App, id: DocId, height: f32, k: &Kit) -> El {
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })
+        .chain_scroll_offset(app.scrolls.keep(id, editor_key(id)))
         .children(rows);
     page.child(bar)
         .child(edge())

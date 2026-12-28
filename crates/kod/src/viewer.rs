@@ -379,8 +379,8 @@ impl Viewer {
 pub fn view(app: &App, doc: &Doc, viewer: &Viewer, [width, height]: [f32; 2], k: &Kit) -> El {
     let id = doc.id;
     match viewer {
-        Viewer::Settings => settings::page(app, height, k),
-        Viewer::Graph => graph::view(app, [width, height], k),
+        Viewer::Settings => settings::page(app, id, height, k),
+        Viewer::Graph => graph::view(app, id, [width, height], k),
         Viewer::Rebase => rebase::view(app, id, height, k),
         Viewer::Changes { .. } => history::view(app, id, height, k),
         Viewer::Image { image, size } => {
@@ -407,7 +407,9 @@ pub fn view(app: &App, doc: &Doc, viewer: &Viewer, [width, height]: [f32; 2], k:
                 }
                 list = list.child(page);
             }
-            let viewport = scroll(format!("pdf-{id}"), height, list);
+            let key = format!("pdf-{id}");
+            let keep = app.scrolls.keep(id, key.clone());
+            let viewport = scroll(key, height, list).chain_scroll_offset(keep);
             let viewport = viewport.on_scroll_offset_state(move |app: &mut App, pos, tx| {
                 if !app.pages(id).is_some_and(|pages| pages.scrolled(&pos)) {
                     tx.live_only();
@@ -465,7 +467,9 @@ pub fn preview(app: &App, doc: &Doc, height: f32, theme: &SyntaxTheme, k: &Kit) 
         markdown.build(k)
     };
     let body = col().key("markdown").w_full().px(24.0).py(16.0).child(body);
-    k.scroll_bar(scroll(format!("preview-{id}"), height, body))
+    let key = format!("preview-{id}");
+    let keep = app.scrolls.keep(id, key.clone());
+    k.scroll_bar(scroll(key, height, body).chain_scroll_offset(keep))
 }
 
 #[cfg(test)]

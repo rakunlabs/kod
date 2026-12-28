@@ -23,6 +23,7 @@ use rune::{
     Chord, CloseResponse, FileDialogOptions, Key, KeyEvent, Mods, QuitResponse, TextEdit, Tx, Waker,
 };
 use rune_kit::code_editor::CodeLayoutHandle;
+use rune_kit::diff::FileDiff;
 use rune_kit::shell::{PaneState, TabDragState, TabReorder};
 use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 
@@ -50,6 +51,7 @@ use crate::places::Places;
 use crate::rebase::Rebase;
 use crate::runs::{Job, Runnables};
 use crate::scm::{Scm, Side};
+use crate::scrolls::Scrolls;
 use crate::settings::{Appearance, AutoSave, Config, SettingsPage};
 use crate::status::{StatusMenus, Zoom};
 use crate::tabs::ContextMenu;
@@ -341,6 +343,12 @@ pub enum Message {
         id: String,
         details: Option<Details>,
     },
+    CommitDiff {
+        id: String,
+        files: Vec<FileDiff>,
+        /// It is not too large.
+        whole: bool,
+    },
     Compared(Compared),
     GitStatus {
         root: PathBuf,
@@ -452,6 +460,7 @@ pub struct App {
     pub git: Git,
     pub scm: Scm,
     pub graph: Graph,
+    pub scrolls: Scrolls,
     pub rebase: Option<Rebase>,
     pub pictures: Option<Rc<Pictures>>,
     /// Counts folder searches, so that an outdated one can tell and stop.
@@ -524,6 +533,7 @@ impl App {
             git: Git::default(),
             scm: Scm::default(),
             graph: Graph::default(),
+            scrolls: Scrolls::default(),
             rebase: None,
             pictures: None,
             search_generation: Arc::default(),
@@ -675,6 +685,7 @@ impl App {
                 Message::StashFiles { id, files } => self.stash_files_came(&id, files),
                 Message::Graph { count, nodes } => self.graph_came(count, nodes),
                 Message::CommitDetails { id, details } => self.details_came(&id, details),
+                Message::CommitDiff { id, files, whole } => self.diff_came(&id, files, whole),
                 Message::Authors { id, lines } => self.authors_came(id, lines),
                 Message::WebPage { url, copy } => self.web_page_found(url, copy, tx),
                 Message::FilesChanged {
@@ -1076,7 +1087,7 @@ impl App {
         let side = self.scm.side;
         self.scm = Scm::default();
         self.scm.side = side;
-        self.graph = Graph::default();
+        self.graph.reset();
         self.rebase = None;
         self.stop_idle_servers();
         self.refresh_files();
@@ -1397,7 +1408,10 @@ impl App {
     pub fn select(&mut self, id: DocId, tx: &mut Tx) {
         let Some(doc) = self.doc(id) else { return };
         let [x, y] = doc.layout.scroll_offset();
-        tx.scroll_to_instant(scroll_key(id), x, y);
+        if doc.viewer.is_none() {
+            tx.scroll_to_instant(scroll_key(id), x, y);
+        }
+        self.scrolls.restore(id, tx);
         self.active = Some(id);
         self.focus_editor(tx);
     }
@@ -1795,6 +1809,7 @@ impl App {
             return;
         };
         self.docs.remove(at);
+        self.scrolls.closed(id);
         if self.active == Some(id) {
             self.active = None;
             if let Some(doc) = self.docs.get(at).or(self.docs.last()) {

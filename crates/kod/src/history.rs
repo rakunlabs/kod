@@ -24,6 +24,8 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 const AUTHORS_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
 
 const BAR: f32 = 34.0;
+/// What leads from the key of a `DiffView` to the part of it that scrolls.
+pub const SCROLL: &str = "/scroll-scroll-area/scroll";
 
 pub static OLDER: Icon = Icon {
     name: "kod-older",
@@ -215,6 +217,7 @@ impl App {
         if let Some(doc) = self.doc_mut(id) {
             doc.viewer = Some(viewer);
         }
+        self.scrolls.forget(id, "");
         let known = self.diffs.open.remove(&id);
         let diff = Diff {
             path,
@@ -579,7 +582,9 @@ pub fn view(app: &App, id: DocId, height: f32, k: &Kit) -> El {
             None => &mut app.diffs.none,
         },
     );
-    let view = view.key(format!("changes-{id}")).scroll_bar(true);
+    let key = format!("changes-{id}");
+    let keep = app.scrolls.keep(id, format!("{key}{SCROLL}"));
+    let view = view.key(key).scroll_bar(true).on_scroll_offset(keep);
     page.child(
         col()
             .w_full()

@@ -1,23 +1,31 @@
 //! The tab with the commits of all branches.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use kod_core::command::Command;
 use kod_core::git::Commit;
 use kod_core::git::graph::{self, Details, Line, Node, Part, Ref, Touched};
-use rune::{Color, El, Shape, Tx, col, el, row, text};
+use rune::{Color, Cursor, Drag, El, Phase, Shape, Tx, col, el, row, text};
+use rune_kit::diff::{self, DiffState, DiffView, FileDiff};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, file_icon};
 
-use crate::app::{App, Message};
+use crate::app::{App, DocId, Message};
 use crate::git;
-use crate::history::Start;
+use crate::history::{SCROLL, Start};
 use crate::picker::{PickerKind, Source};
-use crate::scm::full_path;
+use crate::scm::{self, full_path};
 use crate::tabs::{ContextMenu, Target};
 use crate::viewer::Viewer;
 
 const ROW: f32 = 26.0;
 const COLUMN: f32 = 14.0;
+/// The least that is left of each part when others grow.
+const MIN_LIST: f32 = 80.0;
+const MIN_DETAILS: f32 = 140.0;
+const MIN_FILES: f32 = 140.0;
+const MIN_DIFF: f32 = 220.0;
+const FILE_ROW: f32 = 24.0;
 const DOT: f32 = 8.0;
 const GAP: f32 = 8.0;
 const LABEL_PAD: f32 = 5.0;
@@ -38,9 +46,39 @@ pub struct Graph {
     /// The id of a commit.
     selected: Option<String>,
     details: Option<Rc<Details>>,
+    /// What the commit has changed.
+    diff: DiffState,
+    /// How many lines each file of `diff` gained and lost.
+    counts: Vec<[usize; 2]>,
+    /// Whether `diff` is known, and has all files.
+    diff_known: Option<bool>,
+    pub sizes: Sizes,
+}
+
+/// What the user chose with the mouse. It is kept for the next start.
+#[derive(Clone, Copy, Default)]
+pub struct Sizes {
+    /// The height of what is known about a commit.
+    pub height: Option<f32>,
+    /// The width of the list of its files.
+    pub files: Option<f32>,
 }
 
 impl Graph {
+    /// Forgets the commits.
+    pub fn reset(&mut self) {
+        *self = Self {
+            count: STEP,
+            sizes: self.sizes,
+            ..Self::default()
+        };
+    }
+
+    #[cfg(test)]
+    pub fn shown_files(&self) -> usize {
+        self.diff.files().len()
+    }
+
     /// The id of a commit.
     pub fn id(&self, at: usize) -> Option<String> {
         self.nodes.get(at).map(|node| node.id.clone())
@@ -60,10 +98,7 @@ impl App {
         let id = match open.map(|doc| doc.id) {
             Some(id) => id,
             None => {
-                self.graph = Graph {
-                    count: STEP,
-                    ..Graph::default()
-                };
+                self.graph.reset();
                 self.add_page(Viewer::Graph)
             }
         };
@@ -143,7 +178,7 @@ impl App {
         }
     }
 
-    fn select_commit(&mut self, id: String) {
+    fn select_commit(&mut self, id: String, tx: &mut Tx) {
         let Some(root) = self.root.clone() else {
             return;
         };
@@ -153,15 +188,73 @@ impl App {
         }
         self.graph.selected = Some(id.clone());
         self.graph.details = None;
+        self.graph.diff = DiffState::new(Vec::new());
+        self.graph.counts.clear();
+        self.graph.diff_known = None;
+        if let Some(tab) = self.active {
+            self.scrolls.forget(tab, "commit-");
+        }
+        for list in ["commit-files", "commit-message-text"] {
+            tx.scroll_to_instant(list, 0.0, 0.0);
+        }
+        let (folder, own) = (root.clone(), id.clone());
         self.spawn(move || Message::CommitDetails {
-            details: graph::details(&root, &id),
-            id,
+            details: graph::details(&folder, &own),
+            id: own,
+        });
+        self.spawn(move || {
+            let (patch, whole) = graph::patch(&root, &id);
+            Message::CommitDiff {
+                files: diff::parse(&patch),
+                id,
+                whole,
+            }
         });
     }
 
     pub fn details_came(&mut self, id: &str, details: Option<Details>) {
         if self.graph.selected.as_deref() == Some(id) {
             self.graph.details = details.map(Rc::new);
+        }
+    }
+
+    pub fn diff_came(&mut self, id: &str, files: Vec<FileDiff>, whole: bool) {
+        if self.graph.selected.as_deref() == Some(id) {
+            let counts = files
+                .iter()
+                .map(|file| [file.additions(), file.deletions()]);
+            self.graph.counts = counts.collect();
+            self.graph.diff = DiffState::new(files);
+            self.graph.diff_known = Some(whole);
+        }
+    }
+
+    /// Scrolls the changes of the commit to those of a file.
+    fn show_touched(&mut self, path: &str, tx: &mut Tx) {
+        let mut files = self.graph.diff.files().iter();
+        if let Some(at) = files.position(|file| file.path() == path) {
+            self.graph.diff.scroll_to_file(at, tx);
+        }
+    }
+
+    /// Opens the changes of a file in a tab of their own.
+    fn open_shown(&mut self, path: &str, tx: &mut Tx) {
+        let details = self.graph.details.clone();
+        let node = self
+            .selected_commit()
+            .map(|at| self.graph.nodes[at].clone());
+        let mut files = details.iter().flat_map(|details| &details.files);
+        if let (Some(node), Some(file)) = (node, files.find(|file| file.path == path)) {
+            self.open_touched(&node, file, tx);
+        }
+    }
+
+    fn keep_sizes(&mut self) {
+        let Sizes { height, files } = self.graph.sizes;
+        for (name, size) in [("graph_height", height), ("graph_files", files)] {
+            if let Some(size) = size {
+                self.save_state(name, size.into());
+            }
         }
     }
 
@@ -311,7 +404,7 @@ fn commit_row(at: usize, node: &Node, selected: bool, width: f32, k: &Kit) -> El
         .gap(8.0)
         .center_y()
         .hover(k.c.hover)
-        .on_press(move |app: &mut App| app.select_commit(id.clone()))
+        .on_press(move |app: &mut App, tx: &mut Tx| app.select_commit(id.clone(), tx))
         .on_secondary_press(move |app: &mut App, press, _| {
             app.context = Some(ContextMenu::new(press, Target::Commit(at)));
         })
@@ -335,7 +428,7 @@ fn commit_row(at: usize, node: &Node, selected: bool, width: f32, k: &Kit) -> El
     if selected { row.fill(k.c.pressed) } else { row }
 }
 
-pub fn view(app: &App, [width, height]: [f32; 2], k: &Kit) -> El {
+pub fn view(app: &App, id: DocId, [width, height]: [f32; 2], k: &Kit) -> El {
     let nodes = Rc::clone(&app.graph.nodes);
     if nodes.is_empty() {
         let note = if app.graph.known {
@@ -384,6 +477,7 @@ pub fn view(app: &App, [width, height]: [f32; 2], k: &Kit) -> El {
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })
+        .chain_scroll_offset(app.scrolls.keep(id, "graph-list"))
         .child(list);
     let page = col().key("graph").w_full().h(height).child(
         col()
@@ -394,10 +488,15 @@ pub fn view(app: &App, [width, height]: [f32; 2], k: &Kit) -> El {
     );
     let mut nodes = app.graph.nodes.iter();
     let node = nodes.find(|node| Some(&node.id) == selected.as_ref());
-    page.children(node.map(|node| details(app, node, (height * 0.42).max(120.0), k)))
+    page.children(node.map(|node| details(app, id, node, [width, height], k)))
 }
 
-fn details(app: &App, node: &Node, height: f32, k: &Kit) -> El {
+/// The message, the changes and the files of a commit. `room` is the size of the whole page.
+fn details(app: &App, id: DocId, node: &Node, room: [f32; 2], k: &Kit) -> El {
+    let most = (room[1] - MIN_LIST).max(MIN_DETAILS);
+    let sizes = app.graph.sizes;
+    let height = sizes.height.unwrap_or(room[1] * 0.55);
+    let height = height.clamp(MIN_DETAILS, most);
     let button = |label: &str, key: &'static str, act: fn(&mut App, String, &mut Tx)| {
         let id = node.id.clone();
         Button::new(label)
@@ -443,62 +542,223 @@ fn details(app: &App, node: &Node, height: f32, k: &Kit) -> El {
     let message = known
         .as_ref()
         .map_or(&node.title, |details| &details.message);
-    let mut body = col().w_full().py(10.0).child(
+    let mut about_it = col().w_full().py(8.0).gap(8.0).px(12.0).child(
         text(message.clone())
             .font(k.ty.small)
             .color(k.c.text_base)
             .wrap()
-            .selectable(true)
-            .px(12.0)
-            .pb(8.0),
+            .selectable(true),
     );
     if !node.refs.is_empty() {
         let all = node.refs.iter().map(|name| label(about(name, k), k));
         let names = row().key("commit-names").w_full().flex_wrap().gap(6.0);
-        body = body.child(names.px(12.0).pb(8.0).children(all));
+        about_it = about_it.child(names.children(all));
     }
-    let files = known.iter().flat_map(|details| &details.files);
-    for file in files {
-        let (letter, ink) = git::badge(file.state, k);
-        let name = file.path.rsplit('/').next().unwrap_or_default();
-        let (own, commit) = (file.clone(), node.clone());
-        body = body.child(
-            row()
-                .key(format!("touched-{}", file.path))
-                .role("button")
-                .label(file.path.clone())
-                .w_full()
-                .h(24.0)
-                .px(12.0)
-                .gap(8.0)
-                .center_y()
-                .hover(k.c.hover)
-                .on_press(move |app: &mut App, tx: &mut Tx| app.open_touched(&commit, &own, tx))
-                .child(text(letter).font(k.ty.small_medium).color(ink).w(12.0))
-                .child(rune::icon(file_icon(name), 14.0))
-                .child(
-                    text(file.path.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_base)
-                        .truncate(),
-                ),
-        );
-    }
-    let body = col()
-        .key("commit-body")
+    // A long message leaves room for the changes.
+    let about_it = col()
+        .key("commit-message-text")
         .w_full()
-        .h(height - 31.0)
+        .max_h(height * 0.35)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })
-        .child(body);
+        .chain_scroll_offset(app.scrolls.keep(id, "commit-message-text"))
+        .child(about_it);
+    let widest = (room[0] - MIN_DIFF).max(MIN_FILES);
+    let width = sizes.files.unwrap_or(room[0] * 0.28);
+    let width = width.clamp(MIN_FILES, widest);
+    let line = || el().fill(k.c.border_base).a11y_hidden();
+    let changes = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .child(k.scroll_bar(about_it))
+        .child(line().w_full().h(1.0))
+        .child(changes(app, id, node, k));
+    let resize = el()
+        .key("commit-resize")
+        .pin(Some(0.0), Some(-3.0), Some(0.0), None)
+        .h(7.0)
+        .cursor(Cursor::ResizeRow)
+        .on_drag(move |app: &mut App, drag: &mut Drag, _| match drag.phase {
+            Phase::Down => drag.data = height,
+            Phase::Move => {
+                let height = (drag.data - drag.dy).clamp(MIN_DETAILS, most);
+                app.graph.sizes.height = Some(height);
+            }
+            Phase::Up => app.keep_sizes(),
+        });
+    let resize_files = el()
+        .key("commit-files-resize")
+        .pin(None, Some(0.0), Some(width - 3.0), Some(0.0))
+        .w(7.0)
+        .cursor(Cursor::ResizeColumn)
+        .on_drag(move |app: &mut App, drag: &mut Drag, _| match drag.phase {
+            Phase::Down => drag.data = width,
+            Phase::Move => {
+                let width = (drag.data - drag.dx).clamp(MIN_FILES, widest);
+                app.graph.sizes.files = Some(width);
+            }
+            Phase::Up => app.keep_sizes(),
+        });
+    let body = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(changes)
+        .child(line().w(1.0).h_full())
+        .child(files(app, id, width, k))
+        .child(resize_files);
     col()
         .key("commit-details")
         .w_full()
         .h(height)
-        .child(el().w_full().h(1.0).fill(k.c.border_base))
+        .child(line().w_full().h(1.0))
         .child(header)
-        .child(k.scroll_bar(body))
+        .child(body)
+        .child(resize)
+}
+
+/// What the commit has changed in all files, one after the other.
+fn changes(app: &App, id: DocId, node: &Node, k: &Kit) -> El {
+    let note = match app.graph.diff_known {
+        None => "Loading…",
+        Some(_) if app.graph.diff.files().is_empty() => "No file has changed",
+        Some(_) => "",
+    };
+    let area = col().w_full().grow(1.0).min_h(0.0);
+    if !note.is_empty() {
+        let note = text(note).font(k.ty.small).color(k.c.text_faint);
+        return area.center().child(note);
+    }
+    let kit = k.clone();
+    let key = format!("commit-diff-{}", node.id);
+    let keep = app.scrolls.keep(id, format!("{key}{SCROLL}"));
+    let view = DiffView::new(
+        |app: &App| &app.graph.diff,
+        |app: &mut App| &mut app.graph.diff,
+    )
+    .key(key)
+    .scroll_bar(true)
+    .on_scroll_offset(keep)
+    .header_actions(move |app: &App, at| {
+        let path = app.graph.diff.files()[at].path().to_owned();
+        let open = IconButton::new(&scm::OPEN)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label("Open Changes in a Tab")
+            .on_press(move |app: &mut App, tx: &mut Tx| app.open_shown(&path, tx))
+            .build(&kit)
+            .key(format!("commit-open-{at}"));
+        // The view gives what is here a key of its own.
+        row().child(open)
+    });
+    area.child(view.build(app, k))
+}
+
+/// A click on a file shows its changes, and a double click opens them in a tab.
+fn files(app: &App, id: DocId, width: f32, k: &Kit) -> El {
+    let small = |label: String| text(label).font(k.ty.small);
+    let counted = |[added, deleted]: [usize; 2]| {
+        let part = |sign, count: usize, ink| {
+            (count > 0).then(|| small(format!("{sign}{count}")).color(ink).nowrap())
+        };
+        [
+            part("+", added, k.c.success.fg),
+            part("−", deleted, k.c.danger.fg),
+        ]
+        .into_iter()
+        .flatten()
+    };
+    let known = app.graph.details.iter().flat_map(|details| &details.files);
+    let counts = &app.graph.counts;
+    let shown = app.graph.diff.files().iter().zip(counts);
+    let shown: HashMap<_, _> = shown.map(|(file, count)| (file.path(), *count)).collect();
+    let all = counts.iter().fold([0, 0], |[a, b], [c, d]| [a + c, b + d]);
+    let count = known.clone().count();
+    let title = match count {
+        1 => "1 file".to_owned(),
+        count => format!("{count} files"),
+    };
+    let rows = known.map(|file| {
+        let (letter, ink) = git::badge(file.state, k);
+        let (folder, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
+        let (path, own) = (file.path.clone(), file.path.clone());
+        let full = match &file.from {
+            Some(from) => format!("{from} → {}", file.path),
+            None => file.path.clone(),
+        };
+        let count = shown.get(file.path.as_str()).copied().unwrap_or_default();
+        row()
+            .key(format!("touched-{}", file.path))
+            .role("button")
+            .label(full.clone())
+            .w_full()
+            .h(FILE_ROW)
+            .shrink_by(0.0)
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .hover(k.c.hover)
+            .on_press(move |app: &mut App, tx: &mut Tx| app.show_touched(&path, tx))
+            .on_double_press(move |app: &mut App, tx: &mut Tx| app.open_shown(&own, tx))
+            .child(text(letter).font(k.ty.small_medium).color(ink).w(12.0))
+            .child(rune::icon(file_icon(name), 14.0))
+            .child(
+                small(name.to_owned())
+                    .color(k.c.text_base)
+                    .truncate()
+                    .min_w(0.0)
+                    .help(full),
+            )
+            .child(
+                small(folder.to_owned())
+                    .color(k.c.text_faint)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .children(counted(count))
+    });
+    let part = (app.graph.diff_known == Some(false)).then(|| {
+        let note = "The commit is large, so only the changes of the first files are shown";
+        small(note.into())
+            .color(k.c.warning.fg)
+            .wrap()
+            .px(10.0)
+            .pb(6.0)
+    });
+    let list = col()
+        .key("commit-files")
+        .w_full()
+        .h_full()
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .chain_scroll_offset(app.scrolls.keep(id, "commit-files"))
+        .children(part)
+        .children(rows);
+    col()
+        .w(width)
+        .shrink_by(0.0)
+        .h_full()
+        .child(
+            row()
+                .w_full()
+                .h(FILE_ROW)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .child(small(title).color(k.c.text_muted).grow(1.0))
+                .children(counted(all)),
+        )
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(k.scroll_bar(list)),
+        )
 }
 
 #[cfg(test)]

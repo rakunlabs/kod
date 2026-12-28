@@ -28,6 +28,7 @@ mod places;
 mod rebase;
 mod runs;
 mod scm;
+mod scrolls;
 mod settings;
 mod status;
 mod tabs;

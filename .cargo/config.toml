@@ -1,6 +1,8 @@
 # Without crt-static, kod.exe needs the Visual C++ runtime, which not every Windows has.
 # 4099 is a warning for each file of that runtime about its missing debug info.
+# The linker of Microsoft can't read Ghostty's library. This one comes with Rust.
 [target.'cfg(all(windows, target_env = "msvc"))']
+linker = "rust-lld"
 rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/ignore:4099"]
 
 [env]

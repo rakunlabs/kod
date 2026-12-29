@@ -44,6 +44,8 @@ const EDITOR_HEIGHT: f32 = 120.0;
 const WHEEL_LINES: f32 = 3.0;
 /// How long a command gets before the files and git are looked at again.
 const COMMAND_TIME: Duration = Duration::from_millis(700);
+/// The longest time between two such looks while a command goes on printing.
+const MAX_COMMAND_TIME: Duration = Duration::from_secs(10);
 
 /// How long the window reads output before it draws again.
 const READ_TIME: Duration = Duration::from_millis(6);
@@ -306,6 +308,11 @@ pub struct Terminals {
     /// The pixels in a point, with the zoom. `None` until the panel is first drawn.
     scale: Cell<Option<f32>>,
     wheel: f32,
+    /// After which time to look at the files when a command prints more. `None` while the user
+    /// types the next one.
+    look_after: Option<Duration>,
+    /// Whether a look at them is coming.
+    look_due: bool,
     /// What an input method is composing.
     composing: String,
     palette: Cell<Option<Palette>>,
@@ -491,16 +498,35 @@ impl App {
         if let Some(text) = screen.copied() {
             tx.copy(text);
         }
+        let waits = screen.waits();
+        self.look_at_files_soon();
         // The window draws in between.
         let again = if more {
             Some(Duration::from_millis(1))
         } else {
-            screen.waits().then_some(screen::HOLD)
+            waits.then_some(screen::HOLD)
         };
         if let Some(delay) = again {
             let event = Event::Output;
             self.spawn_after(delay, move || Message::Terminal { id, event });
         }
+    }
+
+    /// A command may have changed files. The last thing it prints is followed by a look at them,
+    /// however long it runs.
+    fn look_at_files_soon(&mut self) {
+        let Some(delay) = self.terminals.look_after else {
+            return;
+        };
+        if !std::mem::replace(&mut self.terminals.look_due, true) {
+            self.terminals.look_after = Some((delay * 2).min(MAX_COMMAND_TIME));
+            self.spawn_after(delay, || Message::CommandRan);
+        }
+    }
+
+    pub fn command_ran(&mut self) {
+        self.terminals.look_due = false;
+        self.refresh_files();
     }
 
     /// Fits the terminals to the panel and the font.
@@ -572,9 +598,8 @@ impl App {
             return false;
         }
         terminal.input(bytes);
-        if event.key == Key::Enter {
-            self.spawn_after(COMMAND_TIME, || Message::CommandRan);
-        }
+        self.terminals.look_after = (event.key == Key::Enter).then_some(COMMAND_TIME);
+        self.look_at_files_soon();
         true
     }
 

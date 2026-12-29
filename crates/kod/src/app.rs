@@ -793,7 +793,7 @@ impl App {
                 Message::Prepared { session, result } => self.prepared(session, result, tx),
                 Message::Debugger { session, event } => self.on_debugger(session, event),
                 Message::Terminal { id, event } => self.on_terminal(id, event, tx),
-                Message::CommandRan => self.refresh_files(),
+                Message::CommandRan => self.command_ran(),
                 Message::AutoSave { id, version } => self.auto_save(id, version),
                 Message::FontChecked { font, installed } => {
                     if !installed {

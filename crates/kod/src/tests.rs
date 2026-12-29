@@ -920,6 +920,11 @@ fn runs_commands_in_a_terminal() {
         },
     );
     wait(&mut rt, "the terminal", |app| app.terminals.focused);
+    // The files are looked at soon after Enter, which is too early if the shell still starts.
+    wait(&mut rt, "the prompt", |app| {
+        let terminal = app.terminals.active();
+        terminal.is_some_and(|terminal| !terminal.screen().trim().is_empty())
+    });
     type_text(&mut rt, "printf '%s-%s\\n' four two; touch made");
     press(&mut rt, Key::Enter, Mods::NONE);
     let shows = |app: &App, text: &str| {
@@ -928,6 +933,10 @@ fn runs_commands_in_a_terminal() {
     };
     wait(&mut rt, "the output", |app| shows(app, "four-two"));
     wait(&mut rt, "the new file", |app| app.files.contains("made"));
+    // This one takes longer than kod waits at first.
+    type_text(&mut rt, "sleep 1.5; touch later; echo");
+    press(&mut rt, Key::Enter, Mods::NONE);
+    wait(&mut rt, "the later file", |app| app.files.contains("later"));
 
     command(&mut rt, 'j');
     assert!(!rt.state.terminals.open);
@@ -3557,6 +3566,8 @@ fn open_files(texts: &[&str]) -> (tempfile::TempDir, Runtime<App>) {
     let all: Vec<_> = paths.iter().map(|path| path.as_path()).collect();
     let mut rt = open(&all);
     wait(&mut rt, "the files", |app| app.docs.len() == texts.len());
+    // They are read at the same time, so any of them can be first.
+    rt.state.docs.sort_by_key(|doc| doc.name());
     rt.settle_all();
     (dir, rt)
 }

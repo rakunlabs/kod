@@ -3,13 +3,16 @@
 
 mod client;
 mod snippet;
+mod sync;
 mod types;
 
-pub use client::{Client, Event, Launch, RequestId};
+pub use client::{Client, Event, Failure, Launch, RequestId};
 pub use kod_rpc::Paths;
 pub use snippet::Snippet;
+pub use sync::change;
 pub use types::{
-    Action, Capabilities, Completion, Completions, Diagnostic, Encoding, FileEdit, Location,
-    Position, Range, Resolved, Severity, Signature, Symbol, TextEdit, actions, completions,
-    hierarchy, hover_text, locations, resolved, signature, symbols, text_edits, workspace_edit,
+    Action, Capabilities, Completion, Completions, Diagnostic, Encoding, FileEdit, FoundSymbol,
+    Location, Position, Range, Resolved, Severity, Signature, Symbol, TextEdit, Token, actions,
+    completions, found_symbols, hierarchy, highlights, hover_text, locations, resolved, signature,
+    symbols, text_edits, tokens, workspace_edit,
 };

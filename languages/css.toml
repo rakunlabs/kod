@@ -7,3 +7,7 @@ root = ["package.json"]
 [[lsp]]
 command = "vscode-css-language-server"
 args = ["--stdio"]
+
+[formatter]
+command = "node_modules/.bin/prettier"
+args = ["--stdin-filepath", "${file}"]

@@ -20,7 +20,7 @@
 # Edit as in most editors ("standard"), or with the modes of "vim" or "helix".
 # keys = "standard"
 
-# Draw signs such as -> and != as one. Files over 48 KB are always drawn without this, as it is slow.
+# Draw signs such as -> and != as one. Files over 512 KB are always drawn without this, as it is slower.
 # ligatures = true
 
 # The font of the terminal. An empty one is the same as "font". Symbols that it doesn't have come
@@ -61,11 +61,15 @@
 # replaces it. Changing the file or double clicking its tab keeps it.
 # temporary_tabs = true
 
+# Open the tabs again that were open when you last closed the folder. Text that was not saved
+# because kod or the system stopped comes back in any case.
+# restore_tabs = true
+
 # Save files by themselves: "off", "delay" for a second after you stop typing,
 # or "focus" when you go to another window.
 # auto_save = "off"
 
-# Format a file with its language server when you save it. Files that save by themselves
+# Format a file with its formatter or language server when you save it. Files that save by themselves
 # are not formatted.
 # format_on_save = false
 

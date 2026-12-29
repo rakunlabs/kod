@@ -6,6 +6,8 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
+
 use crate::wsl;
 
 /// Files larger than this are not opened.
@@ -14,7 +16,7 @@ pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const BOM: &str = "\u{feff}";
 
 /// What the text on screen leaves out of the file, restored on save.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Format {
     /// Every line ends in `\r\n`. A file with mixed endings keeps its `\r`s in the text.
     pub crlf: bool,
@@ -22,8 +24,9 @@ pub struct Format {
 }
 
 /// Identifies a version of a file on disk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Stamp {
+    #[serde(with = "since_epoch")]
     modified: Option<SystemTime>,
     len: u64,
 }
@@ -34,6 +37,23 @@ impl Stamp {
             modified: meta.modified().ok(),
             len: meta.len(),
         }
+    }
+}
+
+/// serde fails for a time before 1970. Such a file only looks changed here.
+mod since_epoch {
+    use std::time::{Duration, SystemTime};
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(time: &Option<SystemTime>, to: S) -> Result<S::Ok, S::Error> {
+        let since = time.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
+        since.serialize(to)
+    }
+
+    pub fn deserialize<'a, D: Deserializer<'a>>(from: D) -> Result<Option<SystemTime>, D::Error> {
+        let since = Option::<Duration>::deserialize(from)?;
+        Ok(since.and_then(|since| SystemTime::UNIX_EPOCH.checked_add(since)))
     }
 }
 

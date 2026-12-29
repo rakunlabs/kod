@@ -7,7 +7,7 @@ use kod_lang::{IndentStyle, Language};
 use kod_lsp::Severity;
 use rune::{
     Align, CloseResponse, Color, Cx, El, Keybind, LineFill, MultiCaretClick, PointerButton,
-    ScrollSpec, Side, Span, TextDecoration, TextHighlight, Tx, col, el, icon, row, text,
+    ScrollSpec, Side, Span, TextDecoration, TextHighlight, TextStyle, Tx, col, el, icon, row, text,
 };
 use rune_kit::code_editor::IndentStyle as EditorIndent;
 use rune_kit::code_editor::{GutterEvent, GutterLineFill, GutterPhase};
@@ -15,8 +15,8 @@ use rune_kit::shell::{SplitView, TabItem, TabOrientation, TabOverflow, TabStrip}
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, ControlSize, Dialog, FileNode, HoverCard, IconButton,
-    IconButtonVariant, Kit, Markdown, Menubar, Placement, PopupItem, PopupList, TextInput,
-    TooltipAppearance, TooltipStyle, Tree, TreeItem, file_icon, root,
+    IconButtonVariant, Kit, Markdown, MarkdownStyle, Menubar, Placement, PopupItem, PopupList,
+    TextInput, TooltipAppearance, TooltipStyle, Tree, TreeItem, file_icon, root,
 };
 
 use crate::app::{App, CARET_KEY, Doc, Prompt, START_KEY, editor_key};
@@ -31,7 +31,7 @@ use crate::git;
 use crate::guides;
 use crate::lint;
 use crate::long;
-use crate::lsp::{Show, What};
+use crate::lsp::{Origin, Show, What};
 use crate::menu;
 use crate::minimap;
 use crate::modes;
@@ -59,6 +59,10 @@ const TRASH: &str = if cfg!(windows) {
     "trash"
 };
 const CARD_HEIGHT: f32 = 320.0;
+const CARD_WIDTH: f32 = 600.0;
+const CARD_MIN_WIDTH: f32 = 160.0;
+/// What a card has at the sides of its text.
+const CARD_SPACE: f32 = 44.0;
 /// The parameters must not hide much of the text above.
 const CALL_HEIGHT: f32 = 120.0;
 const PICKER_HEIGHT: f32 = 420.0;
@@ -488,7 +492,9 @@ fn editor(
         })
         .auto_close_pairs(true)
         .reveal_caret_on_focus(false)
+        .text_highlights(word_highlights(app, doc, k))
         .text_highlights(find_highlights(app, k))
+        .spans(syntax.spans(doc.words.colors(), 0))
         .text_highlights(stop_highlights(doc, k))
         .text_highlight(TextHighlight::caret(doc.edit.focus, Color::TRANSPARENT).key(CARET_KEY))
         .text_highlight(TextHighlight::caret(doc.edit.range().0, Color::TRANSPARENT).key(START_KEY))
@@ -560,14 +566,8 @@ fn editor(
                 true
             });
     }
-    // It would lay out also what is hidden.
-    let mut editor = if doc.hides() {
-        let mut editor = editor.build(&look);
-        long::watch(&mut editor, doc);
-        editor
-    } else {
-        editor.layout_handle(&doc.layout).build(&look)
-    };
+    let mut editor = editor.build(&look);
+    long::watch(&mut editor, doc);
     let scroll = minimap::scrolled(doc, cx);
     guides::draw(&mut editor, app, doc, scroll, height, k);
     let stuck = guides::stuck(app, doc, scroll, height, &syntax, cx, k);
@@ -577,9 +577,9 @@ fn editor(
         // So that the caret doesn't go under these lines.
         viewport.set_scroll_padding_sides([*height, 0.0, 0.0, 0.0]);
     }
-    completion_menu(app, doc, k, layer);
-    call_card(app, doc, k, layer);
-    hover_card(app, doc, k, layer);
+    completion_menu(app, doc, syntax, k, layer);
+    call_card(app, doc, syntax, k, layer);
+    hover_card(app, doc, syntax, k, layer);
     let mut code = col()
         .h_full()
         .grow(1.0)
@@ -658,7 +658,7 @@ fn byte_rect(app: &App, doc: &Doc, byte: usize) -> Option<[f32; 4]> {
     Some([left + x, top + y, 1.0, style.line_height])
 }
 
-fn completion_menu(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
+fn completion_menu(app: &App, doc: &Doc, syntax: SyntaxTheme, k: &Kit, layer: &mut Vec<El>) {
     let Some(menu) = app.lsp.menu.as_ref().filter(|menu| menu.doc == doc.id) else {
         return;
     };
@@ -701,17 +701,14 @@ fn completion_menu(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
         return;
     };
     let detail = more.detail.as_ref().or(item.more.detail.as_ref());
-    let doc = more.doc.as_ref().or(item.more.doc.as_ref());
-    if doc.is_none() {
+    let Some(about) = more.doc.as_ref().or(item.more.doc.as_ref()) else {
         return;
-    }
+    };
     let mut body = col().w_full().gap(8.0).padding(10.0);
     if let Some(detail) = detail {
         body = body.child(text(detail.clone()).font(k.ty.mono).wrap());
     }
-    if let Some(doc) = doc {
-        body = body.child(Markdown::new(doc.clone()).build(k).key("item-text"));
-    }
+    body = body.child(card_text(about, doc, syntax, k).key("item-text"));
     HoverCard::new("completion-doc")
         .placement(Placement::RightStart)
         .anchor_key("completions-content")
@@ -751,8 +748,57 @@ fn scrolled(key: &str, height: f32, body: El) -> El {
         .child(body)
 }
 
+/// What a language server says about something, as Markdown. Its code looks like that in the editor.
+fn card_text(about: &str, doc: &Doc, syntax: SyntaxTheme, k: &Kit) -> El {
+    let id = doc.id;
+    let mut style = MarkdownStyle::from_kit(k)
+        .body_font(k.ty.body)
+        .code_block(Color::TRANSPARENT, Color::TRANSPARENT)
+        .code_block_padding(0.0, 0.0)
+        .code_block_radius(0.0)
+        .code_margin(4.0, 8.0)
+        .paragraph_margin(0.0, 8.0)
+        .list(18.0, 2.0)
+        .syntax_theme(syntax);
+    for level in 1..=6 {
+        let font = TextStyle {
+            weight: 600.0,
+            ..k.ty.body
+        };
+        style = style
+            .heading_font(level, font)
+            .heading_margin(level, 10.0, 4.0);
+    }
+    // Lines between the parts would get a lot of space in Markdown. One in code is not such a line.
+    let mut parts = vec![String::new()];
+    for part in about.split("\n\n---\n") {
+        let last = parts.last_mut().expect("there is always a part");
+        if last.is_empty() {
+            last.push_str(part);
+        } else if last.matches("```").count() % 2 == 1 {
+            last.push_str("\n\n---\n");
+            last.push_str(part);
+        } else {
+            parts.push(part.to_owned());
+        }
+    }
+    let mut body = col().w_full().gap(8.0);
+    for (index, part) in parts.into_iter().enumerate() {
+        if index > 0 {
+            body = body.child(el().w_full().h(1.0).fill(k.c.border_muted));
+        }
+        let part = Markdown::new(part)
+            .style(style.clone())
+            .wrap_code(true)
+            .on_link_tx(move |app: &mut App, link, tx| app.open_link(id, link, tx))
+            .build(k);
+        body = body.child(part.key(format!("part-{index}")));
+    }
+    body
+}
+
 /// The parameters of the call at the caret, above it.
-fn call_card(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
+fn call_card(app: &App, doc: &Doc, syntax: SyntaxTheme, k: &Kit, layer: &mut Vec<El>) {
     let Some(call) = app.lsp.call.as_ref().filter(|call| call.doc == doc.id) else {
         return;
     };
@@ -773,8 +819,8 @@ fn call_card(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
         let count = format!("{} of {}", signature.number, signature.count);
         body = body.child(text(count).font(k.ty.small).color(k.c.text_faint));
     }
-    if let Some(doc) = &signature.doc {
-        body = body.child(Markdown::new(doc.clone()).build(k).key("call-text"));
+    if let Some(about) = &signature.doc {
+        body = body.child(card_text(about, doc, syntax, k).key("call-text"));
     }
     HoverCard::new("call")
         .placement(Placement::TopStart)
@@ -794,35 +840,86 @@ fn stop_highlights(doc: &Doc, k: &Kit) -> Vec<TextHighlight> {
         .collect()
 }
 
-fn hover_card(app: &App, doc: &Doc, k: &Kit, layer: &mut Vec<El>) {
+/// The width that the longest line needs, so that short answers get a small card.
+fn card_width<'a>(messages: impl Iterator<Item = &'a str>, about: Option<&str>, k: &Kit) -> f32 {
+    let widest = |text: &str, style| {
+        let widths = text.lines().map(|line| {
+            // Longer ones wrap anyway.
+            let end = line.floor_char_boundary(200);
+            rune::text::advance(&line[..end], style)
+        });
+        widths.fold(0.0, f32::max)
+    };
+    let mut width = messages
+        .map(|message| widest(message, k.ty.body))
+        .fold(0.0, f32::max);
+    // The parts between the fences are prose and code in turn.
+    for (index, part) in about.unwrap_or_default().split("```").enumerate() {
+        let style = if index % 2 == 0 { k.ty.body } else { k.ty.mono };
+        width = width.max(widest(part, style));
+    }
+    (width.ceil() + CARD_SPACE).clamp(CARD_MIN_WIDTH, CARD_WIDTH)
+}
+
+fn hover_card(app: &App, doc: &Doc, syntax: SyntaxTheme, k: &Kit, layer: &mut Vec<El>) {
     let Some(card) = app.lsp.card.as_ref().filter(|card| card.doc == doc.id) else {
         return;
     };
     let Some(rect) = byte_rect(app, doc, card.range.start) else {
         return;
     };
-    let mut body = col().w_full().gap(8.0).padding(10.0);
-    for mark in doc.marks_at(card.range.start) {
-        let color = severity_color(mark.severity, k);
-        body = body.child(
-            text(mark.message.clone())
+    let mut problems = doc.marks_at(card.range.start).peekable();
+    let both = problems.peek().is_some() && card.text.is_some();
+    let mut body = col().w_full().gap(8.0).padding(8.0);
+    for mark in problems {
+        let source = match &mark.origin {
+            Origin::Server(_) => mark.raw["source"].as_str(),
+            Origin::Linter(command) => Some(command.as_str()),
+            Origin::Columns => None,
+        };
+        let bar = el()
+            .w(2.0)
+            .self_stretch()
+            .fill(severity_color(mark.severity, k));
+        let message = text(mark.message.clone())
+            .font(k.ty.body)
+            .color(k.c.text_base)
+            .wrap();
+        let source = source.map(|source| {
+            text(source.to_owned())
                 .font(k.ty.small)
-                .color(color)
-                .wrap(),
-        );
+                .color(k.c.text_faint)
+        });
+        let words = col().grow(1.0).min_w(0.0).gap(2.0);
+        let words = words.child(message).children(source);
+        body = body.child(row().w_full().gap(8.0).child(bar).child(words));
+    }
+    if both {
+        body = body.child(el().w_full().h(1.0).fill(k.c.border_muted));
     }
     if let Some(text) = &card.text {
-        body = body.child(Markdown::new(text.clone()).build(k).key("hover-text"));
+        body = body.child(card_text(text, doc, syntax, k).key("hover-text"));
     }
+    let messages = doc.marks_at(card.range.start).map(|mark| &*mark.message);
+    let width = card_width(messages, card.text.as_deref(), k);
     let content = scrolled("hover-content", CARD_HEIGHT, body);
     HoverCard::new("hover")
         .placement(Placement::BottomStart)
         .anchor_rect(rect)
-        .width(520.0)
+        .width(width)
         .open(true)
         .on_hover(|app: &mut App, on_card| app.hovered_card(on_card))
         .child(content)
         .build_overlay(k, layer);
+}
+
+/// The other places of the name at the caret.
+fn word_highlights(app: &App, doc: &Doc, k: &Kit) -> Vec<TextHighlight> {
+    let places = doc.words.places(&doc.edit).iter();
+    let places = places.filter(|_| app.active == Some(doc.id));
+    let marks = places
+        .map(|place| TextHighlight::new(place.clone(), k.c.text_muted.alpha(0.2)).radius(0.0));
+    marks.collect()
 }
 
 fn find_highlights(app: &App, k: &Kit) -> Vec<TextHighlight> {
@@ -855,6 +952,9 @@ fn find_highlights(app: &App, k: &Kit) -> Vec<TextHighlight> {
 fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
     let (title, placeholder) = match picker.kind {
         PickerKind::Files => ("Go to File", "File name"),
+        PickerKind::Symbols => ("Go to Symbol in File", "Name of a function or type"),
+        PickerKind::FolderSymbols => ("Go to Symbol in Folder", "Name of a function or type"),
+        PickerKind::Folders => ("Open Recent Folder", "Folder"),
         PickerKind::Commands => ("Commands", "Command"),
         PickerKind::Line => ("Go to Line", "Line, or line:column"),
         PickerKind::Search => ("Search in Folder", "Text"),
@@ -891,7 +991,13 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::Pattern { .. } => "Type a regular expression",
         PickerKind::Search if picker.query.text.is_empty() => "Type the text to find",
         PickerKind::Search if picker.mistake => "Not a valid pattern",
-        PickerKind::Search | PickerKind::Fonts | PickerKind::TerminalFonts if picker.searching => {
+        PickerKind::Search
+        | PickerKind::Fonts
+        | PickerKind::TerminalFonts
+        | PickerKind::Symbols
+        | PickerKind::FolderSymbols
+            if picker.searching =>
+        {
             "Searching…"
         }
         _ => "No matches",
@@ -925,11 +1031,18 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
 
     let choices = picker.choices.clone();
     let (kit, source) = (k.clone(), picker.source.clone());
+    let symbols: Vec<_> = match picker.kind {
+        PickerKind::Symbols => app.active_doc().map_or_else(Vec::new, |doc| {
+            let symbols = doc.symbols.all().iter();
+            symbols.map(|s| (s.name.clone(), s.at.line)).collect()
+        }),
+        _ => Vec::new(),
+    };
     let list = PopupList::<App>::new("picker-list", "")
         .label(title)
         .max_height(PICKER_HEIGHT - if replaces { 114.0 } else { 80.0 })
         .from_count(choices.len(), move |index| {
-            picker_row(index, &choices[index], &source, &kit)
+            picker_row(index, &choices[index], &source, &symbols, &kit)
         })
         .active((!picker.choices.is_empty()).then_some(picker.active))
         .empty_message(empty)
@@ -969,7 +1082,14 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-fn picker_row(index: usize, choice: &Choice, source: &Source, k: &Kit) -> PopupItem {
+/// `symbols` are the names and lines of those in the file.
+fn picker_row(
+    index: usize,
+    choice: &Choice,
+    source: &Source,
+    symbols: &[(String, u32)],
+    k: &Kit,
+) -> PopupItem {
     let id = index.to_string();
     let detail = |label: String| text(label).font(k.ty.small).color(k.c.text_faint);
     match choice {
@@ -989,6 +1109,24 @@ fn picker_row(index: usize, choice: &Choice, source: &Source, k: &Kit) -> PopupI
             let line = found.range.start.line + 1;
             let place = format!("{}:{line}", name.to_string_lossy());
             PopupItem::new(id, found.line.clone()).trailing(detail(place))
+        }
+        Choice::Symbol(at) => match symbols.get(*at) {
+            Some((name, line)) => {
+                PopupItem::new(id, name.clone()).trailing(detail((line + 1).to_string()))
+            }
+            None => PopupItem::new(id, ""),
+        },
+        Choice::FolderSymbol(at) => {
+            let Source::Symbols(list) = source else {
+                return PopupItem::new(id, "");
+            };
+            let found = &list[*at].symbol;
+            let name = found.place.path.file_name().unwrap_or_default();
+            let mut about = name.to_string_lossy().into_owned();
+            if !found.container.is_empty() {
+                about = format!("{} · {about}", found.container);
+            }
+            PopupItem::new(id, found.name.clone()).trailing(detail(about))
         }
         Choice::Commit(at) => {
             let Source::Commits(_, list) = source else {
@@ -1041,6 +1179,15 @@ fn picker_row(index: usize, choice: &Choice, source: &Source, k: &Kit) -> PopupI
             };
             PopupItem::new(id, name)
         }
+        Choice::Folder(index) => {
+            let Source::Folders(folders) = source else {
+                return PopupItem::new(id, "");
+            };
+            let folder = &folders[*index];
+            let name = folder.file_name().unwrap_or(folder.as_os_str());
+            let place = folder.parent().unwrap_or(folder).display().to_string();
+            PopupItem::new(id, name.to_string_lossy().into_owned()).trailing(detail(place))
+        }
         Choice::Match(found) => {
             let name = found.path.rsplit('/').next().unwrap_or_default();
             PopupItem::new(id, found.preview.clone())
@@ -1087,6 +1234,7 @@ fn welcome(k: &Kit) -> El {
                     .py(6.0),
             )
             .child(button(Command::OpenFolder))
+            .child(button(Command::OpenRecent))
             .child(button(Command::OpenFile))
             .child(button(Command::NewFile))
             .child(button(Command::ShowCommands)),

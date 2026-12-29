@@ -24,8 +24,8 @@ use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor,
 use kod_core::command::Command;
 use kod_core::wsl;
 use rune::{
-    Color, Cx, Drag, El, GridRow, Ime, Key, KeyEvent, Mods, Phase, Shape, Span, TextDecoration,
-    TextStyle, Tx, WheelEvent, col, el, grid, row, text,
+    Color, Cx, Drag, El, FontSmoothing, GridRow, Ime, Key, KeyEvent, Mods, Phase, Shape, Span,
+    TextDecoration, TextStyle, Tx, WheelEvent, col, el, grid, row, text,
 };
 use rune_kit::syntax::{Syntax, SyntaxTheme};
 use rune_kit::{IconButton, IconButtonVariant, Kit, glyphs};
@@ -358,6 +358,8 @@ pub struct Terminals {
     pub covered: bool,
     /// The space for the text, in points.
     area: Option<[f32; 2]>,
+    /// The pixels in a point, with the zoom. `None` until the panel is first drawn.
+    scale: Cell<Option<f32>>,
     wheel: f32,
     /// What an input method is composing.
     composing: String,
@@ -373,15 +375,22 @@ impl Terminals {
         self.open && self.maximized && self.active().is_some()
     }
 
+    fn size(&self, area: [f32; 2], style: TextStyle) -> Size {
+        size(area, style, self.scale.get().unwrap_or(1.0))
+    }
+
     pub fn active(&self) -> Option<&Terminal> {
         self.all.iter().find(|terminal| terminal.id == self.active)
     }
 }
 
-fn size(area: [f32; 2], style: TextStyle) -> Size {
+/// `scale` is the number of pixels in a point.
+fn size(area: [f32; 2], style: TextStyle, scale: f32) -> Size {
+    // Text is only sharp if every cell starts at a whole pixel.
+    let whole = |length: f32| (length * scale).round().max(1.0) / scale;
     let cell = [
-        rune::text::advance("0", style).max(1.0),
-        style.line_height.max(1.0),
+        whole(rune::text::advance("0", style)),
+        whole(style.line_height),
     ];
     let fit = |space: f32, cell: f32| (space / cell).floor().clamp(1.0, 1000.0) as usize;
     Size {
@@ -477,7 +486,7 @@ impl App {
             Listener(Box::new(send))
         };
         let area = self.terminals.area.unwrap_or([800.0, 240.0]);
-        let size = size(area, self.config.terminal);
+        let size = self.terminals.size(area, self.config.terminal);
         let term = Term::new(term::Config::default(), &size, listener());
         let term = Arc::new(FairMutex::new(term));
         let pty = tty::new(&options(folder), size.window(), 0)?;
@@ -550,7 +559,7 @@ impl App {
     /// Fits the terminals to the panel and the font.
     pub fn sync_terminals(&mut self) {
         if let Some(area) = self.terminals.area {
-            let size = size(area, self.config.terminal);
+            let size = self.terminals.size(area, self.config.terminal);
             for terminal in &mut self.terminals.all {
                 terminal.resize(size);
             }
@@ -912,7 +921,10 @@ fn header(terminals: &Terminals, k: &Kit) -> El {
 
 fn screen(app: &App, terminal: &Terminal, syntax: &SyntaxTheme, cx: &mut Cx<App>, k: &Kit) -> El {
     let terminals = &app.terminals;
+    terminals.scale.set(Some(cx.env().scale));
+    let [width, height] = terminal.size.cell;
     let style = app.config.terminal;
+    let style = style.tracking(width - rune::text::advance("0", style));
     let palette = Palette::new(app.config.settings.terminal_colors, k, syntax);
     if terminals.style.replace(Some(style)) != Some(style) {
         terminals.fitting.borrow_mut().clear();
@@ -923,7 +935,6 @@ fn screen(app: &App, terminal: &Terminal, syntax: &SyntaxTheme, cx: &mut Cx<App>
     terminals.palette.set(Some(palette));
     let focused = terminals.focused && cx.window_focused();
 
-    let [width, height] = terminal.size.cell;
     let term = terminal.term.lock();
     let content = term.renderable_content();
     let (offset, colors, cursor) = (content.display_offset, content.colors, content.cursor);
@@ -1038,7 +1049,13 @@ fn screen(app: &App, terminal: &Terminal, syntax: &SyntaxTheme, cx: &mut Cx<App>
             .absolute(PADDING + x, y)
             .fill(k.c.layer_02)
     });
-    col()
+    let screen = if cfg!(target_os = "macos") {
+        col()
+    } else {
+        // Sharper than the default, which puts letters between pixels.
+        col().font_smoothing(FontSmoothing::Hinted)
+    };
+    screen
         .key(KEY)
         .label(terminal.title.clone())
         .w_full()
@@ -1202,6 +1219,17 @@ mod tests {
         assert_eq!(of(Key::CapsLock, Mods::NONE), None);
         let up = encode(&Key::Up, Mods::NONE, TermMode::APP_CURSOR);
         assert_eq!(up.unwrap(), b"\x1bOA");
+    }
+
+    #[test]
+    fn cells_are_whole_pixels() {
+        let style = TextStyle::new(13.0, 400.0).mono().lh(16.0);
+        for scale in [1.0, 1.1, 1.25, 1.5, 2.0] {
+            for length in size([800.0, 240.0], style, scale).cell {
+                let pixels = length * scale;
+                assert!((pixels - pixels.round()).abs() < 0.001, "{pixels}");
+            }
+        }
     }
 
     #[test]

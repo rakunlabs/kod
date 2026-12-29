@@ -25,6 +25,15 @@ pub struct Launch {
     pub settings: Value,
 }
 
+/// Why a server did not answer a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub message: String,
+    /// The server has learned something in the meantime, so the same question can have an answer
+    /// now.
+    pub outdated: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Ready(Capabilities),
@@ -35,10 +44,12 @@ pub enum Event {
     /// The answer to [`Client::request`].
     Response {
         id: RequestId,
-        result: Result<Value, String>,
+        result: Result<Value, Failure>,
     },
     /// The server wants to change files. This is what [`crate::workspace_edit`] reads.
     Edit(Value),
+    /// The server knows more about the open files now, such as after it has read the project.
+    Refresh,
     /// The server could not start or stopped by itself. Nothing follows.
     Stopped {
         reason: String,
@@ -210,6 +221,8 @@ fn initialize(launch: &Launch, paths: &Paths) -> Value {
                 "workspaceFolders": true,
                 "applyEdit": true,
                 "workspaceEdit": { "documentChanges": true },
+                "semanticTokens": { "refreshSupport": true },
+                "symbol": {},
             },
             "textDocument": {
                 "synchronization": { "didSave": true },
@@ -224,6 +237,20 @@ fn initialize(launch: &Launch, paths: &Paths) -> Value {
                 "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                 "rename": {},
                 "formatting": {},
+                "rangeFormatting": {},
+                "documentHighlight": {},
+                "semanticTokens": {
+                    "requests": { "full": true },
+                    "formats": ["relative"],
+                    "tokenTypes": [
+                        "type", "class", "enum", "interface", "struct", "typeParameter",
+                        "parameter", "variable", "property", "enumMember", "function", "method",
+                        "macro", "decorator",
+                    ],
+                    "tokenModifiers": [],
+                    // The colors of the editor are still there.
+                    "augmentsSyntaxTokens": true,
+                },
                 "codeAction": {
                     "isPreferredSupport": true,
                     "disabledSupport": true,
@@ -297,6 +324,10 @@ fn receive(
                     on_event(Event::Edit(message["params"]["edit"].clone()));
                     json!({ "result": { "applied": true } })
                 }
+                "workspace/semanticTokens/refresh" => {
+                    on_event(Event::Refresh);
+                    json!({ "result": null })
+                }
                 "client/registerCapability"
                 | "client/unregisterCapability"
                 | "window/workDoneProgress/create" => {
@@ -314,10 +345,14 @@ fn receive(
             let Some(id) = id.as_i64() else { return };
             let result = match &message["error"] {
                 Value::Null => Ok(message["result"].clone()),
-                error => Err(error["message"]
-                    .as_str()
-                    .unwrap_or("unknown error")
-                    .to_owned()),
+                error => Err(Failure {
+                    message: error["message"]
+                        .as_str()
+                        .unwrap_or("unknown error")
+                        .to_owned(),
+                    // The content was modified, or the server cancelled the request.
+                    outdated: matches!(error["code"].as_i64(), Some(-32801 | -32802)),
+                }),
             };
             if id != INITIALIZE {
                 return on_event(Event::Response { id, result });

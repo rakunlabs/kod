@@ -7,10 +7,7 @@ root = ["Cargo.toml"]
 [[lsp]]
 command = "rust-analyzer"
 settings.rust-analyzer.check.command = "clippy"
-
-[formatter]
-command = "rustfmt"
-args = ["--edition", "2024"]
+settings.rust-analyzer.workspace.symbol.search.kind = "all_symbols"
 
 [debugger]
 command = "rust-gdb"

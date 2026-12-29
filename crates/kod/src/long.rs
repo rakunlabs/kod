@@ -26,7 +26,7 @@ pub struct LongLines {
     near: Option<(usize, usize)>,
     /// Something should be hidden now.
     hides: bool,
-    /// Where the text is in the window. Only known while something is hidden.
+    /// Where the text is in the window.
     rect: Rc<Cell<Option<[f32; 4]>>>,
 }
 
@@ -103,6 +103,7 @@ impl Doc {
     }
 
     /// Whether the editor can't be asked where things are.
+    #[cfg(test)]
     pub fn hides(&self) -> bool {
         self.edit.has_concealed()
     }
@@ -124,21 +125,21 @@ impl Doc {
 
     /// Where the text is in the window.
     pub fn text_rect(&self) -> Option<[f32; 4]> {
-        if self.hides() {
-            self.long.rect.get()
-        } else {
-            self.layout.text_rect()
-        }
+        self.long.rect.get()
     }
 
     /// Where a byte is in the text, in points.
     pub fn position(&self, byte: usize, style: TextStyle) -> Option<[f32; 2]> {
-        if !self.hides() {
-            return self.layout.position_for_byte(byte);
-        }
-        // All characters are taken to be as wide as this one.
-        let width = rune::text::advance("0", style);
         let line = self.line_at(byte);
+        let y = line as f32 * style.line_height;
+        let range = self.line(line);
+        if range.len() <= MAX_LINE {
+            let end = self.edit.text.floor_char_boundary(byte.min(range.end));
+            let before = &self.edit.text[range.start..end.max(range.start)];
+            return Some([width(before, style), y]);
+        }
+        // Measuring it takes too long, so all characters are taken to be as wide as this one.
+        let width = rune::text::advance("0", style);
         let drawn = self.drawn(self.line(line));
         // A mark of a linter can be inside of a character after an edit.
         let end = byte.clamp(drawn.start, drawn.end);
@@ -147,11 +148,23 @@ impl Doc {
             '\t' => (at / TAB + 1) * TAB,
             _ => at + 1,
         });
-        Some([columns as f32 * width, line as f32 * style.line_height])
+        Some([columns as f32 * width, y])
     }
 }
 
-/// Finds out where the text is, which the editor only does when it lays out all of it.
+/// The width of the start of a line.
+fn width(text: &str, style: TextStyle) -> f32 {
+    let tab = rune::text::advance("0", style) * TAB as f32;
+    let mut parts = text.split('\t');
+    let first = parts.next().unwrap_or_default();
+    parts.fold(rune::text::advance(first, style), |at, part| {
+        // A little is lost in the sum, which must not lead to the tab before.
+        ((at + 0.01) / tab).floor() * tab + tab + rune::text::advance(part, style)
+    })
+}
+
+/// Finds out where the text is. The editor can tell too, but lays out all of the text again for
+/// that after each change.
 pub fn watch(editor: &mut El, doc: &Doc) {
     let rect = Rc::clone(&doc.long.rect);
     let text = find(editor, "code-pane").and_then(|pane| pane.children.last_mut());

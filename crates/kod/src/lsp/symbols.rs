@@ -1,10 +1,17 @@
-//! The functions, types and the like in a file, for the path above the text.
+//! The functions, types and the like in a file, for the path above the text, and searching them.
 
-use kod_lsp::{Encoding, Position, Symbol};
+use kod_lsp::{Encoding, FoundSymbol, Position, Symbol};
+use rune::Tx;
 use serde_json::{Value, json};
 
-use super::{Doc, Purpose};
-use crate::app::{App, DocId};
+use super::{Doc, Purpose, ServerId, Words};
+use crate::app::{App, DocId, Place};
+use crate::picker::{Choice, PickerKind, Source};
+
+pub struct FolderSymbol {
+    pub symbol: FoundSymbol,
+    encoding: Encoding,
+}
 
 #[derive(Default)]
 pub struct Symbols {
@@ -15,6 +22,14 @@ pub struct Symbols {
 }
 
 impl Symbols {
+    pub fn ask_again(&mut self) {
+        self.asked = None;
+    }
+
+    pub fn all(&self) -> &[Symbol] {
+        &self.all
+    }
+
     /// What is around a byte, from the outside in.
     pub fn around(&self, text: &str, byte: usize) -> Vec<&Symbol> {
         if self.all.is_empty() {
@@ -34,7 +49,7 @@ impl App {
     pub fn sync_symbols(&mut self) {
         let Some(doc) = self
             .active_doc()
-            .filter(|_| self.config.settings.breadcrumbs)
+            .filter(|_| self.config.settings.breadcrumbs || self.is_picking(PickerKind::Symbols))
         else {
             return;
         };
@@ -64,11 +79,108 @@ impl App {
             doc.symbols.all = kod_lsp::symbols(result);
             doc.symbols.encoding = encoding;
         }
+        if self.active == Some(id) && self.is_picking(PickerKind::Symbols) {
+            self.update_picker();
+            if let Some(picker) = &mut self.picker {
+                picker.searching = false;
+            }
+        }
+    }
+
+    fn is_picking(&self, kind: PickerKind) -> bool {
+        self.picker
+            .as_ref()
+            .is_some_and(|picker| picker.kind == kind)
+    }
+
+    /// Lists the symbols of the file or, for [`PickerKind::FolderSymbols`], of the project.
+    pub fn open_symbols(&mut self, kind: PickerKind, tx: &mut Tx) {
+        let known = self.server_can(|server| match kind {
+            PickerKind::Symbols => server.symbols,
+            _ => server.folder_symbols,
+        });
+        if !known {
+            self.notice = Some("No language server can list the symbols here".into());
+            return;
+        }
+        self.open_picker(kind, tx);
+        let known = self
+            .active_doc()
+            .is_some_and(|doc| doc.symbols.asked.is_some() && !doc.symbols.all.is_empty());
+        if let Some(picker) = &mut self.picker
+            && kind == PickerKind::Symbols
+        {
+            picker.searching = !known;
+        }
+    }
+
+    pub fn search_symbols(&mut self, query: String) {
+        let asked = self.active.is_some_and(|id| {
+            self.ask(
+                id,
+                "workspace/symbol",
+                |server| server.capabilities().is_some_and(|c| c.folder_symbols),
+                Purpose::FolderSymbols {
+                    query: query.clone(),
+                },
+                |_, _| json!({ "query": query }),
+            )
+        });
+        if let Some(picker) = &mut self.picker {
+            picker.searching = asked;
+        }
+    }
+
+    pub(super) fn folder_symbols_came(&mut self, id: ServerId, query: &str, result: &Value) {
+        let Some(server) = self.lsp.server(id) else {
+            return;
+        };
+        let encoding = server.encoding();
+        let found = kod_lsp::found_symbols(result, &server.paths);
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        if picker.kind != PickerKind::FolderSymbols || picker.query.text != query {
+            return;
+        }
+        let found = found
+            .into_iter()
+            .map(|symbol| FolderSymbol { symbol, encoding });
+        let found: Vec<_> = found.collect();
+        picker.choices = (0..found.len()).map(Choice::FolderSymbol).collect();
+        picker.source = Source::Symbols(found.into());
+        picker.active = 0;
+        picker.searching = false;
+    }
+
+    pub fn go_to_symbol(&mut self, index: usize, tx: &mut Tx) {
+        let Some(doc) = self.active_doc() else { return };
+        let Some(symbol) = doc.symbols.all.get(index) else {
+            return;
+        };
+        let (id, encoding) = (doc.id, doc.symbols.encoding);
+        let range = kod_lsp::Range {
+            start: symbol.at,
+            end: symbol.at,
+        };
+        self.remember_place();
+        self.show(id, Some(Place { range, encoding }), tx);
+    }
+
+    pub fn go_to_folder_symbol(&mut self, found: &FolderSymbol, tx: &mut Tx) {
+        let start = found.symbol.place.range.start;
+        let place = Place {
+            range: kod_lsp::Range { start, end: start },
+            encoding: found.encoding,
+        };
+        self.remember_place();
+        self.go_to(found.symbol.place.path.clone(), Some(place), tx);
     }
 }
 
 impl Doc {
     pub fn forget_symbols(&mut self) {
         self.symbols = Symbols::default();
+        self.words = Words::default();
     }
 }

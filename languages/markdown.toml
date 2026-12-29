@@ -2,3 +2,7 @@ name = "Markdown"
 extensions = ["md", "markdown"]
 highlight = "markdown"
 indent = { style = "space", width = 2 }
+
+[formatter]
+command = "node_modules/.bin/prettier"
+args = ["--stdin-filepath", "${file}"]

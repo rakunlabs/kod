@@ -49,6 +49,7 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Ctrl+W` | Close the tab |
 | `Ctrl+Tab` `Ctrl+Shift+Tab` | Next tab, previous tab |
 | `Ctrl+P` | Go to a file by name |
+| `Ctrl+R` `Ctrl+T` | Go to a function, type or the like in the file, in the folder |
 | `Ctrl+Shift+P` `F1` | Show all commands |
 | `Ctrl+F` `F3` `Shift+F3` | Find in the file, next match, previous match |
 | `Ctrl+H` (`Cmd+Alt+F` on macOS) | Find and replace |
@@ -147,12 +148,13 @@ line_author = true
 run_buttons = false
 merge_versions = false
 temporary_tabs = false
+restore_tabs = false
 auto_save = "delay"    # or "focus", "off"
 format_on_save = true
 lint = false
 ```
 
-`Choose Theme` in the View menu lists the themes and shows each one as you go through the list. With `auto_save`, kod saves a file a second after you stop typing (`"delay"`) or when you go to another window (`"focus"`). It never saves the settings file or a new file without a name by itself. `format_on_save` formats a file with its language server when you save it, but not when kod saves it by itself.
+`Choose Theme` in the View menu lists the themes and shows each one as you go through the list. With `auto_save`, kod saves a file a second after you stop typing (`"delay"`) or when you go to another window (`"focus"`). It never saves the settings file or a new file without a name by itself. `format_on_save` formats a file when you save it, but not when kod saves it by itself.
 
 The font can be one that is installed on the system. Or put its `.ttf` or `.otf` files in the `fonts` folder next to the settings file, then save the settings. The default is [OpenMono](https://openmono.com), which comes with kod.
 
@@ -184,13 +186,19 @@ Macros, marks and `:set` are missing.
 
 A file you open with one click in the tree gets a temporary tab, with a slanted name. The next file replaces it. To keep it, change the file, double click it or its tab, or drag the tab. Right click a tab to close the others, those to its left or right, the saved ones or all of them, and to copy its path.
 
+When you close kod, it keeps the tabs of the folder, with their carets and where they are scrolled to, and opens them again with the folder. Without a folder or file to open, kod starts with what was open last, unless another window is open. `Open Recent Folder` in the File menu lists the folders from before. `restore_tabs` turns the tabs off.
+
+Text that is not saved is kept too, about a second after you type it, or up to ten for large files. If kod or the system stops, the text is there again the next time you open the folder. If the file has changed since, kod asks before it saves over it. Text that you choose not to save when you close kod is not kept. These copies are in the `sessions` folder next to the settings file, and only your user can read them.
+
 ### Around the text
 
 The path above the text shows the folders, the file, and the function or type the cursor is in. The lines that start what you are in stay at the top as you scroll; click one to go there. Each step of the indentation has a color, and a sign shows where lines end: `↓` for LF and `↵` for CRLF. Each of these can be turned off in the settings.
 
+Language servers also tell what a name is, and it gets the color for that. The other places of the name at the caret are marked.
+
 While you hold `Ctrl`, the name under the pointer is underlined if a click leads somewhere. When there are several places, a panel opens next to the line. `Up` and `Down` choose a place, `Enter` or a double click goes there, and `Esc` closes it. Right click the text for all of this, and for refactoring, call and type hierarchies and git.
 
-Files over 48 KB are drawn without ligatures, which would make them slow. Of a line with more than 10,000 bytes, as in minified files, only the part around the cursor is drawn. Searching, editing and saving still use all of it.
+Files over 512 KB are drawn without ligatures, which would make them slower. Of a line with more than 10,000 bytes, as in minified files, only the part around the cursor is drawn. Searching, editing and saving still use all of it.
 
 ### Run and debug tests
 
@@ -238,7 +246,7 @@ indent = { style = "tab", width = 8 }
 
 For a language that the highlighter doesn't know, `rule` sections with a regular expression and a color do the same, as in [`gomod.toml`](languages/gomod.toml).
 
-The `formatter` setting is not used yet. Tabs are always drawn four columns wide.
+Tabs are always drawn four columns wide.
 
 ### Language servers
 
@@ -257,6 +265,18 @@ Renaming changes open files in the editor, where you can undo it, and writes the
 The status bar shows the server's name. If it is yellow, the server isn't running, and pointing at it shows why. After installing a server, run `Restart Language Servers` from the command list.
 
 For files in WSL, the servers run inside WSL, so install them there.
+
+### Formatters
+
+`Format File` and `format_on_save` use the `formatter` of a language, and a language server if there is none or it is not installed. `Format Selection` always uses a server. For JavaScript, TypeScript, CSS, HTML, JSON, YAML and Markdown, the formatter is `prettier` from the project's `node_modules`. For Python, it is `ruff`. To use another, put it in the language's file:
+
+```toml
+[formatter]
+command = "stylua"
+args = ["--stdin-filepath", "${file}", "-"]
+```
+
+It gets the text as its input and has to write the new one to its output. It only runs in folders you trust.
 
 ### Linters
 
@@ -284,7 +304,7 @@ This replaces the built-in linters of that language. `linter = []` turns them of
 
 ### Trust
 
-Some servers and linters run code from the project, such as build scripts. So kod asks whether you trust a folder before it runs servers, linters, git or a terminal there. If you say no, you can still read and edit the files, and `Restricted` in the status bar lets you change your mind. Trusting a folder includes everything in it. To stop trusting one, remove it from `state.json` next to the settings file.
+Some servers and linters run code from the project, such as build scripts. So kod asks whether you trust a folder before it runs servers, formatters, linters, git or a terminal there. If you say no, you can still read and edit the files, and `Restricted` in the status bar lets you change your mind. Trusting a folder includes everything in it. To stop trusting one, remove it from `state.json` next to the settings file.
 
 ### Debugging
 

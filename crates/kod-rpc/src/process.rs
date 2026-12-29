@@ -1,6 +1,6 @@
 //! Starts programs where the files they are for are, and stops them.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -29,6 +29,17 @@ pub struct Output {
     pub errors: String,
 }
 
+impl Output {
+    fn new(output: &std::process::Output) -> Self {
+        let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
+        Self {
+            status: output.status,
+            output: text(&output.stdout),
+            errors: text(&output.stderr),
+        }
+    }
+}
+
 impl Launch {
     /// Starts the program with pipes for its input and output.
     pub fn start(&self) -> io::Result<Child> {
@@ -43,12 +54,23 @@ impl Launch {
     /// Runs the program until it ends.
     pub fn run(&self) -> io::Result<Output> {
         let output = self.command()?.stdin(Stdio::null()).output()?;
-        let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
-        Ok(Output {
-            status: output.status,
-            output: text(&output.stdout),
-            errors: text(&output.stderr),
-        })
+        Ok(Output::new(&output))
+    }
+
+    /// Runs the program until it ends, with `input` to read.
+    pub fn run_with(&self, input: String) -> io::Result<Output> {
+        let mut child = self.start()?;
+        let stdin = child.stdin.take();
+        // It may write before it has read everything.
+        let writer = thread::spawn(move || {
+            if let Some(mut stdin) = stdin {
+                // One that ends early says why in another way.
+                stdin.write_all(input.as_bytes()).ok();
+            }
+        });
+        let output = child.wait_with_output()?;
+        writer.join().ok();
+        Ok(Output::new(&output))
     }
 
     fn command(&self) -> io::Result<Command> {

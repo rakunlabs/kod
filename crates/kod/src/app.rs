@@ -41,7 +41,7 @@ use crate::lint::{Linters, Report};
 use crate::long::LongLines;
 use crate::lsp::{
     ALL_ACTIONS, Lsp, Mark, REFACTORS, Reference, SOURCE_ACTIONS, ServerId, Show, Stops, Symbols,
-    What,
+    What, Words,
 };
 use crate::minimap::Minimap;
 use crate::modes::Modes;
@@ -52,6 +52,7 @@ use crate::rebase::Rebase;
 use crate::runs::{self, Job, Runnables};
 use crate::scm::{Scm, Side};
 use crate::scrolls::Scrolls;
+use crate::sessions::{Restored, Sessions};
 use crate::settings::{Appearance, AutoSave, Config, SettingsPage};
 use crate::status::{StatusMenus, Zoom};
 use crate::tabs::ContextMenu;
@@ -132,6 +133,7 @@ pub struct Doc {
     pub outline: Outline,
     pub long: LongLines,
     pub symbols: Symbols,
+    pub words: Words,
     pub authors: Authors,
     /// The text for which a wait was started, and the last one that stayed the same during it.
     pub rest: (Option<u64>, Option<u64>),
@@ -450,6 +452,17 @@ pub enum Message {
         id: DocId,
         formatting: u64,
     },
+    /// The answer of a formatter that is not a language server. `None` when it is not installed.
+    Formatted {
+        id: DocId,
+        revision: u64,
+        result: Result<Option<String>, String>,
+    },
+    /// The tabs of a session that has ended.
+    Restored(Restored),
+    /// It is time to write the session.
+    SessionDue,
+    SessionWritten(Result<(), String>),
 }
 
 pub struct App {
@@ -474,6 +487,7 @@ pub struct App {
     pub zoom: Zoom,
     /// What is kept for the next start.
     pub state_file: Option<PathBuf>,
+    pub sessions: Sessions,
     pub trust: Trust,
     pub terminals: Terminals,
     pub debug: Debug,
@@ -547,6 +561,7 @@ impl App {
             status_menus: StatusMenus::default(),
             zoom: Zoom::default(),
             state_file: None,
+            sessions: Sessions::default(),
             trust: Trust::default(),
             terminals: Terminals::default(),
             debug: Debug::default(),
@@ -588,13 +603,17 @@ impl App {
     pub fn start(&mut self, waker: Waker) {
         self.pictures = Some(Rc::new(Pictures::new(waker.clone())));
         self.waker = Some(waker);
-        for path in std::mem::take(&mut self.startup) {
+        let paths = std::mem::take(&mut self.startup);
+        let mut files = Vec::new();
+        for path in &paths {
             if path.is_dir() {
-                self.open_folder(path);
+                self.open_folder(path.clone());
             } else {
-                self.open_file(path, None);
+                self.open_file(path.clone(), None);
+                files.push(path);
             }
         }
+        self.restore_start(!files.is_empty());
     }
 
     pub fn doc(&self, id: DocId) -> Option<&Doc> {
@@ -746,6 +765,14 @@ impl App {
                     written,
                     error,
                 } => self.files_changed(server, written, error),
+                Message::Formatted {
+                    id,
+                    revision,
+                    result,
+                } => self.formatter_done(id, revision, result),
+                Message::Restored(found) => self.restored(found, tx),
+                Message::SessionDue => self.write_session(),
+                Message::SessionWritten(result) => self.session_written(result),
                 Message::FormatTimedOut { id, formatting } => {
                     let doc = self.doc(id);
                     if doc.is_some_and(|doc| doc.formatting == Some(formatting)) {
@@ -762,6 +789,7 @@ impl App {
         changed |= self.sync_trust();
         self.sync_servers();
         self.sync_symbols();
+        self.sync_words();
         self.sync_link(tx);
         self.sync_graph(tx);
         self.sync_authors();
@@ -779,6 +807,7 @@ impl App {
         changed |= self.sync_job(tx);
         changed |= self.sync_changes();
         self.schedule_auto_save();
+        self.sync_session();
         changed
     }
 
@@ -880,7 +909,10 @@ impl App {
             TrustFolder => self.restricted().is_some(),
             TogglePreview => self.active_doc().is_some_and(viewer::has_preview),
             Rename => self.server_can(|server| server.rename),
-            Format => self.server_can(|server| server.formatting),
+            Format => self.can_format(),
+            FormatSelection => self.server_can(|server| server.range_formatting),
+            GoToSymbol => self.server_can(|server| server.symbols),
+            GoToFolderSymbol => self.server_can(|server| server.folder_symbols),
             FixProblem | Refactor | SourceAction => self.server_can(|server| server.actions),
             OlderChange => self.can_step_change(true),
             NewerChange => self.can_step_change(false),
@@ -938,11 +970,12 @@ impl App {
             Command::OpenFolder => {
                 let options = self.dialog("Open Folder");
                 tx.open_folder(options, |app: &mut App, answer, _| match answer {
-                    Ok(Some(path)) => app.open_folder(path),
+                    Ok(Some(path)) => app.enter_folder(path),
                     Ok(None) => {}
                     Err(e) => app.notice = Some(format!("Could not show the file dialog: {e}")),
                 });
             }
+            Command::OpenRecent => self.open_recent(tx),
             Command::Save => {
                 if let Some(id) = self.active {
                     self.save(id, tx);
@@ -1024,6 +1057,9 @@ impl App {
                 }
             }
             Command::Format => self.format(),
+            Command::FormatSelection => self.format_selection(),
+            Command::GoToSymbol => self.open_symbols(PickerKind::Symbols, tx),
+            Command::GoToFolderSymbol => self.open_symbols(PickerKind::FolderSymbols, tx),
             Command::Rename => self.start_rename(tx),
             Command::FixProblem => self.find_actions(ALL_ACTIONS),
             Command::Refactor => self.find_actions(REFACTORS),
@@ -1137,6 +1173,7 @@ impl App {
     pub fn open_folder(&mut self, root: PathBuf) {
         self.files = TreeModel::new().multi_select(true);
         self.paths.clear();
+        self.remember_folder(&root);
         self.root = Some(root);
         self.git.files = Rc::default();
         self.git.head.clear();
@@ -1245,7 +1282,7 @@ impl App {
     }
 
     /// Looks for a file's project. It reads the disk, so it is for background work.
-    fn find_project(&self, path: &Path) -> impl FnOnce() -> PathBuf + Send + 'static {
+    pub fn find_project(&self, path: &Path) -> impl FnOnce() -> PathBuf + Send + 'static {
         let markers = self
             .language_for(Some(path))
             .map(|language| language.root)
@@ -1288,7 +1325,7 @@ impl App {
         }
     }
 
-    fn add_doc(
+    pub fn add_doc(
         &mut self,
         path: Option<PathBuf>,
         project: Option<PathBuf>,
@@ -1335,6 +1372,7 @@ impl App {
             outline: Outline::default(),
             long: LongLines::default(),
             symbols: Symbols::default(),
+            words: Words::default(),
             authors: Authors::default(),
             rest: (None, None),
             runs: Runnables::default(),
@@ -1906,6 +1944,9 @@ impl App {
             return false;
         }
         self.quitting = self.docs.iter().any(|doc| doc.saving);
+        if !self.quitting {
+            self.end_session();
+        }
         !self.quitting
     }
 
@@ -1935,7 +1976,10 @@ impl App {
                 self.active = Some(id);
                 self.save(id, tx);
             }
-            None => tx.quit(),
+            None => {
+                self.end_session();
+                tx.quit();
+            }
         }
     }
 
@@ -1991,7 +2035,10 @@ impl App {
                     self.remove(id, tx);
                 }
             }
-            Some(Prompt::Quit) => tx.quit(),
+            Some(Prompt::Quit) => {
+                self.end_session();
+                tx.quit();
+            }
             Some(
                 Prompt::Delete { .. }
                 | Prompt::Move

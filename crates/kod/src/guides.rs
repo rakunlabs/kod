@@ -29,7 +29,7 @@ const MAX_LINE: usize = 2000;
 /// Larger texts have no lines that stay in view.
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Larger texts are drawn without ligatures.
-const MAX_LIGATURES: usize = 48 * 1024;
+const MAX_LIGATURES: usize = 512 * 1024;
 const MAX_STUCK: usize = 5;
 
 /// Those of the extension indent-rainbow.
@@ -123,8 +123,7 @@ impl Doc {
         Some((byte.unwrap_or(line.start), x >= 0.0 && row >= 0.0))
     }
 
-    /// How to draw the text. All of it is laid out again after each change, which takes many times
-    /// longer when characters can be drawn as one.
+    /// How to draw the text. Characters that can be drawn as one take longer to lay out.
     pub fn style(&self, style: TextStyle) -> TextStyle {
         if self.edit.text.len() > MAX_LIGATURES {
             TextStyle {

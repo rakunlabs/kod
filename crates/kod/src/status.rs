@@ -15,6 +15,8 @@ use crate::app::{App, Doc, editor_key};
 use crate::debug::Breakpoints;
 use crate::view::shortcut;
 
+/// How many folders to remember.
+const RECENT: usize = 30;
 const ZOOM_MIN: u16 = 50;
 const ZOOM_MAX: u16 = 300;
 const ZOOM_STEP: u16 = 10;
@@ -114,6 +116,32 @@ impl App {
         if let Err(e) = saved {
             self.notice = Some(format!("Could not write {}: {e}", file.display()));
         }
+    }
+
+    /// The folders that were opened. The last one comes first.
+    pub fn recent_folders(&self) -> Vec<PathBuf> {
+        let state = self.state_file.as_deref().map(read_state);
+        let state = state.and_then(Result::ok).unwrap_or_default();
+        let folders = state.get("folders").and_then(Value::as_array);
+        let folders = folders.into_iter().flatten().filter_map(Value::as_str);
+        folders.map(PathBuf::from).collect()
+    }
+
+    pub fn remember_folder(&mut self, folder: &Path) {
+        // Another way to write it would lead elsewhere.
+        let Some(folder) = folder.to_str() else {
+            return;
+        };
+        let folder = Value::from(folder);
+        self.change_state("folders", |known| {
+            let mut folders = vec![folder.clone()];
+            if let Some(known) = known.as_array_mut() {
+                known.retain(|other| *other != folder);
+                folders.append(known);
+            }
+            folders.truncate(RECENT);
+            *known = folders.into();
+        });
     }
 
     pub fn set_zoom(&mut self, percent: u16) {

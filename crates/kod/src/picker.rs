@@ -16,7 +16,7 @@ use rune::{Key, KeyEvent, TextEdit, Tx};
 use crate::app::{App, Message, Place};
 use crate::find::FOLDER_REPLACE_KEY;
 use crate::history::Start;
-use crate::lsp::{Offers, Reference, What};
+use crate::lsp::{FolderSymbol, Offers, Reference, What};
 use crate::theme;
 
 const MAX_FILES: usize = 200;
@@ -27,6 +27,8 @@ const PAGE: isize = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickerKind {
     Files,
+    /// Those that were open before.
+    Folders,
     Commands,
     Line,
     Search,
@@ -35,6 +37,10 @@ pub enum PickerKind {
     Fonts,
     TerminalFonts,
     References,
+    /// The functions, types and the like of the file.
+    Symbols,
+    /// Those of the project, which a server searches.
+    FolderSymbols,
     /// The commits that changed a file.
     History,
     Branches,
@@ -63,17 +69,21 @@ pub enum Source {
     #[default]
     None,
     References(What, Rc<[Reference]>),
+    Symbols(Rc<[FolderSymbol]>),
     Commits(PathBuf, Rc<[Commit]>),
     Branches(Rc<[Branch]>),
     /// The name to replace.
     Name(Rc<str>),
     Offers(Rc<Offers>),
     Fonts(Rc<[String]>),
+    Folders(Rc<[PathBuf]>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choice {
     File(String),
+    /// An index in [`Source::Folders`].
+    Folder(usize),
     Command(Command),
     /// A line, and a column in characters. Both count from 0.
     Line(usize, usize),
@@ -86,6 +96,10 @@ pub enum Choice {
     Font(usize),
     /// An index in [`Source::References`].
     Reference(usize),
+    /// An index in the symbols of the document.
+    Symbol(usize),
+    /// An index in [`Source::Symbols`].
+    FolderSymbol(usize),
     /// An index in [`Source::Commits`].
     Commit(usize),
     /// An index in [`Source::Branches`].
@@ -160,6 +174,14 @@ impl App {
                 .into_iter()
                 .map(|index| Choice::File(self.paths[index].clone()))
                 .collect(),
+            PickerKind::Folders => {
+                let Source::Folders(folders) = &picker.source else {
+                    return;
+                };
+                let names: Vec<_> = folders.iter().map(|f| f.display().to_string()).collect();
+                let found = search::fuzzy(&names, &query, names.len());
+                found.into_iter().map(Choice::Folder).collect()
+            }
             PickerKind::Commands => {
                 let commands: Vec<_> = Command::ALL
                     .iter()
@@ -209,6 +231,13 @@ impl App {
                 let found = search::fuzzy(&rows, &query, rows.len());
                 found.into_iter().map(Choice::Reference).collect()
             }
+            PickerKind::Symbols => {
+                let symbols = self.active_doc().map_or(&[][..], |doc| doc.symbols.all());
+                let names: Vec<_> = symbols.iter().map(|symbol| &symbol.name).collect();
+                let found = search::fuzzy(&names, &query, names.len());
+                found.into_iter().map(Choice::Symbol).collect()
+            }
+            PickerKind::FolderSymbols => return self.search_symbols(query),
             PickerKind::History => {
                 let Source::Commits(_, list) = &picker.source else {
                     return;
@@ -419,6 +448,12 @@ impl App {
                     self.go_to_reference(list[index].clone(), tx);
                 }
             }
+            Choice::Symbol(index) => self.go_to_symbol(index, tx),
+            Choice::FolderSymbol(index) => {
+                if let Source::Symbols(list) = source {
+                    self.go_to_folder_symbol(&list[index], tx);
+                }
+            }
             Choice::Commit(index) => {
                 if let Source::Commits(path, list) = source {
                     self.open_diff(path, Start::Commit(list[index].clone()), tx);
@@ -454,6 +489,11 @@ impl App {
             Choice::Action(index) => {
                 if let Source::Offers(offers) = source {
                     self.run_action(&offers, index);
+                }
+            }
+            Choice::Folder(index) => {
+                if let Source::Folders(folders) = source {
+                    self.enter_folder(folders[index].clone());
                 }
             }
             Choice::File(path) => self.open_entry(&path, None, tx),

@@ -1,5 +1,9 @@
 //! Text transformations behind editing commands.
 
+use std::ops::Range;
+
+use imara_diff::{Algorithm, Diff, InternedInput};
+
 /// Comments out every line of `block`, or uncomments them when all are commented already.
 /// Blank lines stay as they are.
 pub fn toggle_comment(block: &str, token: &str) -> String {
@@ -48,6 +52,32 @@ pub fn convert_indent(text: &str, tabs: bool, width: usize) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
+/// The lines to replace to turn `old` into `new`, so that the rest stays where it is.
+pub fn edits(old: &str, new: &str) -> Vec<(Range<usize>, String)> {
+    let starts = |text: &str| {
+        let mut at = 0;
+        let mut starts = vec![0];
+        starts.extend(text.split_inclusive('\n').map(|line| {
+            at += line.len();
+            at
+        }));
+        starts
+    };
+    let (old_starts, new_starts) = (starts(old), starts(new));
+    let mut input: InternedInput<&str> = InternedInput::default();
+    input.update_before(old.split_inclusive('\n'));
+    input.update_after(new.split_inclusive('\n'));
+    let diff = Diff::compute(Algorithm::Histogram, &input);
+    let edits = diff.hunks().map(|hunk| {
+        let bytes = |starts: &[usize], lines: Range<u32>| {
+            starts[lines.start as usize]..starts[lines.end as usize]
+        };
+        let text = &new[bytes(&new_starts, hunk.after)];
+        (bytes(&old_starts, hunk.before), text.to_owned())
+    });
+    edits.collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,6 +92,21 @@ mod tests {
         assert_eq!(toggle_comment("\u{3000}// x", "//"), "// \u{3000}// x");
         assert_eq!(toggle_comment("#a\nb", "#"), "# #a\n# b");
         assert_eq!(toggle_comment("", "#"), "");
+    }
+
+    #[test]
+    fn edits_lead_to_the_new_text() {
+        let texts = ["", "a", "a\n", "a\nb\nc\n", "a\n  b\nc", "x\na\nc\n\n"];
+        for old in texts {
+            for new in texts {
+                let mut result = old.to_owned();
+                for (range, text) in edits(old, new).into_iter().rev() {
+                    result.replace_range(range, &text);
+                }
+                assert_eq!(result, new);
+            }
+        }
+        assert_eq!(edits(texts[3], "a\nB\nc\n"), [(2..4, "B\n".into())]);
     }
 
     #[test]

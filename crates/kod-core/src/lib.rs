@@ -13,6 +13,7 @@ pub mod outline;
 pub mod rules;
 pub mod runnable;
 pub mod search;
+pub mod session;
 pub mod text;
 pub mod workspace;
 pub mod wsl;

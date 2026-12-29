@@ -464,7 +464,7 @@ fn formats_a_file() {
 fn shows_a_card_under_the_pointer() {
     let (_dir, _path, mut rt) = open_with_server("bad word");
     rt.settle_all();
-    let [x, y, ..] = rt.state.docs[0].layout.text_rect().unwrap();
+    let [x, y, ..] = rt.state.docs[0].text_rect().unwrap();
     rt.pointer_move(x + 4.0, y + 8.0);
     wait(&mut rt, "the card", |app| {
         app.lsp
@@ -1153,7 +1153,8 @@ fn a_tab_is_as_wide_as_four_spaces() {
     let mut rt = open(&[&path]);
     wait(&mut rt, "the file", |app| app.active.is_some());
     rt.settle_all();
-    let x = |rt: &Runtime<App>, byte| rt.state.docs[0].layout.position_for_byte(byte).unwrap()[0];
+    let style = rt.state.config.style;
+    let x = |rt: &Runtime<App>, byte| rt.state.docs[0].position(byte, style).unwrap()[0];
     assert!((x(&rt, 1) - x(&rt, 7)).abs() < 0.5);
     press(&mut rt, Key::Tab, Mods::NONE);
     assert_eq!(rt.state.docs[0].edit.text, "\t\ta\n    b\n");
@@ -1793,7 +1794,7 @@ fn peeks_at_places() {
 fn underlines_what_can_be_clicked() {
     let (_dir, _path, mut rt) = open_with_server("bad word\ntarget");
     rt.settle_all();
-    let [x, y, ..] = rt.state.docs[0].layout.text_rect().unwrap();
+    let [x, y, ..] = rt.state.docs[0].text_rect().unwrap();
     rt.pointer_move(x + 4.0, y + 8.0);
     rt.frame(1.0 / 60.0);
     rt.physical_input(rune::PhysicalInput::Modifiers(Mods::CTRL | Mods::CMD));
@@ -1842,7 +1843,8 @@ fn keeps_the_start_of_a_block_in_view() {
     }
     rt.settle_all();
     let doc = &rt.state.docs[0];
-    let caret = doc.layout.position_for_byte(doc.edit.focus).unwrap()[1];
+    let caret = doc.position(doc.edit.focus, rt.state.config.style);
+    let caret = caret.unwrap()[1];
     let line = rt.state.config.style.line_height;
     assert!(caret - doc.layout.scroll_offset()[1] >= line - 8.0);
 
@@ -1985,11 +1987,11 @@ fn follows_the_text_under_the_pointer_as_it_scrolls() {
     // The word that is drawn at a height in the window.
     let drawn = |rt: &Runtime<App>, y: f32| {
         let doc = &rt.state.docs[0];
-        let top = doc.layout.text_rect().unwrap()[1];
+        let top = doc.text_rect().unwrap()[1];
         let line = (y - top) / rt.state.config.style.line_height;
         format!("word{}", line as usize)
     };
-    let (x, y) = (rt.state.docs[0].layout.text_rect().unwrap()[0] + 4.0, 400.0);
+    let (x, y) = (rt.state.docs[0].text_rect().unwrap()[0] + 4.0, 400.0);
     rt.pointer_move(x, y);
     rt.frame(1.0 / 60.0);
     rt.physical_input(rune::PhysicalInput::Modifiers(Mods::CTRL | Mods::CMD));
@@ -2016,11 +2018,11 @@ fn large_files_have_no_ligatures() {
     let of = |app: &App| app.docs[0].style(style).features;
     assert_eq!(of(&rt.state), style.features);
     type_text(&mut rt, &"x".repeat(10));
-    rt.state.docs[0].set_text(&"a -> b;\n".repeat(10_000), 0);
+    rt.state.docs[0].set_text(&"a -> b;\n".repeat(70_000), 0);
     assert_eq!(of(&rt.state), "");
     let doc = &rt.state.docs[0];
-    assert_eq!(doc.line_count(), 10_001);
-    for line in [0, 1, 9_999, 10_000, 10_001] {
+    assert_eq!(doc.line_count(), 70_001);
+    for line in [0, 1, 69_999, 70_000, 70_001] {
         assert_eq!(doc.line(line), doc.edit.line_range(line));
     }
 }
@@ -2835,4 +2837,342 @@ fn two_windows_keep_their_breakpoints() {
     wait(&mut windows[0], "the save", |app| !app.docs[0].is_saving());
     let kept = fs::read_to_string(&state).unwrap();
     assert!(kept.contains("a.go") && kept.contains("b.go"), "{kept}");
+}
+
+fn window(config: &Path, paths: &[&Path]) -> Runtime<App> {
+    let mut app = App::new(paths.iter().map(|path| path.to_path_buf()).collect(), None);
+    app.load_state(config.join("state.json"));
+    app.sessions.keep_in(config.join("sessions"));
+    app.trust.folders.push("/".into());
+    start(app)
+}
+
+/// How many unsaved texts are on disk.
+fn kept_texts(config: &Path) -> usize {
+    let files = fs::read_dir(config.join("sessions")).into_iter().flatten();
+    let names = files.map(|file| file.unwrap().file_name());
+    names
+        .filter(|name| name.to_string_lossy().ends_with(".txt"))
+        .count()
+}
+
+#[test]
+fn unsaved_text_comes_back_after_a_crash() {
+    use kod_core::command::Command;
+    let (config, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = ["a.txt", "b.txt"].map(|name| dir.path().join(name));
+    for path in &paths {
+        fs::write(path, "one\r\ntwo\r\n").unwrap();
+    }
+    let mut rt = window(config.path(), &[dir.path(), &paths[0], &paths[1]]);
+    wait(&mut rt, "the files", |app| app.docs.len() == 2);
+    let at = rt
+        .state
+        .docs
+        .iter()
+        .position(|doc| doc.path.as_ref() == Some(&paths[0]));
+    let id = rt.state.docs[at.unwrap()].id;
+    rt.update(|app, tx| app.select(id, tx));
+    rt.frame(1.0 / 60.0);
+    type_text(&mut rt, "new ");
+    rt.update(|app, tx| app.run(Command::NewFile, tx));
+    rt.frame(1.0 / 60.0);
+    type_text(&mut rt, "note");
+    wait(&mut rt, "the session", |_| kept_texts(config.path()) == 2);
+    std::thread::sleep(Duration::from_millis(100));
+    // As in a crash, nothing asks or saves.
+    drop(rt);
+    fs::write(&paths[0], "from elsewhere\n").unwrap();
+
+    let mut rt = window(config.path(), &[]);
+    wait(&mut rt, "the tabs", |app| app.docs.len() == 3);
+    assert_eq!(rt.state.root.as_deref(), Some(dir.path()));
+    let doc = |app: &App, path: Option<&std::path::PathBuf>| {
+        let mut docs = app.docs.iter();
+        docs.position(|doc| doc.path.as_ref() == path).unwrap()
+    };
+    let changed = doc(&rt.state, Some(&paths[0]));
+    assert_eq!(rt.state.docs[changed].edit.text, "new one\ntwo\n");
+    assert!(rt.state.docs[changed].format.crlf && rt.state.docs[changed].dirty);
+    assert!(!rt.state.docs[doc(&rt.state, Some(&paths[1]))].dirty);
+    let new = &rt.state.docs[doc(&rt.state, None)];
+    assert_eq!((new.edit.text.as_str(), new.edit.focus), ("note", 4));
+    assert_eq!(rt.state.active, Some(new.id));
+
+    // The file has changed since, so saving asks.
+    let id = rt.state.docs[changed].id;
+    rt.update(|app, tx| app.save(id, tx));
+    wait(&mut rt, "the question", |app| app.prompt.is_some());
+    assert_eq!(rt.state.prompt, Some(Prompt::Overwrite(id)));
+    click(&mut rt, "prompt-accept");
+    wait(&mut rt, "the save", |app| !app.docs[changed].dirty);
+    assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "new one\r\ntwo\r\n");
+}
+
+#[test]
+fn closing_a_window_keeps_its_tabs_but_not_what_was_discarded() {
+    let (config, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "line\n".repeat(300)).unwrap();
+    let mut rt = window(config.path(), &[dir.path(), &path]);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    rt.update(|app, tx| app.go_to_line(200, 2, tx));
+    rt.settle_all();
+    type_text(&mut rt, "x");
+    wait(&mut rt, "the session", |_| kept_texts(config.path()) == 1);
+    let scroll = rt.state.docs[0].layout.scroll_offset();
+    assert!(scroll[1] > 100.0);
+    assert_eq!(rt.request_close(), rune::CloseResponse::Defer);
+    rt.frame(0.0);
+    click(&mut rt, "prompt-discard");
+    drop(rt);
+    assert_eq!(kept_texts(config.path()), 0);
+
+    let mut rt = window(config.path(), &[]);
+    wait(&mut rt, "the tab", |app| app.active.is_some());
+    rt.settle_all();
+    let doc = &rt.state.docs[0];
+    assert!(!doc.dirty);
+    assert_eq!(doc.edit.line_of_byte(doc.edit.focus), 200);
+    assert_eq!(doc.layout.scroll_offset(), scroll);
+    // A second window starts with nothing, and doesn't take the tabs.
+    std::thread::sleep(Duration::from_millis(1200));
+    rt.frame(1.0 / 60.0);
+    let second = window(config.path(), &[]);
+    assert!(second.state.root.is_none() && second.state.docs.is_empty());
+}
+
+#[test]
+fn opens_a_folder_from_before() {
+    use kod_core::command::Command;
+    let config = tempfile::tempdir().unwrap();
+    let folders = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let mut rt = window(config.path(), &[folders[0].path()]);
+    rt.update(|app, _| app.enter_folder(folders[1].path().into()));
+    rt.update(|app, tx| app.run(Command::OpenRecent, tx));
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, Key::Enter, Mods::NONE);
+    assert_eq!(rt.state.root.as_deref(), Some(folders[0].path()));
+}
+
+#[test]
+fn knows_where_the_text_is_drawn() {
+    use rune_kit::code_editor::{CodeLayoutOptions, CodeLayoutSnapshot};
+    let content = "\tif a -> b {\n  x\t\ty\tğü 😀 z != 1\r\n日本\t語 end\n\n";
+    let (_dir, _path, mut rt) = open_file(content);
+    rt.settle_all();
+    let doc = &rt.state.docs[0];
+    let style = rt.state.config.style;
+    let text = doc.edit.text.clone();
+    let drawn = CodeLayoutSnapshot::build(&text, &[], CodeLayoutOptions::new(style));
+    for (byte, _) in text.char_indices().filter(|(_, char)| *char != '\r') {
+        let [x, y] = doc.position(byte, style).unwrap();
+        let [left, top] = drawn.position_for_byte(byte);
+        let off = [left - x, top - y];
+        assert!(
+            off.iter().all(|off| off.abs() < 0.5),
+            "{byte} {:?}: {off:?}",
+            &text[byte..]
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_server_follows_small_changes() {
+    let (_dir, _path, mut rt) = open_with_server("ğ😀 bad\nbad\nend\n");
+    // Each one waits for what the server says, so that all of them have to be right.
+    for (at, insert) in [(6, "bad "), (0, "😀\n"), (3, "x\nbad")] {
+        let edit = &mut rt.state.docs[0].edit;
+        edit.set_caret(edit.text.floor_char_boundary(at));
+        edit.insert(insert);
+        rt.state.docs[0].changed();
+        rt.state.docs[0].marks.clear();
+        let text = rt.state.docs[0].edit.text.clone();
+        let wanted: Vec<_> = text
+            .match_indices("bad")
+            .map(|(at, _)| at..at + 3)
+            .collect();
+        wait(&mut rt, "the problems", |app| {
+            let marks = app.docs[0].marks.iter().map(|mark| mark.range.clone());
+            marks.collect::<Vec<_>>() == wanted
+        });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn servers_color_words_and_mark_the_same_name() {
+    let (_dir, _path, mut rt) = open_with_server("Bad one\nbad one\n");
+    let colors = |app: &App| {
+        let colors = app.docs[0].words.colors().iter();
+        colors.map(|(range, _)| range.clone()).collect::<Vec<_>>()
+    };
+    wait(&mut rt, "the colors", |app| {
+        colors(app).first() == Some(&(0..3))
+    });
+    type_text(&mut rt, "  ");
+    // The color has moved before the server answers, and is the same after it.
+    assert_eq!(colors(&rt.state).first(), Some(&(2..5)));
+    rt.state.docs[0].edit.set_caret(7);
+    wait(&mut rt, "the places", |app| {
+        app.docs[0].words.places(&app.docs[0].edit) == [6..9, 14..17]
+    });
+    rt.state.docs[0].edit.set_caret(4);
+    assert!(
+        rt.state.docs[0]
+            .words
+            .places(&rt.state.docs[0].edit)
+            .is_empty()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn goes_to_symbols() {
+    use kod_core::command::Command;
+    let (dir, _path, mut rt) = open_with_server("\nbad\n");
+    fs::write(dir.path().join("other.fake"), "x").unwrap();
+    rt.state.docs[0].edit.set_caret(3);
+    rt.update(|app, tx| app.run(Command::GoToSymbol, tx));
+    let choices = |app: &App| app.picker.as_ref().map_or(0, |picker| picker.choices.len());
+    wait(&mut rt, "the symbols", |app| choices(app) == 1);
+    press(&mut rt, Key::Enter, Mods::NONE);
+    assert_eq!(selected(&rt), (0, 0));
+
+    rt.update(|app, tx| app.run(Command::GoToFolderSymbol, tx));
+    rt.settle_all();
+    type_text(&mut rt, "Some");
+    wait(&mut rt, "the symbol", |app| choices(app) == 1);
+    press(&mut rt, Key::Enter, Mods::NONE);
+    wait(&mut rt, "the file", |app| app.docs.len() == 2);
+    assert!(
+        rt.state
+            .active_doc()
+            .unwrap()
+            .path
+            .as_ref()
+            .unwrap()
+            .ends_with("other.fake")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn formats_with_a_program_and_formats_a_part() {
+    use kod_core::command::Command;
+    let (dir, path, mut rt) = open_with_server("a  bad\nB\nc  d\n");
+    rt.state.docs[0].edit.set_selection(10, 14);
+    rt.update(|app, tx| app.run(Command::FormatSelection, tx));
+    wait(&mut rt, "the part", |app| {
+        app.docs[0].edit.text == "a  bad\nB\nc d\n"
+    });
+    rt.state.docs[0].edit.set_caret(9);
+    let mut tool = |command: &str, args: &[&str]| {
+        let args = args.iter().map(|arg| arg.to_string()).collect();
+        let language = rt.state.docs[0].language.as_mut().unwrap();
+        let formatter = kod_lang::Tool {
+            command: command.into(),
+            args,
+            settings: Default::default(),
+        };
+        // Servers go by the rest of the language.
+        language.formatter = Some(formatter);
+        rt.update(|app, tx| app.run(Command::Format, tx));
+    };
+    tool("tr", &["a-z", "A-Z"]);
+    wait(&mut rt, "the program", |app| {
+        app.docs[0].edit.text == "A  BAD\nB\nC D\n"
+    });
+    // The line that did not change keeps the caret.
+    assert_eq!(rt.state.docs[0].edit.focus, 9);
+    let mut tool = |command: &str| {
+        let language = rt.state.docs[0].language.as_mut().unwrap();
+        language.formatter.as_mut().unwrap().command = command.into();
+        rt.update(|app, tx| app.run(Command::Format, tx));
+    };
+    tool("false");
+    wait(&mut rt, "the notice", |app| app.notice.is_some());
+    rt.state.notice = None;
+    let language = rt.state.docs[0].language.as_mut().unwrap();
+    language.formatter.as_mut().unwrap().command = "kod-no-such-formatter".into();
+    // Then a server does it.
+    rt.state.config.settings.format_on_save = true;
+    let id = rt.state.docs[0].id;
+    rt.update(|app, tx| app.save(id, tx));
+    wait(&mut rt, "the save", |app| !app.docs[0].dirty);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "A BAD\nB\nC D\n");
+    drop(dir);
+}
+
+#[test]
+#[ignore = "needs gopls and rust-analyzer"]
+fn works_with_real_servers() {
+    use kod_core::command::Command;
+    let go = "package main\n\nimport \"fmt\"\n\ntype Thing struct{ Name string }\n\nfunc main() {\n\tthing := Thing{\"ğ😀\"}\n\tfmt.Println(thing.Name)\n}\n";
+    let rust = "struct Thing {\n    name: String,\n}\n\nfn main() {\n    let thing = Thing { name: \"ğ😀\".into() };\n    println!(\"{}\", thing.name);\n}\n";
+    for (project, name, text, bad) in [
+        (
+            "module example.com/a\n\ngo 1.21\n",
+            "main.go",
+            go,
+            "undefinedName()",
+        ),
+        (
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "src/main.rs",
+            rust,
+            "let = 1;",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = if name.ends_with("go") {
+            "go.mod"
+        } else {
+            "Cargo.toml"
+        };
+        fs::write(dir.path().join(file), project).unwrap();
+        fs::write(&path, text).unwrap();
+        let mut rt = open(&[dir.path(), &path]);
+        wait(&mut rt, "the colors", |app| {
+            app.docs
+                .first()
+                .is_some_and(|doc| !doc.words.colors().is_empty())
+        });
+        let word = |app: &App, at: usize| {
+            app.docs[0]
+                .words
+                .colors()
+                .iter()
+                .any(|(range, _)| range.start == at)
+        };
+        let at = text.find("Thing").unwrap();
+        wait(&mut rt, "the type", |app| word(app, at));
+        rt.state.docs[0].edit.set_caret(at + 2);
+        wait(&mut rt, "the same names", |app| {
+            app.docs[0].words.places(&app.docs[0].edit).len() == 2
+        });
+
+        // The server only gets this change, and has to find it where it is.
+        let end = text.rfind('}').unwrap();
+        rt.state.docs[0].edit.set_caret(end);
+        type_text(&mut rt, bad);
+        rt.state.docs[0].edit.insert("\n");
+        rt.state.docs[0].changed();
+        wait(&mut rt, "the mistake", |app| {
+            app.docs[0].marks.iter().any(|mark| mark.range.start >= end)
+        });
+
+        rt.update(|app, tx| app.run(Command::GoToFolderSymbol, tx));
+        rt.settle_all();
+        type_text(&mut rt, "Thing");
+        wait(&mut rt, "the symbol", |app| {
+            app.picker
+                .as_ref()
+                .is_some_and(|picker| !picker.choices.is_empty())
+        });
+        eprintln!("{name} works");
+    }
 }

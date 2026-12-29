@@ -9,6 +9,10 @@ root = ["package.json", "tsconfig.json"]
 command = "typescript-language-server"
 args = ["--stdio"]
 
+[formatter]
+command = "node_modules/.bin/prettier"
+args = ["--stdin-filepath", "${file}"]
+
 [[linter]]
 command = "node_modules/.bin/eslint"
 args = ["--no-color", "${file}"]

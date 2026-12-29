@@ -1,16 +1,20 @@
 //! Changes that a server makes for the user, in one file or many: renames, fixes and formatting.
 
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use kod_core::file;
+use kod_core::{file, text};
+use kod_lang::Tool;
 use kod_lsp::{Action, Encoding, FileEdit};
+use kod_rpc::{Launch, Paths};
 use rune::Tx;
 use serde_json::{Value, json};
 
 use super::{Purpose, Server, ServerId, apply_edits, bytes_of, word_at};
 use crate::app::{App, Doc, DocId, Message};
+use crate::lint::NOT_FOUND;
 use crate::picker::{PickerKind, Source};
 
 /// A file is saved as it is when formatting takes longer.
@@ -234,15 +238,104 @@ impl App {
 
     pub fn format(&mut self) {
         let Some(id) = self.active else { return };
-        if !self.ask_format(id) {
-            self.notice = Some("No language server can format this file".into());
+        if !self.start_format(id) {
+            self.notice = Some("There is no formatter for this file".into());
         }
+    }
+
+    pub fn can_format(&self) -> bool {
+        self.server_can(|server| server.formatting)
+            || self
+                .active
+                .is_some_and(|id| self.formatter_for(id).is_some())
+    }
+
+    pub fn format_selection(&mut self) {
+        let Some(doc) = self.active_doc() else { return };
+        let (id, (start, end)) = (doc.id, doc.edit.range());
+        let revision = doc.edit.content_revision();
+        let asked = self.ask(
+            id,
+            "textDocument/rangeFormatting",
+            |server| server.capabilities().is_some_and(|c| c.range_formatting),
+            Purpose::Format { revision },
+            |server, doc| {
+                let range =
+                    kod_lsp::Range::from_bytes(&doc.edit.text, start..end, server.encoding());
+                let mut params = format_params(server, doc);
+                params["range"] = json!(range);
+                params
+            },
+        );
+        if !asked {
+            self.notice = Some("No language server can format a part of this file".into());
+        }
+    }
+
+    /// The formatter in the settings of the document's language, with where it runs.
+    fn formatter_for(&self, id: DocId) -> Option<(Tool, PathBuf, PathBuf)> {
+        let doc = self.doc(id)?;
+        let tool = doc.language.as_ref()?.formatter.clone()?;
+        let (path, root) = (doc.path.clone()?, doc.project.clone()?);
+        // It can be a program of the project.
+        self.is_trusted(&root).then_some((tool, path, root))
+    }
+
+    /// Runs the formatter of the language, or asks a server. Returns whether there is one.
+    fn start_format(&mut self, id: DocId) -> bool {
+        let Some((tool, path, root)) = self.formatter_for(id) else {
+            return self.ask_format(id);
+        };
+        let Some(doc) = self.doc(id) else {
+            return false;
+        };
+        let (text, revision) = (doc.edit.text.clone(), doc.edit.content_revision());
+        self.spawn(move || Message::Formatted {
+            id,
+            revision,
+            result: run_formatter(&tool, &path, root, text),
+        });
+        true
+    }
+
+    pub fn formatter_done(
+        &mut self,
+        id: DocId,
+        revision: u64,
+        result: Result<Option<String>, String>,
+    ) {
+        let saving = self.doc(id).is_some_and(|doc| doc.formatting.is_some());
+        match result {
+            Ok(Some(new)) => {
+                if let Some(doc) = self.doc_mut(id)
+                    && doc.edit.content_revision() == revision
+                {
+                    let edits = text::edits(&doc.edit.text, &new);
+                    if !edits.is_empty() {
+                        doc.apply(edits);
+                    }
+                }
+            }
+            // It is not installed.
+            Ok(None) => {
+                if self.ask_format(id) {
+                    return;
+                }
+                if !saving {
+                    self.notice = Some("The formatter for this file is not installed".into());
+                }
+            }
+            // Saving a file with a mistake in it is not a reason to complain.
+            Err(e) if !saving => self.notice = Some(format!("Could not format the file: {e}")),
+            Err(_) => {}
+        }
+        self.save_formatted(id);
     }
 
     /// Formats a document that is about to be saved. Returns a number for this time if saving has to
     /// wait. Then [`App::save_formatted`] saves it.
     pub fn format_first(&mut self, id: DocId) -> Option<u64> {
-        if !self.config.settings.format_on_save || !self.ask_format(id) {
+        if !self.config.settings.format_on_save || !self.start_format(id) {
             return None;
         }
         let formatting = self.take_id();
@@ -263,16 +356,7 @@ impl App {
             "textDocument/formatting",
             |server| server.capabilities().is_some_and(|c| c.formatting),
             Purpose::Format { revision },
-            |server, doc| {
-                let indent = doc.indent();
-                json!({
-                    "textDocument": { "uri": server.uri(doc) },
-                    "options": {
-                        "tabSize": indent.width,
-                        "insertSpaces": indent.style == kod_lang::IndentStyle::Space,
-                    },
-                })
-            },
+            format_params,
         )
     }
 
@@ -292,6 +376,48 @@ impl App {
             }
         }
     }
+}
+
+fn format_params(server: &Server, doc: &Doc) -> Value {
+    let indent = doc.indent();
+    json!({
+        "textDocument": { "uri": server.uri(doc) },
+        "options": {
+            "tabSize": indent.width,
+            "insertSpaces": indent.style == kod_lang::IndentStyle::Space,
+        },
+    })
+}
+
+/// Returns the new text, or `None` when the formatter is not installed.
+fn run_formatter(
+    tool: &Tool,
+    file: &Path,
+    root: PathBuf,
+    text: String,
+) -> Result<Option<String>, String> {
+    let own = Paths::for_root(&root).to_program(file);
+    let args = tool.args.iter().map(|arg| arg.replace("${file}", &own));
+    let launch = Launch {
+        command: tool.command.clone(),
+        args: args.collect(),
+        root,
+    };
+    let was_empty = text.trim().is_empty();
+    let output = match launch.run_with(text) {
+        Ok(output) if output.status.code() == Some(NOT_FOUND) => return Ok(None),
+        Ok(output) => output,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !output.status.success() {
+        let line = output.errors.lines().find(|line| !line.trim().is_empty());
+        return Err(line.unwrap_or("the formatter failed").trim().to_owned());
+    }
+    if output.output.is_empty() && !was_empty {
+        return Err("the formatter wrote nothing".into());
+    }
+    Ok(Some(output.output.replace("\r\n", "\n")))
 }
 
 /// Changes files on disk. Reads all of them first, so that a missing one leaves the others alone.

@@ -6,3 +6,7 @@ indent = { style = "space", width = 2 }
 [[lsp]]
 command = "vscode-json-language-server"
 args = ["--stdio"]
+
+[formatter]
+command = "node_modules/.bin/prettier"
+args = ["--stdin-filepath", "${file}"]

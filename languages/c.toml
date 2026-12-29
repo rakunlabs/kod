@@ -7,9 +7,6 @@ root = ["compile_commands.json", "CMakeLists.txt", "Makefile"]
 [[lsp]]
 command = "clangd"
 
-[formatter]
-command = "clang-format"
-
 [debugger]
 command = "gdb"
 args = ["--quiet", "--interpreter=dap"]

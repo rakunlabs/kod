@@ -174,6 +174,7 @@ impl App {
             .docs
             .iter()
             .find(|doc| doc.path.as_ref() == Some(&path));
+        let behind = self.sessions.behind.remove(&path) && self.active.is_some();
         match result {
             Err(e) => self.notice = Some(format!("Could not show {}: {e}", path.display())),
             Ok(viewer) => {
@@ -181,7 +182,9 @@ impl App {
                 if shown.is_none() {
                     self.add_viewer(id, path, viewer);
                 }
-                self.select(shown.unwrap_or(id), tx);
+                if !behind {
+                    self.select(shown.unwrap_or(id), tx);
+                }
             }
         }
     }
@@ -214,7 +217,7 @@ impl App {
         }
     }
 
-    fn open_link(&mut self, from: DocId, link: &str, tx: &mut Tx) {
+    pub fn open_link(&mut self, from: DocId, link: &str, tx: &mut Tx) {
         if link.contains("://") || link.starts_with("mailto:") {
             let web = ["https://", "http://", "mailto:"];
             if web.iter().any(|scheme| link.starts_with(scheme)) && tx.open_url(link).is_err() {

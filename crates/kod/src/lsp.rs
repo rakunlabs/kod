@@ -4,6 +4,7 @@ mod changes;
 mod completion;
 mod places;
 mod symbols;
+mod words;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -13,7 +14,8 @@ use std::time::Duration;
 
 use kod_lang::{Language, Tool};
 use kod_lsp::{
-    Capabilities, Client, Completion, Encoding, Event, Launch, Paths, Position, RequestId, Severity,
+    Capabilities, Client, Completion, Encoding, Event, Failure, Launch, Paths, Position, RequestId,
+    Severity,
 };
 use rune::{TextEdit, Tx};
 use serde_json::{Value, json};
@@ -24,7 +26,8 @@ use changes::Revisions;
 pub use changes::{ALL_ACTIONS, Offers, REFACTORS, SOURCE_ACTIONS};
 pub use completion::{Call, Menu, Stops};
 pub use places::{Links, Reference, Show, What};
-pub use symbols::Symbols;
+pub use symbols::{FolderSymbol, Symbols};
+pub use words::Words;
 
 pub type ServerId = u64;
 
@@ -54,6 +57,8 @@ struct Opened {
     path: PathBuf,
     revision: u64,
     version: i64,
+    /// Only kept for a server that takes changes to it.
+    text: String,
     language: String,
 }
 
@@ -142,6 +147,17 @@ enum Purpose {
         start: usize,
     },
     Symbols,
+    FolderSymbols {
+        query: String,
+    },
+    /// The places with the same name as at the caret.
+    SameName {
+        caret: usize,
+        revision: u64,
+    },
+    Tokens {
+        revision: u64,
+    },
     /// Finds the function or type to ask more about.
     Prepare {
         what: What,
@@ -181,6 +197,9 @@ impl Purpose {
             | Signature
             | Hover { .. }
             | Link { .. }
+            | SameName { .. }
+            | Tokens { .. }
+            | FolderSymbols { .. }
             | Symbols => false,
         }
     }
@@ -291,14 +310,27 @@ impl App {
                     continue;
                 }
                 let uri = server.paths.to_uri(path);
+                let capabilities = match &server.state {
+                    State::Ready(capabilities) => Some(capabilities),
+                    _ => None,
+                };
                 match server.open.get_mut(&doc.id) {
                     Some(opened) if opened.revision == revision => {}
                     Some(opened) => {
                         opened.revision = revision;
                         opened.version += 1;
+                        let text = &doc.edit.text;
+                        let change = match capabilities.filter(|server| server.incremental) {
+                            Some(server) => kod_lsp::change(&opened.text, text, server.encoding),
+                            None => json!({ "text": text }),
+                        };
+                        // Before a server is ready, it is not known what it takes.
+                        if capabilities.is_none_or(|server| server.incremental) {
+                            opened.text.clone_from(text);
+                        }
                         let params = json!({
                             "textDocument": { "uri": uri, "version": opened.version },
-                            "contentChanges": [{ "text": doc.edit.text }],
+                            "contentChanges": [change],
                         });
                         server.client.notify("textDocument/didChange", params);
                     }
@@ -314,6 +346,7 @@ impl App {
                             path: path.clone(),
                             revision,
                             version: 1,
+                            text: doc.edit.text.clone(),
                             language: language.name.clone(),
                         };
                         server.open.insert(doc.id, opened);
@@ -399,12 +432,25 @@ impl App {
             return;
         };
         match event {
-            Event::Ready(capabilities) => server.state = State::Ready(capabilities),
+            Event::Ready(capabilities) => {
+                if !capabilities.incremental {
+                    for opened in server.open.values_mut() {
+                        opened.text = String::new();
+                    }
+                }
+                server.state = State::Ready(capabilities);
+            }
+            Event::Refresh => {
+                for doc in &mut self.docs {
+                    doc.words.ask_again();
+                }
+            }
             Event::Stopped { reason } => {
                 server.state = State::Stopped(reason);
                 self.lsp.pending.retain(|pending| pending.server != id);
                 for doc in &mut self.docs {
                     doc.marks.retain(|mark| mark.origin != Origin::Server(id));
+                    doc.words = Words::default();
                 }
             }
             Event::Diagnostics { path, items } => {
@@ -503,21 +549,24 @@ impl App {
         true
     }
 
-    fn answered(&mut self, pending: Pending, result: Result<Value, String>, tx: &mut Tx) {
+    fn answered(&mut self, pending: Pending, result: Result<Value, Failure>, tx: &mut Tx) {
         let Some(server) = self.lsp.server(pending.server) else {
             return;
         };
-        let encoding = server.encoding();
+        let (encoding, name) = (server.encoding(), server.name().to_owned());
         let result = match result {
             Ok(result) => result,
             Err(e) => {
+                if e.outdated {
+                    self.ask_again(pending.doc, &pending.purpose);
+                }
                 // Saving a file with a mistake in it is not a reason to complain.
                 let saving = self
                     .doc(pending.doc)
                     .is_some_and(|d| d.formatting.is_some());
                 let formatting = matches!(pending.purpose, Purpose::Format { .. });
                 if pending.purpose.is_command() && !(saving && formatting) {
-                    self.notice = Some(format!("{}: {e}", server.name()));
+                    self.notice = Some(format!("{name}: {}", e.message));
                 }
                 if formatting {
                     self.save_formatted(pending.doc);
@@ -536,6 +585,15 @@ impl App {
             Purpose::Signature => self.signature_came(pending.doc, &result),
             Purpose::Link { start } => self.link_came(pending.doc, start, &result),
             Purpose::Symbols => self.symbols_came(pending.doc, &result, encoding),
+            Purpose::FolderSymbols { query } => {
+                self.folder_symbols_came(pending.server, &query, &result);
+            }
+            Purpose::SameName { caret, revision } => {
+                self.same_names_came(pending.doc, (caret, revision), &result, encoding);
+            }
+            Purpose::Tokens { revision } => {
+                self.tokens_came(pending.server, pending.doc, revision, &result);
+            }
             Purpose::Prepare { what, show } => {
                 self.prepared_places(pending.server, pending.doc, (what, show), &result);
             }
@@ -725,6 +783,7 @@ impl Doc {
         for mark in &mut self.marks {
             mark.range = moved(mark.range.start)..moved(mark.range.end);
         }
+        self.words.move_tokens(moved);
     }
 }
 

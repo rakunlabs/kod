@@ -26,7 +26,14 @@ def send(message):
 
 def place(at):
     before = text[:at]
-    return {"line": before.count("\n"), "character": at - (before.rfind("\n") + 1)}
+    line = before[before.rfind("\n") + 1 :]
+    return {"line": before.count("\n"), "character": len(line.encode("utf-16-le")) // 2}
+
+
+def byte(at):
+    lines = text.split("\n")
+    line = lines[at["line"]].encode("utf-16-le")[: at["character"] * 2].decode("utf-16-le")
+    return sum(len(line) + 1 for line in lines[: at["line"]]) + len(line)
 
 
 def span(start, end):
@@ -41,6 +48,11 @@ while True:
     if method == "initialize":
         result = {
             "capabilities": {
+                "textDocumentSync": 2,
+                "documentHighlightProvider": True,
+                "workspaceSymbolProvider": True,
+                "documentRangeFormattingProvider": True,
+                "semanticTokensProvider": {"legend": {"tokenTypes": ["keyword", "type"], "tokenModifiers": []}, "full": True},
                 "completionProvider": {"triggerCharacters": ["."], "resolveProvider": True},
                 "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
                 "referencesProvider": True,
@@ -54,8 +66,13 @@ while True:
             }
         }
     elif method in ("textDocument/didOpen", "textDocument/didChange"):
-        changes = params.get("contentChanges")
-        text = changes[0]["text"] if changes else params["textDocument"]["text"]
+        if method.endswith("didOpen"):
+            text = params["textDocument"]["text"]
+        for change in params.get("contentChanges", []):
+            start, end = 0, len(text)
+            if "range" in change:
+                start, end = byte(change["range"]["start"]), byte(change["range"]["end"])
+            text = text[:start] + change["text"] + text[end:]
         version = params["textDocument"]["version"]
         found = [
             {"range": span(m.start(), m.end()), "severity": 1, "message": "this is bad"}
@@ -126,6 +143,25 @@ while True:
     elif method == "textDocument/definition":
         at = text.index("target")
         result = {"uri": params["textDocument"]["uri"], "range": span(at, at + 6)}
+    elif method == "textDocument/documentHighlight":
+        at = byte(params["position"])
+        words = [m for m in re.finditer(r"\w+", text)]
+        own = [m.group() for m in words if m.start() <= at <= m.end()]
+        result = [{"range": span(m.start(), m.end())} for m in words if m.group() in own]
+    elif method == "textDocument/semanticTokens/full":
+        data, last = [], {"line": 0, "character": 0}
+        for m in re.finditer(r"\b[A-Z]\w*", text):
+            at = place(m.start())
+            down = at["line"] - last["line"]
+            data += [down, at["character"] - (0 if down else last["character"]), len(m.group()), 1, 0]
+            last = at
+        result = {"data": data}
+    elif method == "workspace/symbol":
+        uri = "file://" + __import__("os").getcwd() + "/other.fake"
+        result = [{"name": params["query"] + "Thing", "kind": 5, "location": {"uri": uri, "range": span(0, 1)}}]
+    elif method == "textDocument/rangeFormatting":
+        ends = byte(params["range"]["start"]), byte(params["range"]["end"])
+        result = [{"range": span(*ends), "newText": text[slice(*ends)].replace("  ", " ")}]
     elif method == "textDocument/formatting":
         result = [{"range": span(0, len(text)), "newText": text.replace("  ", " ")}]
     elif method == "exit":

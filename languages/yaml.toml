@@ -8,6 +8,10 @@ indent = { style = "space", width = 2 }
 command = "yaml-language-server"
 args = ["--stdio"]
 
+[formatter]
+command = "node_modules/.bin/prettier"
+args = ["--stdin-filepath", "${file}"]
+
 [[linter]]
 command = "yamllint"
 args = ["--format=parsable", "${file}"]

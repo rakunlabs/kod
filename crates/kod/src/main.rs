@@ -29,6 +29,7 @@ mod rebase;
 mod runs;
 mod scm;
 mod scrolls;
+mod sessions;
 mod settings;
 mod status;
 mod tabs;
@@ -83,6 +84,7 @@ fn main() {
             let mut app = App::new(paths, languages.as_deref());
             if let Some(dir) = config {
                 app.load_state(dir.join("state.json"));
+                app.sessions.keep_in(dir.join("sessions"));
                 app.load_settings(dir);
             }
             build(app).run();

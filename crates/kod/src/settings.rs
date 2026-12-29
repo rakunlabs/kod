@@ -93,6 +93,7 @@ pub struct Settings {
     pub run_buttons: bool,
     pub merge_versions: bool,
     pub temporary_tabs: bool,
+    pub restore_tabs: bool,
     pub auto_save: AutoSave,
     pub format_on_save: bool,
     pub lint: bool,
@@ -120,6 +121,7 @@ impl Default for Settings {
             run_buttons: true,
             merge_versions: true,
             temporary_tabs: true,
+            restore_tabs: true,
             auto_save: AutoSave::Off,
             format_on_save: false,
             lint: true,
@@ -469,7 +471,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 22);
+        assert_eq!(shown.len(), 23);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()

@@ -15,7 +15,7 @@ use crate::app::{App, Doc, DocId, Message};
 use crate::lsp::{Mark, Origin, word_at};
 
 /// What a shell says when there is no such command.
-const NOT_FOUND: i32 = 127;
+pub const NOT_FOUND: i32 = 127;
 
 /// Tells linters apart. Some have the same command, such as `npx`.
 pub fn key(linter: &Linter) -> String {

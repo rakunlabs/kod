@@ -75,6 +75,7 @@ const TEXT_MENU: &[Item] = &[
     Item::Run(Command::Rename),
     Item::Run(Command::SelectAllMatches),
     Item::Run(Command::Format),
+    Item::Run(Command::FormatSelection),
     Item::Run(Command::FixProblem),
     Item::Run(Command::Refactor),
     Item::Run(Command::SourceAction),

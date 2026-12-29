@@ -198,6 +198,13 @@ pub const ENTRIES: &[Entry] = &[
         control: Control::Switch,
     },
     Entry {
+        name: "restore_tabs",
+        group: "Files",
+        title: "Restore tabs",
+        help: "Open the tabs again that were open when you last closed the folder.",
+        control: Control::Switch,
+    },
+    Entry {
         name: "auto_save",
         group: "Files",
         title: "Auto save",
@@ -208,7 +215,7 @@ pub const ENTRIES: &[Entry] = &[
         name: "format_on_save",
         group: "Files",
         title: "Format on save",
-        help: "Format a file with its language server when you save it. Auto save doesn't format.",
+        help: "Format a file with its formatter or language server when you save it. Auto save doesn't format.",
         control: Control::Switch,
     },
     Entry {

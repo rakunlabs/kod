@@ -89,12 +89,12 @@ mod tests {
     #[test]
     fn finds_what_a_line_is_in() {
         let indents = Indents::new(CODE, 4);
-        assert_eq!(indents.around(0), []);
+        assert_eq!(indents.around(0), [0; 0]);
         assert_eq!(indents.around(4), [0, 3]);
         assert_eq!(indents.around(7), [0, 3], "through the else");
         assert_eq!(indents.around(6), [0, 3], "a blank line");
-        assert_eq!(indents.around(11), []);
-        assert_eq!(indents.around(99), []);
+        assert_eq!(indents.around(11), [0; 0]);
+        assert_eq!(indents.around(99), [0; 0]);
         assert_eq!(Indents::new("int f()\n{\n  x;\n}", 4).around(2), [0]);
         assert_eq!(Indents::new("a\n\tb\n\t\tc", 4).around(2), [0, 1]);
     }
@@ -102,10 +102,10 @@ mod tests {
     #[test]
     fn keeps_only_lines_out_of_view() {
         let indents = Indents::new(CODE, 4);
-        assert_eq!(indents.stuck(0, 5), []);
+        assert_eq!(indents.stuck(0, 5), [0; 0]);
         assert_eq!(indents.stuck(1, 5), [0]);
         assert_eq!(indents.stuck(6, 5), [0, 3]);
         assert_eq!(indents.stuck(6, 1), [0]);
-        assert_eq!(indents.stuck(10, 5), []);
+        assert_eq!(indents.stuck(10, 5), [0; 0]);
     }
 }

@@ -17,10 +17,10 @@ kod-lsp = { path = "crates/kod-lsp" }
 kod-rpc = { path = "crates/kod-rpc" }
 
 # Rune is pre-release: every Rune line must share the same `rev`.
-rune = { features = ["native-file-dialog"], git = "https://github.com/anomalyco/rune", rev = "63af42885340d502e1bda622db6621a4238c91de" }
-rune-kit = { features = ["markdown"], git = "https://github.com/anomalyco/rune", rev = "63af42885340d502e1bda622db6621a4238c91de" }
-rune-update = { default-features = false, features = ["win-resources"], git = "https://github.com/anomalyco/rune", rev = "63af42885340d502e1bda622db6621a4238c91de" }
-rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "63af42885340d502e1bda622db6621a4238c91de" }
+rune = { features = ["native-file-dialog"], git = "https://github.com/anomalyco/rune", rev = "e1186ab4c17cd2683664c19b2ee3115afd02dc18" }
+rune-kit = { features = ["markdown"], git = "https://github.com/anomalyco/rune", rev = "e1186ab4c17cd2683664c19b2ee3115afd02dc18" }
+rune-update = { default-features = false, features = ["win-resources"], git = "https://github.com/anomalyco/rune", rev = "e1186ab4c17cd2683664c19b2ee3115afd02dc18" }
+rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "e1186ab4c17cd2683664c19b2ee3115afd02dc18" }
 
 alacritty_terminal = { default-features = false, version = "0.26" }
 hayro = "0.10"
@@ -31,7 +31,7 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-toml = "0.9"
+toml = "1"
 toml_edit = "0.25"
 which = "8"
 

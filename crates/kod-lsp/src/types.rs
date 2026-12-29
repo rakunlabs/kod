@@ -111,6 +111,16 @@ pub struct Capabilities {
     pub rename: bool,
     pub actions: bool,
     pub formatting: bool,
+    pub range_formatting: bool,
+    /// Takes changes to a text in place of all of it.
+    pub incremental: bool,
+    /// Where else the name at a place is in the file.
+    pub highlights: bool,
+    /// Finds symbols in the whole project.
+    pub folder_symbols: bool,
+    /// The names of the kinds of tokens, by the numbers that the server uses. Empty when it can't
+    /// tell about tokens.
+    pub token_kinds: Vec<String>,
 }
 
 impl Capabilities {
@@ -145,6 +155,22 @@ impl Capabilities {
             rename: has("renameProvider"),
             actions: has("codeActionProvider"),
             formatting: has("documentFormattingProvider"),
+            range_formatting: has("documentRangeFormattingProvider"),
+            incremental: {
+                let sync = &server["textDocumentSync"];
+                sync.as_u64().or_else(|| sync["change"].as_u64()) == Some(2)
+            },
+            highlights: has("documentHighlightProvider"),
+            folder_symbols: has("workspaceSymbolProvider"),
+            token_kinds: {
+                let tokens = &server["semanticTokensProvider"];
+                let whole = !matches!(tokens["full"], Value::Null | Value::Bool(false));
+                let kinds = tokens["legend"]["tokenTypes"].as_array();
+                let kinds = kinds.filter(|_| whole).into_iter().flatten();
+                kinds
+                    .map(|kind| kind.as_str().unwrap_or_default().to_owned())
+                    .collect()
+            },
         }
     }
 }
@@ -421,6 +447,77 @@ pub fn symbols(result: &Value) -> Vec<Symbol> {
     found
 }
 
+/// A function, type or the like somewhere in the project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundSymbol {
+    pub name: String,
+    /// What it is in, such as a type or a module.
+    pub container: String,
+    pub place: Location,
+}
+
+/// Reads the answer to a search for symbols in the project.
+pub fn found_symbols(result: &Value, paths: &Paths) -> Vec<FoundSymbol> {
+    let items = result.as_array().into_iter().flatten();
+    let found = items.filter_map(|item| {
+        Some(FoundSymbol {
+            name: item["name"].as_str()?.to_owned(),
+            container: item["containerName"].as_str().unwrap_or_default().into(),
+            place: locations(&item["location"], paths).pop()?,
+        })
+    });
+    found.collect()
+}
+
+/// Reads the answer to a request for the places in a file with the same name.
+pub fn highlights(result: &Value) -> Vec<Range> {
+    let items = result.as_array().into_iter().flatten();
+    let ranges = items.filter_map(|item| Range::deserialize(&item["range"]).ok());
+    ranges.collect()
+}
+
+/// A word in a file, and what it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub range: ops::Range<usize>,
+    /// An index in [`Capabilities::token_kinds`].
+    pub kind: usize,
+}
+
+/// Reads the answer to a request for the tokens of a file. Those that don't fit the text are left
+/// out.
+pub fn tokens(result: &Value, text: &str, encoding: Encoding) -> Vec<Token> {
+    let numbers = result["data"].as_array().into_iter().flatten();
+    let numbers: Vec<_> = numbers
+        .map(|number| number.as_u64().unwrap_or(0) as usize)
+        .collect();
+    let mut lines = text.split_inclusive('\n');
+    let (mut line, mut line_start) = (lines.next().unwrap_or_default(), 0);
+    let mut column = 0;
+    let mut found = Vec::with_capacity(numbers.len() / 5);
+    for &[down, right, length, kind, _] in numbers.as_chunks::<5>().0 {
+        for _ in 0..down {
+            line_start += line.len();
+            line = match lines.next() {
+                Some(line) => line,
+                None => return found,
+            };
+            column = 0;
+        }
+        column += right;
+        let byte = |at: usize| match encoding {
+            Encoding::Utf8 => line.floor_char_boundary(at),
+            Encoding::Utf16 if line.is_ascii() => at.min(line.len()),
+            Encoding::Utf16 => utf16_byte(line, at),
+        };
+        let range = line_start + byte(column)..line_start + byte(column.saturating_add(length));
+        if !range.is_empty() {
+            found.push(Token { range, kind });
+        }
+    }
+    found
+}
+
 /// The call around the caret.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signature {
@@ -583,6 +680,19 @@ mod tests {
         );
         assert_eq!(lines(json!([item])), [7]);
         assert!(lines(Value::Null).is_empty());
+    }
+
+    #[test]
+    fn reads_tokens() {
+        let text = "ab ğ😀 c\n\n xy";
+        let data = json!({ "data": [0, 0, 2, 1, 0, 0, 3, 3, 2, 0, 2, 1, 2, 3, 0, 9, 0, 1, 1, 0] });
+        let found = tokens(&data, text, Encoding::Utf16);
+        let words: Vec<_> = found
+            .iter()
+            .map(|token| (&text[token.range.clone()], token.kind))
+            .collect();
+        assert_eq!(words, [("ab", 1), ("ğ😀", 2), ("xy", 3)]);
+        assert!(tokens(&Value::Null, text, Encoding::Utf8).is_empty());
     }
 
     #[test]

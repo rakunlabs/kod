@@ -87,6 +87,7 @@ commands! {
     NewFile, "file.new", "New File", ["mod+n"];
     OpenFile, "file.open", "Open File", ["mod+o"];
     OpenFolder, "workspace.open", "Open Folder", ["mod+shift+o"];
+    OpenRecent, "workspace.recent", "Open Recent Folder", [];
     Save, "file.save", "Save", ["mod+s"];
     SaveAs, "file.save_as", "Save As", ["mod+shift+s"];
     NewFileHere, "files.new_file", "New File in Folder", [];
@@ -124,6 +125,8 @@ commands! {
     FindPrevious, "edit.find_previous", "Find Previous", ["shift+f3"];
     GoToLine, "edit.go_to_line", "Go to Line", ["ctrl+g"];
     GoToFile, "workspace.go_to_file", "Go to File", ["mod+p"];
+    GoToSymbol, "go.symbol", "Go to Symbol in File", ["mod+r"];
+    GoToFolderSymbol, "go.folder_symbol", "Go to Symbol in Folder", ["mod+t"];
     SearchFolder, "workspace.search", "Search in Folder", ["mod+shift+f"];
     ReplaceInFolder, "workspace.replace", "Replace in Folder", ["mod+shift+h"];
     ShowCommands, "view.commands", "Show Commands", ["mod+shift+p", "f1"];
@@ -134,6 +137,7 @@ commands! {
     Refactor, "edit.refactor", "Refactor", ["mod+shift+r"];
     SourceAction, "edit.source_action", "Source Action", [];
     Format, "edit.format", "Format File", ["shift+alt+f"];
+    FormatSelection, "edit.format_selection", "Format Selection", [];
     GoToDefinition, "go.definition", "Go to Definition", ["f12"];
     GoToTypeDefinition, "go.type_definition", "Go to Type Definition", [];
     GoToImplementations, "go.implementations", "Go to Implementations", ["mod+f12"];

@@ -392,7 +392,11 @@ impl App {
     /// Reads the open files again that have no changes here.
     fn reread_files(&mut self) {
         self.refresh_files();
-        let docs = self.docs.iter().filter(|doc| !doc.dirty);
+        // The room reads its files by itself.
+        let docs = self
+            .docs
+            .iter()
+            .filter(|doc| !doc.dirty && doc.linked.is_none());
         let docs = docs.filter_map(|doc| Some((doc.id, doc.path.clone()?)));
         for (id, path) in docs.collect::<Vec<_>>() {
             if self.doc(id).is_some_and(|doc| doc.viewer.is_none()) {
@@ -781,7 +785,10 @@ pub fn panel(app: &App, k: &Kit) -> El {
             .as_deref()
             .is_some_and(|root| !app.is_trusted(root))
         {
-            return page.child(faint("Git is off, because the folder is not trusted."));
+            return page.child(faint(match app.is_guest() {
+                true => "Only the owner of the room can use git here.",
+                false => "Git is off, because the folder is not trusted.",
+            }));
         }
         if !app.git.known {
             return page;

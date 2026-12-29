@@ -16,6 +16,12 @@ build: ## Build dist/kod for this system
 	mkdir -p dist
 	cp target/release/kod dist/kod
 
+.PHONY: build-server
+build-server: ## Build dist/kod-server, which connects people in rooms
+	cargo build --release --locked --package kod-server
+	mkdir -p dist
+	cp target/release/kod-server dist/kod-server
+
 .PHONY: build-windows
 build-windows: ## Build dist/kod.exe for Windows, from Linux or WSL
 	@cargo xwin --version >/dev/null 2>&1 || { echo "cargo-xwin is missing. Run: cargo install --locked cargo-xwin"; exit 1; }

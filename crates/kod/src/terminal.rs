@@ -400,16 +400,12 @@ impl App {
 
     pub fn new_terminal(&mut self, tx: &mut Tx) {
         // Shells run code from the folder too, such as git for the prompt.
-        if self
-            .root
-            .as_deref()
-            .is_some_and(|root| !self.is_trusted(root))
-        {
+        if self.local_root().is_some_and(|root| !self.is_trusted(root)) {
             self.notice = Some("Trust the folder to use a terminal in it".into());
             self.ask_trust();
             return;
         }
-        match self.start_terminal(self.root.clone(), None) {
+        match self.start_terminal(self.local_root().cloned(), None) {
             Ok(id) => self.show_terminal(id, tx),
             Err(e) => self.notice = Some(format!("Could not start a terminal: {e}")),
         }

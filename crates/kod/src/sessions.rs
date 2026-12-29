@@ -11,6 +11,7 @@ use kod_core::session::{self, Beside, Ended, Session, Store, Tab, Text};
 use rune::Tx;
 
 use crate::app::{App, Doc, DocId, Message};
+use crate::online::is_remote;
 use crate::picker::{PickerKind, Source};
 use crate::viewer::{self, Viewer};
 
@@ -85,6 +86,10 @@ struct RestoredTab {
 impl App {
     /// Opens a folder in this window, with its tabs.
     pub fn enter_folder(&mut self, root: PathBuf) {
+        if self.online.room.is_some() {
+            self.notice = Some("Leave the room before you open another folder".into());
+            return;
+        }
         if !root.is_dir() {
             self.notice = Some(format!("Could not open the folder {}", root.display()));
             return;
@@ -371,7 +376,7 @@ impl App {
         let panes = self.panes.layout.panes();
         let number = |pane| panes.iter().position(|own| *own == pane).unwrap_or(0);
         let mut session = Session {
-            root: self.root.clone(),
+            root: self.local_root().cloned(),
             layout: self.is_split().then(|| self.panes.layout.numbered()),
             shown: vec![None; panes.len()],
             pane: number(self.panes.active),
@@ -385,7 +390,9 @@ impl App {
                 Some(viewer) => matches!(viewer, Viewer::Image { .. } | Viewer::Pdf(_)),
             };
             let kept = doc.dirty || (doc.path.is_some() && !only_unsaved);
-            if !is_file || !kept {
+            // What a guest sees stays in the room.
+            let is_remote = doc.path.as_deref().is_some_and(is_remote);
+            if !is_file || !kept || is_remote {
                 continue;
             }
             if self.active == Some(doc.id) {

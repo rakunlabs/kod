@@ -375,7 +375,45 @@ You and the agents undo your own changes: `Ctrl+Z` leaves what an agent did. `Un
 
 Agents can only use files in the open folder, but not those in `.git`. That includes files such as `.env`. They can't run programs through kod, but language servers and linters can run code from files that an agent saves.
 
-Only programs of your user on this computer can connect. [`docs/online.md`](docs/online.md) has the plan for working together over the network.
+Only programs of your user on this computer can connect.
+
+### Working together
+
+Several people can work on the same files at the same time. This is off until you create or join a room, or turn it on under `Online` in the settings.
+
+1. Open a folder and choose `Create Room` in the Room menu. kod asks whether guests can write or only read.
+2. Choose `Copy Invitation` and send the link. Whoever has it can come in.
+3. The others choose `Join Room` and paste it, or run `kod join "LINK"`.
+
+You see the cursors and selections of the others, with their names. The number of people in the status bar opens a list: click a name to go there. As the owner, you can also remove people there, which changes the link. `Ctrl+Z` only takes back what you have done yourself.
+
+The files stay on the computer of the owner, and so do git, language servers and the terminal. A guest has no copy, and what they write goes into the owner's files. When the room closes, the owner keeps all changes, also those that nobody has saved. If the connection breaks, everybody can go on in the open files, and the changes are merged later.
+
+- Guests see all files of the folder, except those that git ignores and those that often have secrets, such as `.env` or `*.pem`. Look at what is in the folder before you invite somebody.
+- Invite only people you trust to write. A language server or a build on your computer can run what they change.
+- Guests don't have problems, completions from language servers, images or git yet. Agents of guests can't work in the room yet, but those of the owner can.
+
+#### The server
+
+Messages go through a server, `https://kod.cafe` by default. That one isn't running yet, so for now you need your own. The server can't read the messages: they are encrypted between the people in the room, and the key is in the part of the link after `#`. It sees the addresses of the people, and when and how much they send.
+
+Anyone can run a server. Each release has packages of `kod-server`, and `make build-server` builds it:
+
+```sh
+kod-server --listen 127.0.0.1:4455
+```
+
+It has no accounts and keeps nothing. Put a web server that has a certificate in front of it. With [Caddy](https://caddyserver.com), this is enough:
+
+```
+code.example.com {
+    reverse_proxy 127.0.0.1:4455
+}
+```
+
+Then set `online_server = "https://code.example.com"`. Guests don't have to: the link has the address in it.
+
+[`docs/online.md`](docs/online.md) has the plan for what comes next.
 
 ### Trust
 

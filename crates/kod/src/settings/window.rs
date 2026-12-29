@@ -13,6 +13,7 @@ use toml::{Table, Value};
 
 use super::{Settings, about, agents, languages, shortcuts};
 use crate::app::{App, DocId};
+use crate::online::COLORS;
 use crate::viewer::Viewer;
 
 /// The page is not wider than this.
@@ -42,6 +43,8 @@ pub enum Control {
     Switch,
     /// The values in the file, and what they are called.
     Choice(&'static [(&'static str, &'static str)]),
+    /// What to show while it is empty.
+    Text(&'static str),
     Number {
         from: f64,
         to: f64,
@@ -50,6 +53,16 @@ pub enum Control {
     /// A command that lets the user choose from a long list.
     List(Command),
 }
+
+const PEOPLE: [(&str, &str); COLORS.len()] = {
+    let mut names = [("", ""); COLORS.len()];
+    let mut at = 0;
+    while at < COLORS.len() {
+        names[at] = (COLORS[at].0, COLORS[at].1);
+        at += 1;
+    }
+    names
+};
 
 pub const ENTRIES: &[Entry] = &[
     Entry {
@@ -247,6 +260,34 @@ pub const ENTRIES: &[Entry] = &[
         control: Control::Switch,
     },
     Entry {
+        name: "online",
+        group: "Online",
+        title: "Work with others",
+        help: "Create rooms for a folder, or join those of others, with the Room menu.",
+        control: Control::Switch,
+    },
+    Entry {
+        name: "online_server",
+        group: "Online",
+        title: "Server",
+        help: "It passes messages on for rooms that you create, and can't read them. Anyone can run one.",
+        control: Control::Text("https://kod.cafe"),
+    },
+    Entry {
+        name: "online_name",
+        group: "Online",
+        title: "Your name",
+        help: "What others see at your cursor. An empty one is your name on this computer.",
+        control: Control::Text("Name"),
+    },
+    Entry {
+        name: "online_color",
+        group: "Online",
+        title: "Your color",
+        help: "You get another one if somebody in the room has it already.",
+        control: Control::Choice(&PEOPLE),
+    },
+    Entry {
         name: "check_updates",
         group: ABOUT,
         title: "Look for updates",
@@ -259,6 +300,8 @@ pub struct SettingsPage {
     query: TextEdit,
     /// What is being typed in the number fields, by the setting's name.
     numbers: HashMap<&'static str, NumberFieldState>,
+    /// The same for text. Those that are not here show what is in use.
+    texts: HashMap<&'static str, TextEdit>,
     section: &'static str,
     /// The command that waits for its new shortcut.
     pub recording: Option<Command>,
@@ -274,6 +317,7 @@ impl Default for SettingsPage {
             numbers: numbers
                 .map(|entry| (entry.name, NumberFieldState::empty()))
                 .collect(),
+            texts: HashMap::new(),
             section: ENTRIES[0].group,
             recording: None,
             languages: languages::LanguagesPage::default(),
@@ -303,6 +347,25 @@ impl App {
             }
         };
         self.select(id, tx);
+    }
+
+    /// Puts a text that was typed into the settings.
+    fn take_text(&mut self, name: &'static str) {
+        let Some(typed) = self.settings_page.texts.remove(name) else {
+            return;
+        };
+        let new = typed.text.trim();
+        let table = self.config.settings.table();
+        if table.get(name).and_then(Value::as_str) == Some(new) {
+            return;
+        }
+        if name == "online_server"
+            && let Err(e) = kod_room::server_address(new)
+        {
+            self.notice = Some(e);
+            return;
+        }
+        self.change_setting(name, new);
     }
 
     pub fn open_about(&mut self, tx: &mut Tx) {
@@ -545,6 +608,25 @@ fn control(entry: &'static Entry, page: &SettingsPage, value: Option<&Value>, k:
                 })
                 .build(k)
         }
+        &Control::Text(placeholder) => {
+            let used = value.and_then(Value::as_str).unwrap_or_default();
+            let own = TextEdit::new(used);
+            let edit = page.texts.get(name).unwrap_or(&own);
+            let start = used.to_owned();
+            TextInput::new(edit)
+                .label(entry.title)
+                .placeholder(placeholder)
+                .width(Some(260.0))
+                .on_edit(move |app: &mut App| {
+                    let texts = &mut app.settings_page.texts;
+                    texts
+                        .entry(name)
+                        .or_insert_with(|| TextEdit::new(start.clone()))
+                })
+                .on_submit(move |app: &mut App, _| app.take_text(name))
+                .on_blur(move |app: &mut App, _| app.take_text(name))
+                .build(k)
+        }
         &Control::List(command) => {
             let value = value.and_then(Value::as_str).unwrap_or_default();
             Button::new(if value.is_empty() { SAME_FONT } else { value })
@@ -591,7 +673,7 @@ mod tests {
             match &entry.control {
                 Control::Switch => assert!(value.is_bool(), "{}", entry.name),
                 Control::Number { .. } => assert!(value.is_float(), "{}", entry.name),
-                Control::List(_) => assert!(value.is_str(), "{}", entry.name),
+                Control::List(_) | Control::Text(_) => assert!(value.is_str(), "{}", entry.name),
                 Control::Choice(choices) => {
                     for (id, _) in *choices {
                         let text = format!("{} = \"{id}\"", entry.name);

@@ -1,0 +1,553 @@
+//! Runs a room, or takes part in one, on a thread of its own.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use tokio::runtime::Builder;
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
+use tokio::time::timeout;
+
+use crate::crypt::{self, Channel, Handshake, Keys};
+use crate::files::{self, Files, Left, Verdict};
+use crate::invite::{self, Invite};
+use crate::message::{OWNER, Rights, ToGuest, ToHost};
+use crate::net::{self, Net};
+
+/// What the server says about a message for the owner, see `kod-server`.
+const JOINED: u8 = 0;
+const MESSAGE: u8 = 1;
+const LEFT: u8 = 2;
+const HEAD: usize = 5;
+/// How many messages can wait until they are looked at.
+const WAITING: usize = 256;
+/// How long the last messages may take.
+const GOODBYE: Duration = Duration::from_secs(2);
+/// So often the owner may refuse before a guest gives up. A connection can also just break.
+const MAX_REFUSED: usize = 3;
+
+pub enum Event {
+    Online,
+    /// Not connected, and why. It tries again by itself.
+    Offline(String),
+    Message(ToGuest),
+    /// The link is another one now.
+    Invite(Invite),
+    /// It is over.
+    Closed(Closed),
+}
+
+pub struct Closed {
+    /// Empty if the user wanted it.
+    pub reason: String,
+    /// The files that were open. Only the owner gets them.
+    pub left: Vec<Left>,
+}
+
+enum Order {
+    Send(ToHost),
+    Remove(u32),
+    Close,
+}
+
+/// A place in a room. Dropping it leaves the room.
+pub struct Connection {
+    orders: UnboundedSender<Order>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Connection {
+    pub fn send(&self, message: ToHost) {
+        self.orders.send(Order::Send(message)).ok();
+    }
+
+    /// Only does something for the owner.
+    pub fn remove(&self, who: u32) {
+        self.orders.send(Order::Remove(who)).ok();
+    }
+
+    /// Ends the room or leaves it. [`Event::Closed`] comes when that is done.
+    pub fn close(&self) {
+        self.orders.send(Order::Close).ok();
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.close();
+        if let Some(thread) = self.thread.take() {
+            // So that the last changes still get out.
+            thread.join().ok();
+        }
+    }
+}
+
+fn start<F: Future<Output = Closed>>(
+    on_event: impl Fn(Event) + Clone + Send + 'static,
+    run: impl FnOnce(UnboundedReceiver<Order>) -> F + Send + 'static,
+) -> Result<Connection, String> {
+    let (orders, taken) = unbounded_channel();
+    let runtime = Builder::new_current_thread().enable_all().build();
+    let runtime = runtime.map_err(|e| e.to_string())?;
+    let work = move || {
+        let closed = runtime.block_on(run(taken));
+        // A search may still run.
+        runtime.shutdown_background();
+        on_event(Event::Closed(closed));
+    };
+    let thread = thread::Builder::new().name("kod-room".into()).spawn(work);
+    Ok(Connection {
+        orders,
+        thread: Some(thread.map_err(|e| e.to_string())?),
+    })
+}
+
+enum Guest {
+    /// Its first message has not come.
+    New,
+    In(Box<Channel>),
+}
+
+struct Host<F> {
+    files: Files,
+    keys: Keys,
+    invite: Invite,
+    guests: HashMap<u32, Guest>,
+    net: Option<UnboundedSender<Vec<u8>>>,
+    on_event: F,
+}
+
+/// Makes a room for a folder. Returns the first link to it, too.
+pub fn host(
+    root: PathBuf,
+    rights: Rights,
+    server: &str,
+    on_event: impl Fn(Event) + Clone + Send + 'static,
+) -> Result<(Connection, Invite), String> {
+    let keys = Keys::new()?;
+    let (mut token, mut secret) = ([0; 32], [0; 32]);
+    getrandom::fill(&mut token).map_err(|e| e.to_string())?;
+    getrandom::fill(&mut secret).map_err(|e| e.to_string())?;
+    let invite = Invite {
+        server: invite::server(server)?,
+        room: invite::room_of(&token),
+        secret,
+        owner: keys.public,
+    };
+    let first = invite.clone();
+    let tell = on_event.clone();
+    let run = move |orders| async move {
+        let (sender, net) = channel(WAITING);
+        let token = URL_SAFE_NO_PAD.encode(token);
+        let link = tokio::spawn(net::keep(invite.socket(true), Some(token), sender));
+        let mut host = Host {
+            files: Files::new(root, rights),
+            keys,
+            invite,
+            guests: HashMap::new(),
+            net: None,
+            on_event: tell,
+        };
+        let reason = host.run(orders, net).await;
+        host.end(&reason);
+        timeout(GOODBYE, link).await.ok();
+        let left = host.files.left();
+        Closed { reason, left }
+    };
+    Ok((start(on_event, run)?, first))
+}
+
+impl<F: Fn(Event)> Host<F> {
+    /// Returns why it ended.
+    async fn run(
+        &mut self,
+        mut orders: UnboundedReceiver<Order>,
+        mut net: Receiver<Net>,
+    ) -> String {
+        let (found, mut results) = unbounded_channel();
+        let (listed, mut listings) = unbounded_channel();
+        let mut listing = false;
+        loop {
+            let from = tokio::select! {
+                order = orders.recv() => match order {
+                    Some(Order::Send(message)) => Some((OWNER, message)),
+                    Some(Order::Remove(who)) => {
+                        self.remove(who);
+                        None
+                    }
+                    Some(Order::Close) | None => return String::new(),
+                },
+                Some(net) = net.recv() => self.on_net(net),
+                Some(new) = listings.recv() => {
+                    listing = false;
+                    self.files.listed(new);
+                    None
+                }
+                Some((who, message)) = results.recv() => {
+                    self.files.out.push((who, message));
+                    None
+                }
+            };
+            if let Some((who, message)) = from {
+                match self.files.handle(who, message) {
+                    Verdict::Fine => {}
+                    Verdict::Remove(_) => self.drop_guest(who),
+                    Verdict::Broken => {
+                        return "A change could not be read, so the room was closed".into();
+                    }
+                }
+            }
+            if let Some(search) = self.files.search.take() {
+                let found = found.clone();
+                tokio::task::spawn_blocking(move || search.run().map(|answer| found.send(answer)));
+            }
+            if self.files.stale && !listing {
+                (listing, self.files.stale) = (true, false);
+                let (root, listed) = (self.files.root(), listed.clone());
+                tokio::task::spawn_blocking(move || listed.send(files::list(&root)));
+            }
+            self.flush();
+        }
+    }
+
+    /// Returns a message of a guest.
+    fn on_net(&mut self, net: Net) -> Option<(u32, ToHost)> {
+        let frame = match net {
+            Net::Up(sender) => {
+                self.net = Some(sender);
+                (self.on_event)(Event::Online);
+                return None;
+            }
+            Net::Down(why) => {
+                self.net = None;
+                for who in std::mem::take(&mut self.guests).into_keys() {
+                    self.files.leave(who);
+                }
+                (self.on_event)(Event::Offline(why));
+                return None;
+            }
+            Net::Frame(frame) => frame,
+        };
+        let (head, frame) = frame.split_first_chunk::<HEAD>()?;
+        let [kind, who @ ..] = *head;
+        let who = u32::from_be_bytes(who);
+        match kind {
+            // The server must not be able to speak for the owner.
+            JOINED if who != OWNER => {
+                self.guests.insert(who, Guest::New);
+            }
+            LEFT => {
+                self.guests.remove(&who);
+                self.files.leave(who);
+            }
+            MESSAGE => match self.guests.get_mut(&who) {
+                Some(Guest::New) => match crypt::accept(&self.keys, &self.invite, frame) {
+                    Some((channel, answer, same)) => {
+                        self.send(who, &answer);
+                        self.guests.insert(who, Guest::In(Box::new(channel)));
+                        if !same {
+                            self.drop_guest(who);
+                        }
+                    }
+                    None => self.drop_guest(who),
+                },
+                Some(Guest::In(channel)) => match channel.open(frame) {
+                    Ok(message) => return Some((who, message?)),
+                    Err(_) => self.drop_guest(who),
+                },
+                None => {}
+            },
+            _ => {}
+        }
+        None
+    }
+
+    fn send_as(&self, kind: u8, who: u32, frame: &[u8]) {
+        if let Some(net) = &self.net {
+            let mut out = Vec::with_capacity(HEAD + frame.len());
+            out.push(kind);
+            out.extend(who.to_be_bytes());
+            out.extend(frame);
+            net.send(out).ok();
+        }
+    }
+
+    fn send(&self, who: u32, frame: &[u8]) {
+        self.send_as(MESSAGE, who, frame);
+    }
+
+    fn drop_guest(&mut self, who: u32) {
+        self.guests.remove(&who);
+        self.files.leave(who);
+        self.send_as(LEFT, who, &[]);
+    }
+
+    fn flush(&mut self) {
+        for (who, message) in std::mem::take(&mut self.files.out) {
+            if who == OWNER {
+                (self.on_event)(Event::Message(message));
+                continue;
+            }
+            let Some(Guest::In(channel)) = self.guests.get_mut(&who) else {
+                continue;
+            };
+            match channel.seal(&message) {
+                Ok(frames) => {
+                    for frame in frames {
+                        self.send(who, &frame);
+                    }
+                }
+                Err(_) => self.drop_guest(who),
+            }
+        }
+    }
+
+    /// Removes a guest, who can't come back with the link that they have.
+    fn remove(&mut self, who: u32) {
+        if who == OWNER || !self.guests.contains_key(&who) {
+            return;
+        }
+        let mut secret = [0; 32];
+        if getrandom::fill(&mut secret).is_err() {
+            return;
+        }
+        let reason = "The owner has removed you from the room".into();
+        self.files.out.push((who, ToGuest::Ended(reason)));
+        self.flush();
+        self.drop_guest(who);
+        self.invite.secret = secret;
+        for &other in self.guests.keys() {
+            self.files.out.push((other, ToGuest::Secret(secret)));
+        }
+        (self.on_event)(Event::Invite(self.invite.clone()));
+    }
+
+    fn end(&mut self, reason: &str) {
+        let reason = match reason.is_empty() {
+            true => "The owner has closed the room",
+            false => reason,
+        };
+        self.files.out.clear();
+        for &who in self.guests.keys() {
+            self.files.out.push((who, ToGuest::Ended(reason.into())));
+        }
+        self.flush();
+        self.net = None;
+    }
+}
+
+/// Goes into a room. `hello` is sent each time that it connects.
+pub fn join(
+    invite: Invite,
+    hello: ToHost,
+    on_event: impl Fn(Event) + Clone + Send + 'static,
+) -> Result<Connection, String> {
+    let tell = on_event.clone();
+    let run = move |orders| async move {
+        let (sender, net) = channel(WAITING);
+        let link = tokio::spawn(net::keep(invite.socket(false), None, sender));
+        let reason = visit(invite, &hello, orders, net, tell).await;
+        timeout(GOODBYE, link).await.ok();
+        Closed {
+            reason,
+            left: Vec::new(),
+        }
+    };
+    start(on_event, run)
+}
+
+/// Returns why it ended.
+async fn visit(
+    mut invite: Invite,
+    hello: &ToHost,
+    mut orders: UnboundedReceiver<Order>,
+    mut net: Receiver<Net>,
+    on_event: impl Fn(Event),
+) -> String {
+    let mut sender: Option<UnboundedSender<Vec<u8>>> = None;
+    let mut handshake: Option<Handshake> = None;
+    let mut channel: Option<Channel> = None;
+    let mut refused = 0;
+    let send = |channel: &mut Channel, sender: &UnboundedSender<Vec<u8>>, message: &ToHost| {
+        for frame in channel.seal(message)? {
+            sender.send(frame).ok();
+        }
+        Ok::<_, String>(())
+    };
+    loop {
+        let came = tokio::select! {
+            // What the user did last goes out before leaving, as orders come in order.
+            order = orders.recv() => {
+                let Some(Order::Send(message)) = order else {
+                    if matches!(order, Some(Order::Remove(_))) {
+                        continue;
+                    }
+                    return String::new();
+                };
+                // The window sends it again after a break, see [`Event::Online`].
+                if let (Some(channel), Some(sender)) = (&mut channel, &sender)
+                    && let Err(e) = send(channel, sender, &message)
+                {
+                    return format!("Could not send to the room: {e}");
+                }
+                continue;
+            }
+            Some(came) = net.recv() => came,
+        };
+        match came {
+            Net::Up(up) => {
+                match Handshake::start(&invite) {
+                    Ok((started, first)) => {
+                        up.send(first).ok();
+                        handshake = Some(started);
+                    }
+                    Err(e) => return e,
+                }
+                sender = Some(up);
+            }
+            Net::Down(why) => {
+                if handshake.take().is_some() {
+                    refused += 1;
+                    if refused == MAX_REFUSED {
+                        return "The room does not accept this link. It may be an old one".into();
+                    }
+                }
+                (sender, channel) = (None, None);
+                on_event(Event::Offline(why));
+            }
+            Net::Frame(frame) => {
+                if let Some(handshake) = handshake.take() {
+                    let mut new = match handshake.finish(&frame) {
+                        Ok(new) => new,
+                        Err(e) => return e,
+                    };
+                    refused = 0;
+                    if let Some(sender) = &sender
+                        && let Err(e) = send(&mut new, sender, hello)
+                    {
+                        return e;
+                    }
+                    channel = Some(new);
+                    on_event(Event::Online);
+                    continue;
+                }
+                let Some(channel) = &mut channel else {
+                    continue;
+                };
+                match channel.open(&frame) {
+                    Ok(None) => {}
+                    Ok(Some(ToGuest::Ended(why))) => return why,
+                    Ok(Some(ToGuest::Secret(secret))) => {
+                        invite.secret = secret;
+                        on_event(Event::Invite(invite.clone()));
+                    }
+                    Ok(Some(message)) => on_event(Event::Message(message)),
+                    Err(_) => return "A message of the room could not be read".into(),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::mpsc::{self, Receiver};
+
+    use super::*;
+    use crate::message::Known;
+
+    fn start_server() -> String {
+        let (sender, at) = mpsc::channel();
+        thread::spawn(move || {
+            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                sender.send(listener.local_addr().unwrap()).unwrap();
+                kod_server::serve(listener, kod_server::Limits::default()).await;
+            });
+        });
+        format!("http://{}", at.recv().unwrap())
+    }
+
+    fn until<T>(events: &Receiver<Event>, mut wanted: impl FnMut(Event) -> Option<T>) -> T {
+        loop {
+            let event = events.recv_timeout(Duration::from_secs(20));
+            if let Some(found) = wanted(event.expect("the event did not come")) {
+                return found;
+            }
+        }
+    }
+
+    fn hello(name: &str) -> ToHost {
+        let name = name.into();
+        ToHost::Hello { name, color: 1 }
+    }
+
+    fn people(events: &Receiver<Event>, count: usize) -> Vec<String> {
+        until(events, |event| match event {
+            Event::Message(ToGuest::People(people)) if people.len() == count => {
+                Some(people.into_iter().map(|person| person.name).collect())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn people_meet_in_a_room() {
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let rights = Rights { write: true };
+        let (sender, owner_events) = mpsc::channel();
+        let tell = move |event| drop(sender.send(event));
+        let (owner, invite) = host(dir.path().into(), rights, &server, tell).unwrap();
+        owner.send(hello("Ada"));
+        until(&owner_events, |e| matches!(e, Event::Online).then_some(()));
+
+        let enter = |invite: &Invite, name: &str| {
+            let (sender, events) = mpsc::channel();
+            let tell = move |event| drop(sender.send(event));
+            (join(invite.clone(), hello(name), tell).unwrap(), events)
+        };
+        let (bob, bob_events) = enter(&invite, "Bob");
+        assert_eq!(people(&bob_events, 2), ["Ada", "Bob"]);
+        let (_eve, eve_events) = enter(&invite, "Eve");
+        people(&eve_events, 3);
+        people(&owner_events, 3);
+
+        let (path, known) = ("a.txt".to_owned(), Known::Nothing);
+        bob.send(ToHost::Open { path, known });
+        until(&bob_events, |event| match event {
+            Event::Message(ToGuest::Opened { result, .. }) => Some(result.unwrap()),
+            _ => None,
+        });
+
+        // Whoever is removed can't come back with the same link, but the others can.
+        owner.remove(2);
+        let over = |event| match event {
+            Event::Closed(closed) => Some(closed.reason),
+            _ => None,
+        };
+        assert!(until(&eve_events, over).contains("removed"));
+        let new = until(&bob_events, |event| match event {
+            Event::Invite(invite) => Some(invite),
+            _ => None,
+        });
+        let (_again, again_events) = enter(&invite, "Eve");
+        assert!(until(&again_events, over).contains("old"));
+        let (_dan, dan_events) = enter(&new, "Dan");
+        assert_eq!(people(&dan_events, 3), ["Ada", "Bob", "Dan"]);
+
+        owner.close();
+        assert!(until(&bob_events, over).contains("closed"));
+        let left = until(&owner_events, |event| match event {
+            Event::Closed(closed) => Some(closed.left),
+            _ => None,
+        });
+        assert_eq!(left.len(), 1);
+    }
+}

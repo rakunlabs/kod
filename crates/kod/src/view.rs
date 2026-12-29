@@ -38,6 +38,7 @@ use crate::lsp::{Origin, Show, What};
 use crate::menu;
 use crate::minimap;
 use crate::modes;
+use crate::online;
 use crate::paints;
 use crate::panes;
 use crate::peek;
@@ -420,7 +421,7 @@ fn tab_bar(app: &App, pane: usize, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El
                 tab.child(mark.h(2.0).fill(unsaved).key("unsaved"))
             });
         match &doc.path {
-            Some(path) => item.help(path.display().to_string()),
+            Some(path) => item.help(online::shown_path(path)),
             None => item,
         }
     });
@@ -621,9 +622,11 @@ fn editor(
             IndentStyle::Tab => EditorIndent::Tabs,
         })
         .auto_close_pairs(true)
+        .read_only(!app.can_write(doc))
         .reveal_caret_on_focus(false)
         .text_highlights(name_colors(doc, colored, syntax))
         .text_highlights(paints::marks(doc, k))
+        .text_highlights(online::marks(app, doc))
         .text_highlights(word_highlights(app, doc, k))
         .text_highlights(if active {
             find_highlights(app, k)
@@ -1128,6 +1131,7 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::Stash => ("Stash Changes", "Message, if you like"),
         PickerKind::History => ("File History", "Commit, author or date"),
         PickerKind::Rename => ("Rename", "New name"),
+        PickerKind::JoinRoom => ("Join Room", "Invitation, such as https://kod.cafe/r/…"),
         PickerKind::Actions => ("Fix or Change", "Change"),
         PickerKind::Ex => ("Command", "Such as w, q, 12 or %s/old/new/g"),
         PickerKind::Pattern { split: false } => ("Select Matches", "Pattern"),
@@ -1140,6 +1144,8 @@ fn picker_dialog(app: &App, picker: &Picker, k: &Kit, layer: &mut Vec<El>) {
         _ if needs_folder => "Open a folder first",
         PickerKind::Line => "Type a line number, such as 12 or 12:5",
         PickerKind::Rename => "Type the new name",
+        PickerKind::JoinRoom if picker.query.text.is_empty() => "Paste the invitation",
+        PickerKind::JoinRoom => "Not an invitation, or a part of it is missing",
         PickerKind::NewBranch => "Type the name of the branch",
         PickerKind::Ex if picker.query.text.trim().is_empty() => "Type a command",
         PickerKind::Ex => "Not a command",
@@ -1312,6 +1318,7 @@ fn picker_row(
         Choice::Condition(condition) => PopupItem::new(id, format!("Stop when {condition}")),
         Choice::Ex(command) => PopupItem::new(id, command.title()),
         Choice::Pattern(pattern) => PopupItem::new(id, format!("Use {pattern}")),
+        Choice::Join(_) => PopupItem::new(id, "Join the room"),
         Choice::Rename(name) => PopupItem::new(id, format!("Rename to {name}")),
         Choice::Action(at) => {
             let Source::Offers(offers) = source else {
@@ -1389,6 +1396,7 @@ fn welcome(k: &Kit) -> El {
             .child(button(Command::OpenRecent))
             .child(button(Command::OpenFile))
             .child(button(Command::NewFile))
+            .child(button(Command::JoinRoom))
             .child(button(Command::ShowCommands)),
     )
 }
@@ -1571,6 +1579,7 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 );
         }
     }
+    right = right.children(online::status(app, k, layer));
     right = right.child(status::zoom_menu(app, k, layer));
     row()
         .key("status")
@@ -1614,7 +1623,7 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
         Prompt::Quit | Prompt::CloseTabs => {
             let count = match prompt {
                 Prompt::CloseTabs => app.unsaved_closing(),
-                _ => app.docs.iter().filter(|doc| doc.dirty).count(),
+                _ => app.docs.iter().filter(|doc| app.would_lose(doc)).count(),
             };
             let files = if count == 1 {
                 "1 file".into()
@@ -1739,8 +1748,42 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
                 "Trust",
             )
         }
+        Prompt::CreateRoom => {
+            let folder = app.root.as_deref().map(folder_name).unwrap_or_default();
+            (
+                format!("Create a room for {folder}?"),
+                format!(
+                    "Everybody with the invitation can see the files of the folder, except those \
+                     that git ignores and those with secrets, such as .env. The messages go through \
+                     {}, which can't read them.\n\nInvite only people you trust. If they can write, \
+                     language servers and other programs on your computer may run what they change.",
+                    app.config.settings.online_server
+                ),
+                "Guests Only Read",
+                "Guests Can Write",
+            )
+        }
+        Prompt::JoinRoom => {
+            let server = app
+                .online
+                .asked
+                .as_ref()
+                .map(|invite| invite.server.as_str());
+            (
+                "Join the room?".into(),
+                format!(
+                    "You connect through {}. The others see your name, and where you are in the \
+                     files. What you write goes into the files of the owner. The room takes the \
+                     place of the folder in this window.",
+                    server.unwrap_or_default()
+                ),
+                "",
+                "Join",
+            )
+        }
     };
     let trust = prompt == Prompt::Trust;
+    let plain = trust || prompt == Prompt::CreateRoom;
     // These can come while the user types, or can't be undone.
     let careful = matches!(
         prompt,
@@ -1760,7 +1803,7 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
         .children((!trust).then_some(cancel))
         .children((!discard.is_empty()).then(|| {
             Button::new(discard)
-                .variant(if trust {
+                .variant(if plain {
                     ButtonVariant::Neutral
                 } else {
                     ButtonVariant::Danger

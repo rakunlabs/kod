@@ -11,6 +11,7 @@ use ignore::WalkState;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
 
 use crate::{file, workspace};
 
@@ -26,7 +27,7 @@ pub fn escape(text: &str) -> String {
 }
 
 /// How to understand the text to search for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Options {
     pub case: bool,
     pub word: bool,
@@ -132,7 +133,7 @@ impl Query {
 }
 
 /// A match in a file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Match {
     /// Relative to the root, separated by `/`.
     pub path: String,
@@ -144,7 +145,7 @@ pub struct Match {
     pub preview: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Matches {
     pub matches: Vec<Match>,
     pub truncated: bool,

@@ -50,7 +50,7 @@ jobs:
           version: 0.17.1
       - if: runner.os == 'Windows'
         run: scripts/get-ghostty
-      - run: cargo build --release --locked --package kod --target "$TARGET"
+      - run: cargo build --release --locked --package kod --package kod-server --target "$TARGET"
       - name: Package
         run: |
           mkdir dist
@@ -62,6 +62,10 @@ jobs:
               (cd dist && 7z a "kod-$NAME.zip" kod.exe kod LICENSE README.md OpenMono-OFL.txt Inter-OFL.txt font-licenses && rm -r kod.exe kod LICENSE README.md OpenMono-OFL.txt Inter-OFL.txt font-licenses)
               ;;
             *) tar -czf "dist/kod-$NAME.tar.gz" -C "$out" kod -C "$PWD" LICENSE README.md -C assets/fonts OpenMono-OFL.txt Inter-OFL.txt nerd ;;
+          esac
+          case "$NAME" in
+            windows-*) (cd "$out" && 7z a "$GITHUB_WORKSPACE/dist/kod-server-$NAME.zip" kod-server.exe) ;;
+            *) tar -czf "dist/kod-server-$NAME.tar.gz" -C "$out" kod-server -C "$PWD" LICENSE ;;
           esac
       - uses: actions/upload-artifact@v4
         with:

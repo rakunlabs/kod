@@ -72,6 +72,11 @@ macro_rules! commands {
                 number.checked_sub(1)
             }
 
+            /// Whether it is about working with others.
+            pub fn is_for_rooms(self) -> bool {
+                self.id().starts_with("room.")
+            }
+
             /// Whether it is about running a program in a debugger.
             pub fn is_for_debugger(self) -> bool {
                 self.id().starts_with("debug.")
@@ -298,6 +303,10 @@ commands! {
     RedoAgent, "agent.redo", "Redo Agent's Last Change", [];
     FollowAgent, "agent.follow", "Follow Agent", [];
     ClearHighlights, "agent.clear_highlights", "Clear Agent's Highlights", [];
+    CreateRoom, "room.create", "Create Room", [];
+    JoinRoom, "room.join", "Join Room", [];
+    CopyInvitation, "room.copy_invitation", "Copy Invitation", [];
+    LeaveRoom, "room.leave", "Leave or Close Room", [];
     ToggleTerminal, "terminal.toggle", "Toggle Terminal", ["ctrl+`", "mod+j"];
     NewTerminal, "terminal.new", "New Terminal", ["ctrl+shift+`"];
     MaximizeTerminal, "terminal.maximize", "Maximize or Restore Terminal", [];

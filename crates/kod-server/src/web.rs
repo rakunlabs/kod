@@ -1,0 +1,89 @@
+//! What a browser gets, such as when somebody clicks an invitation.
+
+use std::time::Duration;
+
+use tokio::io::{self, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::sleep;
+
+const MAX_HEAD: usize = 16 * 1024;
+const PAGE: &str = include_str!("room.html");
+
+/// The start of a request, which stays in the stream.
+pub async fn head(stream: &TcpStream) -> Option<String> {
+    let mut buffer = vec![0; MAX_HEAD];
+    let mut known = 0;
+    loop {
+        let count = stream.peek(&mut buffer).await.ok()?;
+        let read = &buffer[..count];
+        if read.windows(4).any(|end| end == b"\r\n\r\n") {
+            return Some(String::from_utf8_lossy(read).into_owned());
+        }
+        if count == MAX_HEAD || count == 0 {
+            return None;
+        }
+        // It returns at once as long as there is anything.
+        if count == known {
+            sleep(Duration::from_millis(20)).await;
+        }
+        known = count;
+    }
+}
+
+pub fn wants_socket(head: &str) -> bool {
+    let mut lines = head.lines().filter_map(|line| line.split_once(':'));
+    lines.any(|(name, value)| {
+        name.eq_ignore_ascii_case("upgrade") && value.trim().eq_ignore_ascii_case("websocket")
+    })
+}
+
+pub async fn answer(stream: &mut TcpStream, head: &str) -> io::Result<()> {
+    let path = head.split(' ').nth(1).unwrap_or_default();
+    let (status, kind, body) = match path {
+        "/health" => ("200 OK", "text/plain", "ok\n"),
+        "/" => ("200 OK", "text/html", PAGE),
+        _ if path.starts_with("/r/") => ("200 OK", "text/html", PAGE),
+        _ => ("404 Not Found", "text/plain", "Not found\n"),
+    };
+    let body = if head.starts_with("HEAD ") { "" } else { body };
+    let answer = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n\
+         Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(answer.as_bytes()).await?;
+    // Closing with something unread would reset the connection before the answer is there.
+    let mut rest = vec![0; MAX_HEAD];
+    stream.try_read(&mut rest).ok();
+    stream.shutdown().await
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn answers_browsers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(crate::serve(listener, crate::Limits::default()));
+        for (path, status) in [("/r/abc", "200"), ("/health", "200"), ("/x", "404")] {
+            let mut stream = TcpStream::connect(at).await.unwrap();
+            let request = format!("GET {path} HTTP/1.1\r\n");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            sleep(Duration::from_millis(50)).await;
+            stream.write_all(b"Host: x\r\n\r\n").await.unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status}")),
+                "{answer}"
+            );
+        }
+    }
+}

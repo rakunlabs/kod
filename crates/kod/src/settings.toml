@@ -88,3 +88,16 @@
 
 # Let AI agents that you start use the open files and the language servers, through "kod mcp".
 # agents = false
+
+# Let this window go into rooms, where several people work on the same files.
+# online = false
+
+# The server that passes messages on to the others. It can't read them. Anyone can run one, see kod-server.
+# online_server = "https://kod.cafe"
+
+# The name that others see. An empty one is your name on this computer.
+# online_name = ""
+
+# The color of your cursor for others: "blue", "orange", "green", "pink", "purple" or "teal". You get
+# another one if somebody in the room has it already.
+# online_color = "blue"

@@ -205,6 +205,14 @@ const TERMINAL: Entries = &[
     Some(Command::CloseTerminal),
 ];
 
+const ROOM: Entries = &[
+    Some(Command::CreateRoom),
+    Some(Command::JoinRoom),
+    None,
+    Some(Command::CopyInvitation),
+    Some(Command::LeaveRoom),
+];
+
 pub fn items(enabled: impl Fn(Command) -> bool) -> Vec<MenuItem<App>> {
     let own = !cfg!(target_os = "macos");
     let menus = [
@@ -218,6 +226,7 @@ pub fn items(enabled: impl Fn(Command) -> bool) -> Vec<MenuItem<App>> {
         ("Git", 'i', true, GIT),
         ("Debug", 'd', true, DEBUG),
         ("Terminal", 't', true, TERMINAL),
+        ("Room", 'r', true, ROOM),
     ];
     let mut items = Vec::new();
     for (menu, key, _, entries) in menus.into_iter().filter(|(_, _, shown, _)| *shown) {

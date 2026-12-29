@@ -13,6 +13,7 @@ use rune_kit::Kit;
 
 use crate::app::{App, Doc, DocId, Message};
 use crate::guides::{PAD_X, PAD_Y};
+use crate::online::is_remote;
 use crate::theme;
 
 /// Larger texts get no buttons.
@@ -96,7 +97,7 @@ pub fn values(file: &Path, project: &Path, name: &str) -> Vec<(&'static str, Str
 impl App {
     /// Looks for what can be run in the active document when its text is new.
     pub fn sync_runs(&mut self) -> bool {
-        let shown = self.config.settings.run_buttons;
+        let shown = self.config.settings.run_buttons && !self.is_guest();
         let Some(doc) = self.active.and_then(|id| self.doc_mut(id)) else {
             return false;
         };
@@ -242,6 +243,10 @@ impl App {
 
     /// Saves the files of a project before something runs in it. Returns whether that is allowed.
     pub fn save_to_run(&mut self, project: &Path, tx: &mut Tx) -> bool {
+        if is_remote(project) {
+            self.notice = Some("Programs only run on the computer of the owner".into());
+            return false;
+        }
         if !self.is_trusted(project) {
             self.notice = Some("Trust the folder to run a program in it".into());
             self.ask_trust();

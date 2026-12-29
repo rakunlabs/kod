@@ -16,6 +16,7 @@ use crate::colors;
 use crate::conflicts;
 use crate::long::{MAX_WIDTH, width};
 use crate::lsp::hints;
+use crate::online;
 use crate::rows::Rows;
 use crate::runs;
 
@@ -201,6 +202,7 @@ pub fn draw(editor: &mut El, app: &App, doc: &Doc, scroll: f32, height: f32, k: 
     hints::draw(editor, app, doc, lines, k);
     let mut buttons = runs::buttons(app, doc, lines, k);
     buttons.extend(conflicts::buttons(app, doc, lines, k));
+    buttons.extend(online::carets(app, doc, lines, k));
     if let Some(pane) = find(editor, "code-pane") {
         // The text is the last one.
         let at = pane.children.len().saturating_sub(1);

@@ -9,6 +9,7 @@ use rune::{El, PointerPress, Span, Tx};
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem};
 
 use crate::app::{App, DocId, Place, Prompt};
+use crate::online::shown_path;
 use crate::view::shortcut;
 
 /// A menu that a right click opened.
@@ -220,7 +221,7 @@ impl App {
             Command::SplitDown => self.split(id, Side::Down, tx),
             Command::CopyPath => {
                 if let Some(path) = self.doc(id).and_then(|doc| doc.path.as_ref()) {
-                    tx.copy(path.display().to_string());
+                    tx.copy(shown_path(path));
                 }
             }
             Command::CopyRelativePath => {
@@ -246,7 +247,7 @@ impl App {
 
     fn unsaved_in(&self, ids: &[DocId]) -> usize {
         let docs = self.docs.iter();
-        docs.filter(|doc| doc.dirty && ids.contains(&doc.id))
+        docs.filter(|doc| self.would_lose(doc) && ids.contains(&doc.id))
             .count()
     }
 
@@ -263,7 +264,7 @@ impl App {
         let mut unsaved = None;
         for id in std::mem::take(&mut self.closing) {
             let Some(doc) = self.doc(id) else { continue };
-            if !doc.dirty && !doc.is_saving() {
+            if !self.would_lose(doc) && !doc.is_saving() {
                 self.remove(id, tx);
                 continue;
             }

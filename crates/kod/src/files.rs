@@ -13,6 +13,7 @@ use rune::{
 use rune_kit::{FileNode, Kit, TreeRow};
 
 use crate::app::{App, DocId, Message, Prompt};
+use crate::online::is_remote;
 use crate::scm::Side;
 use crate::tabs::{ContextMenu, Target};
 
@@ -110,6 +111,10 @@ impl App {
 
     pub fn can_run_files(&self, command: Command) -> bool {
         let selected = self.files.selected().count();
+        if self.is_guest() {
+            let room = self.online.room.as_ref();
+            return command == Command::NewFileHere && room.is_some_and(|room| room.writes);
+        }
         self.root.is_some()
             && match command {
                 Command::NewFileHere | Command::NewFolder | Command::PasteFiles => true,
@@ -249,6 +254,10 @@ impl App {
                 return self.refresh_files();
             }
         };
+        if self.is_guest() {
+            self.create_in_room(&to);
+            return self.refresh_files();
+        }
         self.change_files_on_disk(move |changes| {
             let result = match new {
                 Some((_, dir)) => files::create(&to, dir),
@@ -286,6 +295,10 @@ impl App {
     }
 
     fn change_files_on_disk(&mut self, work: impl FnOnce(&mut Changes) + Send + 'static) {
+        if self.is_guest() {
+            self.notice = Some("Only the owner of the room can move files".into());
+            return;
+        }
         self.spawn(move || {
             let mut changes = Changes::default();
             work(&mut changes);
@@ -334,6 +347,7 @@ impl App {
 
     /// Open files follow when they, or a folder they are in, get another path.
     fn path_moved(&mut self, from: &Path, to: &Path) {
+        self.tell_moved(from, to);
         let mut moved = Vec::new();
         for doc in &self.docs {
             if let Some(path) = &doc.path
@@ -422,6 +436,7 @@ impl App {
         let there = there.filter(|doc| doc.stamp.is_some() || doc.viewer.is_some());
         let mut open: Vec<_> = there
             .filter_map(|doc| Some((doc.id, doc.path.clone()?)))
+            .filter(|(_, path)| !is_remote(path))
             .collect();
         self.spawn(move || {
             open.retain(|(_, path)| !path.exists());

@@ -1,7 +1,7 @@
 //! Looks for a newer kod, and installs it when the user wants that.
 
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use kod_core::command::Command;
@@ -156,13 +156,15 @@ impl App {
     /// Ends the session as kod quits, and starts the new version if the user wants that.
     pub fn leave(&mut self) {
         self.end_session();
+        // This waits a moment for the last changes to get out.
+        self.online.room = None;
         if !std::mem::take(&mut self.updates.restarting) {
             return;
         }
         let foreground = Some(OsStr::new(background::FOREGROUND));
         let args = foreground
             .into_iter()
-            .chain(self.root.as_deref().map(Path::as_os_str));
+            .chain(self.local_root().map(|root| root.as_os_str()));
         if let Some(program) = &self.updates.program
             && let Err(e) = background::start(program, args)
         {

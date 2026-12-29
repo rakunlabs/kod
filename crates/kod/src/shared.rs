@@ -1,5 +1,6 @@
 //! The text of a file that not only the user changes. Everybody who does has steps of their own to
 //! undo, which a CRDT keeps apart. The editor's own steps can't do that, so they are not used then.
+//! In a room, the CRDT also merges what people do at the same time.
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -8,13 +9,20 @@ use std::rc::Rc;
 use rune::{Caret, TextEdit};
 use yrs::types::Delta;
 use yrs::undo::{Options, UndoManager};
-use yrs::{GetString, Observable, Origin, Text, TextRef, Transact};
+use yrs::updates::decoder::Decode;
+use yrs::updates::encoder::Encode;
+use yrs::{
+    Assoc, GetString, IndexedSequence, Observable, Origin, ReadTxn, StateVector, Text, TextRef,
+    Transact,
+};
 
 use crate::app::Doc;
 
 const USER: &str = "user";
 /// The names of agents get this in front, so that none can be the user.
 const AGENT: &str = "agent ";
+/// What comes from the others in a room.
+const ROOM: &str = "room";
 /// Moving the steps of a large text over would take long.
 const MAX_REPLAYED: usize = 32 * 1024 * 1024;
 
@@ -118,24 +126,40 @@ impl Shared {
         }
 
         let doc = yrs::Doc::new();
-        let text = doc.get_or_insert_text("text");
+        let text = doc.get_or_insert_text(kod_room::TEXT);
         text.insert(&mut doc.transact_mut(), 0, &past.text);
+        let mut shared = Self::over(doc, text);
+        shared.before = steps.saturating_sub(texts.len());
+        for text in texts.iter().rev() {
+            shared.typed(text, true);
+        }
+        shared
+    }
+
+    /// Takes a text from a room. `None` if it can't be read.
+    pub fn from_room(update: &[u8]) -> Option<Self> {
+        let doc = yrs::Doc::new();
+        let text = doc.get_or_insert_text(kod_room::TEXT);
+        let update = kod_room::read_update(update)?;
+        doc.transact_mut_with(ROOM).apply_update(update).ok()?;
+        Some(Self::over(doc, text))
+    }
+
+    fn over(doc: yrs::Doc, text: TextRef) -> Self {
+        let known = text.get_string(&doc.transact());
         let came = Rc::new(RefCell::new(Vec::new()));
         let sender = Rc::clone(&came);
-        let mut shared = Self {
+        let shared = Self {
             user: steps_of(&doc, &text, USER),
             agents: Vec::new(),
             done: Vec::new(),
             undone: Vec::new(),
-            known: past.text.clone(),
+            known,
             came,
-            before: steps.saturating_sub(texts.len()),
+            before: 0,
             doc,
             text,
         };
-        for text in texts.iter().rev() {
-            shared.typed(text, true);
-        }
         shared.text.observe("came", move |change, event| {
             if change.origin() == Some(&Origin::from(USER)) {
                 return;
@@ -166,6 +190,58 @@ impl Shared {
             *sender.borrow_mut() = hunks;
         });
         shared
+    }
+
+    pub fn text(&self) -> &str {
+        &self.known
+    }
+
+    /// Collects the changes that the others in the room don't have.
+    pub fn send_to(&self, out: &Rc<RefCell<Vec<Vec<u8>>>>) {
+        let out = Rc::clone(out);
+        let observed = self.doc.observe_update_v1(ROOM, move |change, event| {
+            if change.origin() != Some(&Origin::from(ROOM)) {
+                out.borrow_mut().push(event.update.clone());
+            }
+        });
+        debug_assert!(observed.is_ok());
+    }
+
+    pub fn send_no_more(&self) {
+        self.doc.unobserve_update_v1(ROOM).ok();
+    }
+
+    /// The text with its history.
+    pub fn state(&self) -> Vec<u8> {
+        let read = self.doc.transact();
+        read.encode_state_as_update_v1(&StateVector::default())
+    }
+
+    /// What the text is made of.
+    pub fn vector(&self) -> Vec<u8> {
+        self.doc.transact().state_vector().encode_v1()
+    }
+
+    /// What somebody does not have whose text is made of `vector`.
+    pub fn missing_in(&self, vector: &[u8]) -> Option<Vec<u8>> {
+        let vector = StateVector::decode_v1(vector).ok()?;
+        Some(self.doc.transact().encode_diff_v1(&vector))
+    }
+
+    /// Something that stays at a place in the text, also for the others.
+    pub fn place(&self, at: usize) -> Option<Vec<u8>> {
+        let read = self.doc.transact();
+        let place = self.text.sticky_index(&read, at as u32, Assoc::After)?;
+        Some(place.encode_v1())
+    }
+
+    /// Where such a place is now. `None` if it is not here, or not yet.
+    pub fn at_place(&self, place: &[u8]) -> Option<usize> {
+        let found = crate::online::catch(|| {
+            let place = kod_room::read_place(place)?;
+            place.get_offset(&self.doc.transact())
+        });
+        Some(self.known.floor_char_boundary(found?.index as usize))
     }
 
     /// Takes what the user has changed in the editor.
@@ -254,14 +330,44 @@ impl Doc {
         }
     }
 
-    /// Makes changes for an agent, as one step. They must not overlap, and be in order.
-    pub fn apply_for_agent(&mut self, name: &str, edits: Vec<(Range<usize>, String)>) -> Vec<Hunk> {
+    /// The text as others can change it, as it is now.
+    pub fn shared_now(&mut self) -> &Shared {
         let steps = self.undo_steps();
         let edit = &self.edit;
         let shared = self
             .shared
             .get_or_insert_with(|| Box::new(Shared::new(edit, steps)));
         shared.typed(&self.edit.text, true);
+        shared
+    }
+
+    /// Takes a change of somebody in the room. `false` if it can't be read.
+    pub fn receive(&mut self, update: &[u8]) -> bool {
+        let Some(shared) = &mut self.shared else {
+            return false;
+        };
+        let Some(update) = kod_room::read_update(update) else {
+            return false;
+        };
+        shared.typed(&self.edit.text, true);
+        let applied = shared.doc.transact_mut_with(ROOM).apply_update(update);
+        self.take_shared();
+        applied.is_ok()
+    }
+
+    /// Goes on with another text and history. The user can't undo what was before.
+    pub fn replace_shared(&mut self, shared: Shared) {
+        let hunks = difference(&self.edit.text, &shared.known);
+        self.shared = Some(Box::new(shared));
+        self.show_shared(hunks.into_iter().collect());
+    }
+
+    /// Makes changes for an agent, as one step. They must not overlap, and be in order.
+    pub fn apply_for_agent(&mut self, name: &str, edits: Vec<(Range<usize>, String)>) -> Vec<Hunk> {
+        self.shared_now();
+        let Some(shared) = &mut self.shared else {
+            return Vec::new();
+        };
         let edits = edits.into_iter().map(|(old, new)| Hunk { old, new });
         let edits: Vec<_> = edits
             .filter(|edit| self.edit.text[edit.old.clone()] != edit.new)
@@ -330,9 +436,13 @@ impl Doc {
             return Vec::new();
         };
         let hunks = shared.take();
-        if hunks.is_empty() {
+        self.show_shared(hunks)
+    }
+
+    fn show_shared(&mut self, hunks: Vec<Hunk>) -> Vec<Hunk> {
+        let Some(shared) = self.shared.as_mut().filter(|_| !hunks.is_empty()) else {
             return hunks;
-        }
+        };
         // What the user types next is not a part of the step before this.
         shared.user.reset();
         let text = shared.known.clone();

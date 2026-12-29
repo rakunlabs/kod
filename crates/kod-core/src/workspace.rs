@@ -3,18 +3,19 @@
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
+use serde::{Deserialize, Serialize};
 
 /// Listing stops here, so opening `/` by mistake stays usable.
 pub const MAX_ENTRIES: usize = 100_000;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Entry {
     /// Relative to the root, separated by `/`.
     pub path: String,
     pub dir: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Listing {
     pub entries: Vec<Entry>,
     pub truncated: bool,

@@ -15,7 +15,9 @@ kod-dap = { path = "crates/kod-dap" }
 kod-lang = { path = "crates/kod-lang" }
 kod-lsp = { path = "crates/kod-lsp" }
 kod-mcp = { path = "crates/kod-mcp" }
+kod-room = { path = "crates/kod-room" }
 kod-rpc = { path = "crates/kod-rpc" }
+kod-server = { path = "crates/kod-server" }
 
 # Rune is pre-release: every Rune line must share the same `rev`.
 rune = { features = ["native-file-dialog", "svg-text"], git = "https://github.com/anomalyco/rune", rev = "e1186ab4c17cd2683664c19b2ee3115afd02dc18" }
@@ -23,8 +25,10 @@ rune-kit = { features = ["markdown", "math", "mermaid"], git = "https://github.c
 rune-update = { default-features = false, features = ["win-resources"], git = "https://github.com/anomalyco/rune", rev = "e1186ab4c17cd2683664c19b2ee3115afd02dc18" }
 rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "e1186ab4c17cd2683664c19b2ee3115afd02dc18" }
 
+base64 = "0.23"
 emojis = "0.9"
 filedescriptor = "0.8"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 hayro = "0.10"
 ignore = "0.4"
@@ -32,13 +36,18 @@ imara-diff = "0.2"
 libghostty-vt = { default-features = false, features = ["kitty-graphics", "png"], git = "https://github.com/Uzaaft/libghostty-rs", rev = "d02969b987f5bb413bff1a08e42c5ad70af4acf8" }
 nucleo-matcher = "0.3"
 portable-pty = "0.9"
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 rustix = { version = "1", features = ["termios"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+snow = { version = "0.10", default-features = false, features = ["std", "use-blake2", "use-chacha20poly1305", "use-curve25519", "use-getrandom"] }
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 toml = "1"
 toml_edit = "0.25"
 which = "8"

@@ -7,6 +7,7 @@ use rune::Tx;
 use serde_json::Value;
 
 use crate::app::{App, Doc, Prompt};
+use crate::online::is_remote;
 
 #[derive(Default)]
 pub struct Trust {
@@ -20,6 +21,9 @@ pub struct Trust {
 
 impl App {
     pub fn is_trusted(&self, path: &Path) -> bool {
+        if is_remote(path) {
+            return false;
+        }
         // `a/../b` starts with `a`, but isn't in it.
         if path.components().any(|part| part == Component::ParentDir) {
             return false;
@@ -38,7 +42,8 @@ impl App {
         let doc = self.active_doc().filter(runs_code);
         let project = doc.and_then(|doc| doc.project.as_deref());
         let folders = self.root.as_deref().into_iter().chain(project);
-        folders.into_iter().find(|folder| !self.is_trusted(folder))
+        let mut folders = folders.filter(|folder| !is_remote(folder));
+        folders.find(|folder| !self.is_trusted(folder))
     }
 
     /// Asks about a folder that was not asked about before.

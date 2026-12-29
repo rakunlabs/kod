@@ -11,6 +11,7 @@ use kod_core::git::Commit;
 use kod_core::git::repo::Branch;
 use kod_core::modal::ex::Ex;
 use kod_core::search::{self, Match, Matches, Query};
+use kod_room::Invite;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use crate::app::{App, Message, Place};
@@ -52,6 +53,8 @@ pub enum PickerKind {
     /// The message for changes that are put aside.
     Stash,
     Rename,
+    /// The link to a room.
+    JoinRoom,
     Actions,
     /// When a breakpoint stops.
     Condition,
@@ -113,6 +116,7 @@ pub enum Choice {
     /// An index in [`Source::Offers`].
     Action(usize),
     Condition(String),
+    Join(String),
     Ex(Ex),
     Pattern(String),
 }
@@ -279,6 +283,10 @@ impl App {
                 let new = (!name.is_empty() && !same).then(|| Choice::Rename(name.into()));
                 new.into_iter().collect()
             }
+            PickerKind::JoinRoom => {
+                let link = Some(query).filter(|link| Invite::parse(link).is_ok());
+                link.map(Choice::Join).into_iter().collect()
+            }
             PickerKind::Stash => vec![Choice::Stash(query.trim().into())].into(),
             PickerKind::Condition => vec![Choice::Condition(query.trim().into())].into(),
             PickerKind::Ex => Ex::parse(&query).map(Choice::Ex).into_iter().collect(),
@@ -311,7 +319,8 @@ impl App {
                 _ => false,
             };
             let at = picker.choices.iter().position(is_used);
-            picker.active = at.filter(|_| query.is_empty()).unwrap_or(0);
+            let typed = !picker.query.text.is_empty();
+            picker.active = at.filter(|_| !typed).unwrap_or(0);
         }
     }
 
@@ -343,16 +352,18 @@ impl App {
         picker.is_some_and(|picker| picker.kind == PickerKind::Search)
     }
 
-    fn search_folder(&mut self, query: &str) {
+    fn search_folder(&mut self, text: &str) {
         let current = Arc::clone(&self.search_generation);
         let generation = current.fetch_add(1, Ordering::Relaxed) + 1;
-        let query = Query::new(query, self.find.options);
+        let query = Query::new(text, self.find.options);
         let mistake = query.is_err();
-        let job = query.ok().flatten().zip(self.root.clone());
+        let query = query.ok().flatten();
+        let in_room = query.is_some() && self.search_room(generation, text);
+        let job = query.zip(self.local_root().cloned());
         if let Some(picker) = &mut self.picker {
-            picker.searching = job.is_some();
+            picker.searching = job.is_some() || in_room;
             picker.mistake = mistake;
-            if job.is_none() {
+            if job.is_none() && !in_room {
                 picker.choices = Rc::new([]);
                 picker.truncated = false;
             }
@@ -480,6 +491,7 @@ impl App {
             }
             Choice::Stash(message) => self.stash(message),
             Choice::Rename(name) => self.rename(name),
+            Choice::Join(link) => self.ask_join(&link),
             Choice::Ex(command) => self.run_ex(command, tx),
             Choice::Pattern(pattern) => {
                 let split = kind == PickerKind::Pattern { split: true };

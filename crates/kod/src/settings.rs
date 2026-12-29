@@ -72,6 +72,18 @@ pub enum TerminalColors {
     Theme,
 }
 
+/// In the order of [`crate::online::COLORS`].
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PersonColor {
+    Blue,
+    Orange,
+    Green,
+    Pink,
+    Purple,
+    Teal,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -104,6 +116,12 @@ pub struct Settings {
     pub check_updates: bool,
     /// Whether AI agents can use the window.
     pub agents: bool,
+    /// Whether the window can be in rooms with others.
+    pub online: bool,
+    pub online_server: String,
+    /// Empty for the name of the user on this computer.
+    pub online_name: String,
+    pub online_color: PersonColor,
 }
 
 impl Default for Settings {
@@ -136,6 +154,10 @@ impl Default for Settings {
             lint: true,
             check_updates: true,
             agents: false,
+            online: false,
+            online_server: "https://kod.cafe".into(),
+            online_name: String::new(),
+            online_color: PersonColor::Blue,
         }
     }
 }
@@ -154,6 +176,7 @@ impl Settings {
                 return Err(format!("{name} has to be from {from} to {to}"));
             }
         }
+        kod_room::server_address(&settings.online_server)?;
         if theme::find(&settings.theme).is_none() {
             return Err(format!("there is no theme called {}", settings.theme));
         }
@@ -483,7 +506,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 27);
+        assert_eq!(shown.len(), 31);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()
@@ -516,6 +539,7 @@ mod tests {
             "line_height = 9",
             "fnt = 1",
             "theme = 'x'",
+            "online_server = 'a b'",
         ] {
             assert!(Settings::parse(text).is_err(), "{text}");
         }

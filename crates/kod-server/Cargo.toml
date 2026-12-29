@@ -1,0 +1,15 @@
+[package]
+name = "kod-server"
+description = "Connects people who edit together with kod"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+futures-util = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread"] }
+tokio-tungstenite = { workspace = true }

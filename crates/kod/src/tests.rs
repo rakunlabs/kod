@@ -4680,3 +4680,277 @@ fn a_shared_text_stays_the_same_whatever_happens() {
         rt.frame(1.0 / 60.0);
     }
 }
+
+/// A server for rooms, which stops when it is dropped.
+struct RoomServer {
+    at: std::net::SocketAddr,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl RoomServer {
+    fn start(at: std::net::SocketAddr) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime.block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_reuseaddr(true).unwrap();
+            socket.bind(at).unwrap();
+            socket.listen(16).unwrap()
+        });
+        let at = listener.local_addr().unwrap();
+        runtime.spawn(kod_server::serve(listener, kod_server::Limits::default()));
+        Self {
+            at,
+            _runtime: runtime,
+        }
+    }
+}
+
+/// Runs both windows until something is there.
+fn wait_both(
+    one: &mut Runtime<App>,
+    two: &mut Runtime<App>,
+    what: &str,
+    ready: impl Fn(&App, &App) -> bool,
+) {
+    for _ in 0..2000 {
+        one.frame(1.0 / 60.0);
+        two.frame(1.0 / 60.0);
+        if ready(&one.state, &two.state) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!(
+        "timed out waiting for {what}: {:?} {:?}",
+        one.state.notice, two.state.notice
+    );
+}
+
+struct Meeting {
+    dir: tempfile::TempDir,
+    owner: Runtime<App>,
+    guest: Runtime<App>,
+    server: Option<RoomServer>,
+}
+
+/// A window with a room for a folder that has `a.txt` and `b.txt`, and one of a guest.
+fn meet(text: &str, write: bool) -> Meeting {
+    let (dir, mut owner) = folder_with(text);
+    fs::write(dir.path().join(".env"), "SECRET=1\n").unwrap();
+    let mut guest = open(&[]);
+    let running = RoomServer::start("127.0.0.1:0".parse().unwrap());
+    let server = format!("http://{}", running.at);
+    for (rt, name) in [(&mut owner, "Ada"), (&mut guest, "Bob")] {
+        let settings = &mut rt.state.config.settings;
+        settings.online = true;
+        settings.online_server = server.clone();
+        settings.online_name = name.into();
+    }
+    owner.update(|app, _| app.create_room(write));
+    let link = owner.state.invitation().unwrap();
+    wait(&mut owner, "the server", |app| {
+        app.online.room.as_ref().is_some_and(|room| room.online)
+    });
+    guest.update(|app, _| app.ask_join(&link));
+    assert_eq!(guest.state.prompt, Some(Prompt::JoinRoom));
+    click(&mut guest, "prompt-accept");
+    wait_both(&mut owner, &mut guest, "the guest", |owner, guest| {
+        let count = |app: &App| app.online.room.as_ref().map_or(0, |room| room.people.len());
+        count(owner) == 2 && count(guest) == 2 && !guest.paths.is_empty()
+    });
+    Meeting {
+        dir,
+        owner,
+        guest,
+        server: Some(running),
+    }
+}
+
+impl Meeting {
+    fn wait(&mut self, what: &str, ready: impl Fn(&App, &App) -> bool) {
+        wait_both(&mut self.owner, &mut self.guest, what, ready);
+    }
+
+    fn open(&mut self, name: &str) {
+        self.guest.update(|app, tx| app.open_entry(name, None, tx));
+        self.wait("the file", |_, guest| {
+            guest.active_doc().is_some_and(|doc| doc.name() == name)
+        });
+    }
+
+    fn wait_text(&mut self, text: &str) {
+        self.wait(text, |owner, guest| {
+            let has = |app: &App| app.active_doc().is_some_and(|doc| doc.edit.text == text);
+            has(owner) && has(guest)
+        });
+    }
+}
+
+#[test]
+fn people_edit_a_file_together() {
+    let mut room = meet("one\ntwo\n", true);
+    assert_eq!(room.guest.state.paths, ["a.txt", "b.txt"]);
+    room.open("a.txt");
+    // At the same time, before either has seen the other.
+    type_text(&mut room.owner, "A");
+    press(&mut room.guest, Key::Down, Mods::NONE);
+    type_text(&mut room.guest, "B");
+    room.wait_text("Aone\nBtwo\n");
+    room.wait("the carets", |owner, guest| {
+        let focus = |app: &App| app.docs[0].seen.first().map(|seen| seen.focus);
+        focus(owner) == Some(6) && focus(guest) == Some(1)
+    });
+    assert!(room.guest.find("person-0").is_some(), "the name is shown");
+
+    command(&mut room.owner, 'z');
+    room.wait_text("one\nBtwo\n");
+    // Agents of the owner work in the same text.
+    agent_edits(&mut room.owner, "one", "1");
+    room.wait_text("1\nBtwo\n");
+
+    room.wait("the state", |owner, guest| {
+        owner.docs[0].dirty && guest.docs[0].dirty
+    });
+    command(&mut room.guest, 's');
+    room.wait("the save", |owner, guest| {
+        !owner.docs[0].dirty && !guest.docs[0].dirty
+    });
+    let path = room.dir.path().join("a.txt");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "1\nBtwo\n");
+
+    // Nobody has to save before leaving: the owner has the text.
+    type_text(&mut room.guest, "C");
+    room.wait_text("1\nBCtwo\n");
+    room.guest
+        .update(|app, tx| app.run(kod_core::command::Command::LeaveRoom, tx));
+    room.wait("the guest to leave", |owner, guest| {
+        let people = owner.online.room.as_ref().unwrap().people.len();
+        guest.online.room.is_none() && guest.docs.is_empty() && guest.root.is_none() && people == 1
+    });
+    room.owner
+        .update(|app, tx| app.run(kod_core::command::Command::LeaveRoom, tx));
+    wait(&mut room.owner, "the end", |app| app.online.room.is_none());
+    let doc = &room.owner.state.docs[0];
+    assert!(doc.dirty && doc.linked.is_none());
+    assert_eq!(doc.edit.text, "1\nBCtwo\n");
+    command(&mut room.owner, 's');
+    wait(&mut room.owner, "the save", |app| !app.docs[0].dirty);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "1\nBCtwo\n");
+}
+
+#[test]
+fn a_guest_uses_files_that_the_owner_has_not_opened() {
+    let mut room = meet("one\n", true);
+    room.open("b.txt");
+    type_text(&mut room.guest, "x");
+    room.wait("the change", |_, guest| guest.docs[0].dirty);
+    // The owner opens it after that.
+    room.owner
+        .update(|app, tx| app.open_entry("b.txt", None, tx));
+    room.wait_text("xother two\n");
+
+    room.guest.update(|app, tx| {
+        app.find.options = Default::default();
+        app.open_picker_with(
+            crate::picker::PickerKind::Search,
+            crate::picker::Source::None,
+            "xother",
+            tx,
+        );
+    });
+    room.wait("the search", |_, guest| {
+        guest
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.choices.len() == 1)
+    });
+    press(&mut room.guest, Key::Escape, Mods::NONE);
+
+    let new = room.guest.state.root.clone().unwrap().join("sub/c.txt");
+    room.guest.state.create_in_room(&new);
+    room.wait("the new file", |owner, guest| {
+        let is_new = guest.active_doc().is_some_and(|doc| doc.name() == "c.txt");
+        is_new && guest.paths.len() == 3 && owner.online.room.is_some()
+    });
+    assert!(room.dir.path().join("sub/c.txt").exists());
+    type_text(&mut room.guest, "text");
+
+    // The room ends with text that the owner has never seen.
+    room.wait("the change", |_, guest| guest.active_doc().unwrap().dirty);
+    for _ in 0..20 {
+        room.wait("a moment", |_, _| true);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    room.owner
+        .update(|app, tx| app.run(kod_core::command::Command::LeaveRoom, tx));
+    room.wait("the end", |owner, guest| {
+        owner.online.room.is_none() && guest.online.room.is_none()
+    });
+    let docs = &room.owner.state.docs;
+    let new = docs.iter().find(|doc| doc.name() == "c.txt").unwrap();
+    assert!(new.dirty && new.edit.text == "text");
+    assert!(room.guest.state.docs.is_empty());
+}
+
+#[test]
+fn guests_who_only_read_change_nothing() {
+    let mut room = meet("one\n", false);
+    room.open("a.txt");
+    type_text(&mut room.guest, "x");
+    room.guest
+        .update(|app, tx| app.edit_active(tx, |edit| edit.insert("y")));
+    for _ in 0..50 {
+        room.wait("a moment", |_, _| true);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    room.wait_text("one\n");
+    type_text(&mut room.owner, "z");
+    room.wait_text("zone\n");
+}
+
+#[test]
+fn quitting_closes_the_room_first() {
+    let mut room = meet("one\n", true);
+    room.open("a.txt");
+    type_text(&mut room.guest, "x");
+    room.wait_text("xone\n");
+    assert_eq!(room.owner.request_close(), rune::CloseResponse::Defer);
+    wait(&mut room.owner, "the question", |app| {
+        app.prompt == Some(Prompt::Quit)
+    });
+    assert!(room.owner.state.online.room.is_none());
+    wait(&mut room.guest, "the end", |app| app.online.room.is_none());
+    assert!(room.guest.state.notice.as_ref().unwrap().contains("closed"));
+}
+
+#[test]
+fn a_break_in_the_connection_loses_nothing() {
+    let mut room = meet("one\ntwo\n", true);
+    room.open("a.txt");
+    assert!(!room.owner.state.docs[0].dirty);
+    type_text(&mut room.guest, "x");
+    room.wait_text("xone\ntwo\n");
+    let online = |app: &App| app.online.room.as_ref().is_some_and(|room| room.online);
+    let at = room.server.take().unwrap().at;
+    // This goes out while the connection is already gone.
+    type_text(&mut room.guest, "w");
+    command(&mut room.guest, 's');
+    room.wait("the break", |owner, guest| !online(owner) && !online(guest));
+    type_text(&mut room.guest, "y");
+    press(&mut room.owner, Key::Down, Mods::NONE);
+    type_text(&mut room.owner, "z");
+    assert_ne!(
+        room.owner.state.docs[0].edit.text,
+        room.guest.state.docs[0].edit.text
+    );
+    room.server = Some(RoomServer::start(at));
+    room.wait_text("xwyone\nztwo\n");
+    assert!(!room.guest.state.docs[0].is_saving(), "it can save again");
+    // Undoing still only takes back what is one's own.
+    command(&mut room.guest, 'z');
+    room.wait_text("one\nztwo\n");
+}

@@ -56,6 +56,8 @@ impl Base {
 impl App {
     /// Asks git about the folder and the open files again.
     pub fn refresh_git(&mut self) {
+        // The files may have changed too.
+        self.tell_own_room(kod_room::ToHost::Refresh);
         let root = self.root.clone().filter(|root| self.is_trusted(root));
         if root.is_some() && self.git.running {
             self.git.again = true;

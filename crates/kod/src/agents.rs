@@ -313,10 +313,10 @@ impl App {
             result = opened.map(|door| self.agents.door = Some(door));
         }
         if let Some(door) = &self.agents.door
-            && self.agents.announced.as_ref() != Some(&self.root)
+            && self.agents.announced.as_ref() != Some(&self.local_root().cloned())
         {
-            result = door.announce(self.root.as_deref());
-            self.agents.announced = Some(self.root.clone());
+            result = door.announce(self.local_root().map(PathBuf::as_path));
+            self.agents.announced = Some(self.local_root().cloned());
         }
         if let Err(e) = result {
             self.agents = Agents::default();
@@ -339,7 +339,7 @@ impl App {
 
     /// The file that an agent names. It has to be in the open folder.
     fn agent_path(&self, name: &str) -> Result<PathBuf, String> {
-        let root = self.root.as_deref().ok_or("no folder is open in kod")?;
+        let root = self.local_root().ok_or("no folder is open in kod")?;
         let path = if name.starts_with('/') {
             Paths::for_root(root).from_program(name)
         } else {
@@ -839,7 +839,10 @@ impl App {
 
     fn search_for_agent(&mut self, job: &mut Job, tx: &mut Tx) -> Result<Outcome, String> {
         let (text, options, query) = Self::query_of(job)?;
-        let root = self.root.clone().ok_or("no folder is open in kod")?;
+        let root = self
+            .local_root()
+            .cloned()
+            .ok_or("no folder is open in kod")?;
         if job.is_set("show") {
             self.make_way(tx)?;
             self.find.options = options;

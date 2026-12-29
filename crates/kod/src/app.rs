@@ -50,6 +50,7 @@ use crate::lsp::{
 };
 use crate::minimap::Minimap;
 use crate::modes::Modes;
+use crate::online::{self, Linked, Online, Seen};
 use crate::paints::Paints;
 use crate::panes::{Panes, tabs_key};
 use crate::peek::Peek;
@@ -115,6 +116,10 @@ pub struct Doc {
     pub edit: TextEdit,
     /// Set once an agent has changed the text too.
     pub shared: Option<Box<Shared>>,
+    /// Set while the file is in a room.
+    pub linked: Option<Linked>,
+    /// Where others in the room are in the text.
+    pub seen: Vec<Seen>,
     pub paints: Paints,
     /// Set for a file that is not text. Then `edit` is empty and must not be saved.
     pub viewer: Option<Viewer>,
@@ -196,6 +201,8 @@ impl Doc {
             path: None,
             edit,
             shared: None,
+            linked: None,
+            seen: Vec::new(),
             paints: Paints::default(),
             viewer: None,
             preview: Preview::default(),
@@ -278,7 +285,9 @@ impl Doc {
 
     pub fn has_debugger(&self) -> bool {
         let language = self.language.as_ref();
-        self.viewer.is_none() && language.is_some_and(|language| language.debugger.is_some())
+        let is_remote = self.path.as_deref().is_some_and(online::is_remote);
+        let is_text = self.viewer.is_none() && !is_remote;
+        is_text && language.is_some_and(|language| language.debugger.is_some())
     }
 
     /// How many steps to undo there were, with those that are forgotten.
@@ -309,6 +318,22 @@ impl Doc {
         self.edit.insert(text);
         self.edit.set_caret(text.floor_char_boundary(caret));
         self.changed();
+    }
+
+    /// The text on the disk, as it is known here.
+    pub fn saved_text(&self) -> &str {
+        &self.saved
+    }
+
+    pub fn set_saved(&mut self, text: String, format: Format) {
+        (self.saved, self.saved_format) = (text, format);
+        self.changed();
+    }
+
+    /// An answer about saving does not come any more.
+    pub fn saving_ended(&mut self) {
+        (self.saving, self.save_again) = (false, false);
+        self.close_after_save = false;
     }
 
     /// Follows changes that did not come from the editor.
@@ -343,7 +368,14 @@ impl Doc {
         self.history = (id, count);
         self.share(added > 0);
         self.follow_paints();
-        self.dirty = self.edit.text != self.saved || self.format != self.saved_format;
+        self.dirty = match &mut self.linked {
+            // What is saved is known there.
+            Some(linked) => {
+                linked.dirty |= linked.has_changes();
+                linked.dirty
+            }
+            None => self.edit.text != self.saved || self.format != self.saved_format,
+        };
         self.temporary &= !self.dirty;
         self.mixed_endings = self.edit.text.contains("\r\n");
         let grown = self.edit.text.len() as isize - self.len as isize;
@@ -389,6 +421,10 @@ pub enum Prompt {
     Overwrite(DocId),
     /// Whether [`Trust::asking`] may run code.
     Trust,
+    /// Whether guests may write in the new room.
+    CreateRoom,
+    /// Whether to go into [`Online::asked`].
+    JoinRoom,
 }
 
 pub enum Message {
@@ -523,6 +559,11 @@ pub enum Message {
         session: SessionId,
         event: kod_dap::Event,
     },
+    /// Something happened in the room with a number.
+    Room {
+        number: u64,
+        event: kod_room::Event,
+    },
     /// An agent wants something.
     Agent(kod_mcp::Call),
     /// It is time to look again at what agents wait for.
@@ -644,6 +685,7 @@ pub struct App {
     pub modes: Modes,
     pub lsp: Lsp,
     pub agents: Agents,
+    pub online: Online,
     pub linters: Linters,
     pub git: Git,
     pub scm: Scm,
@@ -663,6 +705,8 @@ pub struct App {
     /// Quit once every document is saved.
     quitting: bool,
     startup: Vec<PathBuf>,
+    /// The invitation that kod was started with.
+    pub invited: Option<String>,
     waker: Option<Waker>,
     sender: Sender<Message>,
     messages: Receiver<Message>,
@@ -714,6 +758,7 @@ impl App {
             modes: Modes::default(),
             lsp: Lsp::default(),
             agents: Agents::default(),
+            online: Online::default(),
             linters: Linters::default(),
             git: Git::default(),
             scm: Scm::default(),
@@ -729,6 +774,7 @@ impl App {
             next_id: 1,
             quitting: false,
             startup: paths,
+            invited: None,
             waker: None,
             sender,
             messages,
@@ -749,7 +795,11 @@ impl App {
                 files.push(path);
             }
         }
-        self.restore_start(!files.is_empty());
+        let invited = self.invited.take();
+        self.restore_start(!files.is_empty() || invited.is_some());
+        if let Some(link) = invited {
+            self.ask_join(&link);
+        }
     }
 
     pub fn doc(&self, id: DocId) -> Option<&Doc> {
@@ -853,6 +903,7 @@ impl App {
                 Message::Prepared { session, result } => self.prepared(session, result, tx),
                 Message::Debugger { session, event } => self.on_debugger(session, event),
                 Message::Terminal { id, event } => self.on_terminal(id, event, tx),
+                Message::Room { number, event } => self.on_room(number, event, tx),
                 Message::Agent(call) => self.agent_called(call),
                 Message::AgentsDue => self.agents_due(),
                 Message::AgentOpened {
@@ -943,6 +994,7 @@ impl App {
         changed |= self.sync_trust();
         self.sync_servers();
         self.sync_agents(tx);
+        changed |= self.sync_room(tx);
         self.sync_symbols();
         self.sync_words();
         self.sync_hints();
@@ -1074,6 +1126,7 @@ impl App {
             command if command.is_for_find() => self.find.open,
             command if command.is_for_panes() => self.can_run_panes(command),
             command if command.is_for_files() => self.can_run_files(command),
+            command if command.is_for_rooms() => self.can_run_room(command),
             CloseTab | NextTab | PreviousTab => self.active.is_some(),
             CloseOtherTabs | CloseTabsRight | CloseTabsLeft | CloseSavedTabs | CloseAllTabs
             | KeepTab | CopyPath | CopyRelativePath => self
@@ -1127,9 +1180,8 @@ impl App {
             | ChooseLanguage | ToggleComment => {
                 self.active_doc().is_some_and(|doc| doc.viewer.is_none())
             }
-            GoToFile | SearchFolder | ReplaceInFolder | ToggleSidebar | RefreshFiles => {
-                self.root.is_some()
-            }
+            ReplaceInFolder | RefreshFiles => self.local_root().is_some(),
+            GoToFile | SearchFolder | ToggleSidebar => self.root.is_some(),
             _ => true,
         }
     }
@@ -1359,6 +1411,7 @@ impl App {
             _ if command.is_for_panes() => self.run_panes(command, tx),
             _ if command.is_for_find() => self.run_find(command, tx),
             _ if command.is_for_files() => self.run_files(command, tx),
+            _ if command.is_for_rooms() => self.run_room(command, tx),
             _ => match What::of(command) {
                 Some((what, show)) => self.find_places_at_caret(what, show),
                 // The commands for the text itself.
@@ -1370,15 +1423,26 @@ impl App {
     fn dialog(&self, title: &str) -> FileDialogOptions {
         FileDialogOptions {
             title: title.into(),
-            directory: self.root.clone(),
+            directory: self.local_root().cloned(),
             ..Default::default()
         }
     }
 
     pub fn open_folder(&mut self, root: PathBuf) {
+        self.remember_folder(&root);
+        self.set_root(root);
+        self.refresh_files();
+    }
+
+    /// Shows no folder any more.
+    pub fn forget_root(&mut self) {
+        self.set_root(PathBuf::new());
+        self.root = None;
+    }
+
+    pub fn set_root(&mut self, root: PathBuf) {
         self.files = TreeModel::new().multi_select(true);
         self.paths.clear();
-        self.remember_folder(&root);
         self.root = Some(root);
         self.git.files = Rc::default();
         self.git.head.clear();
@@ -1390,11 +1454,11 @@ impl App {
         self.graph.reset();
         self.rebase = None;
         self.stop_idle_servers();
-        self.refresh_files();
     }
 
     pub fn refresh_files(&mut self) {
-        if let Some(root) = self.root.clone() {
+        self.list_room();
+        if let Some(root) = self.local_root().cloned() {
             self.spawn(move || Message::Listed {
                 listing: workspace::list(&root),
                 root,
@@ -1403,7 +1467,7 @@ impl App {
         }
     }
 
-    fn listed(&mut self, root: PathBuf, listing: Listing, tx: &mut Tx) {
+    pub fn listed(&mut self, root: PathBuf, listing: Listing, tx: &mut Tx) {
         if self.root.as_ref() != Some(&root) || self.is_naming() {
             return;
         }
@@ -1474,6 +1538,13 @@ impl App {
 
     pub fn open_file(&mut self, path: PathBuf, place: Option<Place>) {
         self.glances.remove(&path);
+        if online::is_remote(&path) {
+            if viewer::kind(&path).is_some() {
+                self.notice = Some("Images and PDFs can't be shown in a room yet".into());
+                return;
+            }
+            return self.open_in_room(path, place);
+        }
         if let Some(kind) = viewer::kind(&path) {
             return self.open_viewer(path, kind);
         }
@@ -1496,7 +1567,7 @@ impl App {
         move || workspace::project_root(&path, &markers, folder.as_deref())
     }
 
-    fn loaded(
+    pub fn loaded(
         &mut self,
         path: PathBuf,
         project: PathBuf,
@@ -1647,6 +1718,9 @@ impl App {
     }
 
     pub fn reload(&mut self, id: DocId) {
+        if self.reload_in_room(id) {
+            return;
+        }
         if let Some(path) = self.doc(id).and_then(|doc| doc.path.clone()) {
             self.spawn(move || Message::Reloaded {
                 id,
@@ -1943,8 +2017,24 @@ impl App {
             doc.save_again = true;
             return;
         }
+        if doc.linked.is_some() && doc.path.as_ref() != Some(&path) {
+            // The tab stays with the file of the room.
+            let (text, format) = (doc.edit.text.clone(), doc.format);
+            return self.spawn(move || {
+                let saved = file::save(&path, &text, format, None, true);
+                let errors = saved.err().map(|e| format!("Could not save the copy: {e}"));
+                Message::Replaced {
+                    written: vec![path],
+                    errors: errors.into_iter().collect(),
+                }
+            });
+        }
         doc.saving = true;
         doc.temporary = false;
+        if self.save_in_room(id, force) {
+            return;
+        }
+        let Some(doc) = self.doc_mut(id) else { return };
         let (text, format, stamp) = (doc.edit.text.clone(), doc.format, doc.stamp);
         let project = self.find_project(&path);
         self.spawn(move || {
@@ -1960,7 +2050,7 @@ impl App {
         });
     }
 
-    fn save_failed(&mut self, id: DocId) {
+    pub fn save_failed(&mut self, id: DocId) {
         self.quitting = false;
         self.updates.restarting = false;
         self.closing.clear();
@@ -1971,7 +2061,7 @@ impl App {
         }
     }
 
-    fn saved(
+    pub fn saved(
         &mut self,
         id: DocId,
         path: PathBuf,
@@ -2054,7 +2144,13 @@ impl App {
     fn can_auto_save(&self, doc: &Doc) -> bool {
         // Half a setting would only give errors.
         let own = [self.config.file(), self.shortcuts_file()];
-        doc.dirty && doc.path.is_some() && !own.contains(&doc.path)
+        // Without a connection to its room, it can't be saved.
+        let cut_off = doc.linked.is_some() && self.would_lose(doc);
+        doc.dirty
+            && doc.path.is_some()
+            && !own.contains(&doc.path)
+            && !cut_off
+            && self.can_write(doc)
     }
 
     fn write_again(&mut self, id: DocId) {
@@ -2120,8 +2216,9 @@ impl App {
         if self.close_twin(id, tx) {
             return;
         }
+        let asks = self.doc(id).is_some_and(|doc| self.would_lose(doc));
         match self.doc_mut(id) {
-            Some(doc) if doc.dirty => {
+            Some(_) if asks => {
                 self.activate(id);
                 self.prompt = Some(Prompt::CloseTab(id));
             }
@@ -2144,8 +2241,11 @@ impl App {
     }
 
     /// Whether the app can close now. If not, asks what to do with unsaved documents.
-    fn can_quit(&mut self) -> bool {
-        if self.docs.iter().any(|doc| doc.dirty) {
+    pub fn can_quit(&mut self) -> bool {
+        if self.leave_to_quit() {
+            return false;
+        }
+        if self.docs.iter().any(|doc| self.would_lose(doc)) {
             self.prompt = Some(Prompt::Quit);
             return false;
         }
@@ -2177,7 +2277,8 @@ impl App {
         if self.docs.iter().any(|doc| doc.is_saving()) {
             return;
         }
-        match self.docs.iter().find(|doc| doc.dirty).map(|doc| doc.id) {
+        let unsaved = self.docs.iter().find(|doc| self.would_lose(doc));
+        match unsaved.map(|doc| doc.id) {
             Some(id) => {
                 self.activate(id);
                 self.save(id, tx);
@@ -2201,6 +2302,7 @@ impl App {
             Some(Prompt::Rebase) => self.scm.onto = None,
             Some(Prompt::DeleteStash) => self.scm.asked_stash = None,
             Some(Prompt::Trust) => self.answer_trust(false, tx),
+            Some(Prompt::JoinRoom) => self.online.asked = None,
             _ => {}
         }
     }
@@ -2231,6 +2333,8 @@ impl App {
                 }
             }
             Some(Prompt::Trust) => self.answer_trust(true, tx),
+            Some(Prompt::CreateRoom) => self.create_room(true),
+            Some(Prompt::JoinRoom) => self.join_asked(),
             None => {}
         }
     }
@@ -2261,6 +2365,8 @@ impl App {
             ) => {}
             Some(Prompt::Overwrite(id)) => self.reload(id),
             Some(Prompt::Trust) => self.answer_trust(false, tx),
+            Some(Prompt::CreateRoom) => self.create_room(false),
+            Some(Prompt::JoinRoom) => self.online.asked = None,
             None => {}
         }
     }

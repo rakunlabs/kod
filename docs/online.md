@@ -1,6 +1,6 @@
 # Working together
 
-This is a plan. Only the first step is there: agents on the same computer, see [AI agents](../README.md#ai-agents).
+This is a plan, of which the first four steps are there. See [AI agents](../README.md#ai-agents) and [Working together](../README.md#working-together).
 
 ## Ideas
 
@@ -62,16 +62,22 @@ Carets of others have their names above them. The names are faint until the poin
 
 ## Server
 
-`crates/kod-server` will be a program of its own that anyone can run. The default is `kod.cafe`. The settings get a page `Online` with the address, signing in, a name and a color. Signing in happens in the browser. A server can also work without accounts, only with invitation links.
+`crates/kod-server` is a program of its own that anyone can run. The default is `kod.cafe`. The settings have a page `Online` with the address, a name and a color. Signing in comes later, in the browser. A server can also work without accounts, only with invitation links.
 
 Messages are encrypted between the participants. The key is in the part of the link after `#`, which browsers don't send. The server sees who is in which room, when, and how much they send.
+
+- `crates/kod-room` has everything but the window: links, encryption, the connection, and the part that owns the files. `Files` in it is all that touches the disk.
+- Each guest has a channel of its own to the owner, with the Noise protocol (`NKpsk0`). The link has the public key of the owner and a secret, so neither the server nor another guest can pretend to be the owner.
+- Removing somebody changes the secret. Those who stay get the new one.
+- `yrs` trusts what it reads, and damaged changes could stop it. So `check.rs` reads each change first, and only lets through what a plain text can have.
+- The name of a room is the hash of a token that only the owner has, so nobody else can open it on the server.
 
 ## Steps
 
 1. Agents on the same computer, over MCP. *Done.*
 2. A trial with a CRDT and Rune's text editor. *Done.* Then undo for each participant, first for agents on the same computer. *Done.*
-3. The part that owns the files, separate from the window.
-4. The server, rooms with invitation links, and carets.
+3. The part that owns the files, separate from the window. *Done*, for reading, writing and searching files. Language servers and git still belong to the window.
+4. The server, rooms with invitation links, and carets. *Done.*
 5. Agents in rooms, and permissions.
 6. `kod host` and rooms that stay.
 7. Accounts on `kod.cafe`.

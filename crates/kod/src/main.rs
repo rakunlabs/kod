@@ -25,6 +25,7 @@ mod lsp;
 mod menu;
 mod minimap;
 mod modes;
+mod online;
 mod paints;
 mod panes;
 mod peek;
@@ -61,11 +62,15 @@ const HELP: &str = "\
 A code editor
 
 Usage: kod [--foreground] [PATH]...
+       kod join INVITATION
        kod mcp [FOLDER]
 
 PATH is a folder or a file to open. A file that doesn't exist is created when you save it.
 
 kod leaves the terminal free. With --foreground, the command ends when you close the window.
+
+kod join opens a window that goes into a room of somebody else. INVITATION is the link to it. Put it in
+quotes, as it has a # in it.
 
 kod mcp is for AI agents. It connects them to the window that has FOLDER open, or the current folder.
 
@@ -85,16 +90,19 @@ fn main() {
             if !foreground && background::detach() {
                 return;
             }
-            let paths = rune::extra_args()
-                .iter()
-                .skip(usize::from(foreground))
-                .map(|arg| absolute(Path::new(arg)))
-                .collect();
+            let args = rune::extra_args();
+            let args = args.get(usize::from(foreground)..).unwrap_or_default();
+            let (paths, invited) = match args {
+                [join, link] if join == "join" => (&[][..], Some(link.clone())),
+                paths => (paths, None),
+            };
+            let paths = paths.iter().map(|arg| absolute(Path::new(arg))).collect();
             rune::set_app_id("io.github.rakunlabs.kod");
             set_icon();
             let config = config_dir();
             let languages = config.as_ref().map(|dir| dir.join("languages"));
             let mut app = App::new(paths, languages.as_deref());
+            app.invited = invited;
             if let Some(dir) = config {
                 app.load_state(dir.join("state.json"));
                 app.sessions.keep_in(dir.join("sessions"));

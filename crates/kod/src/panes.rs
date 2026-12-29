@@ -236,6 +236,7 @@ impl Doc {
         copy!(marks);
         copy!(changes);
         copy!(paints);
+        copy!(seen);
         changed |= twin.words.copy_colors(&self.words);
         changed |= twin.hints.copy(&self.hints);
         changed |= twin.runs.copy(&self.runs);

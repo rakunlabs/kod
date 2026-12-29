@@ -1,0 +1,1242 @@
+//! Rooms in which several people work on the files of one of them, see [`kod_room`]. The owner keeps
+//! the files. A guest has none of them on the disk, so their paths are in a folder that can't be.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+
+use kod_core::command::Command;
+use kod_core::file::{Format, Loaded, SaveError};
+use kod_core::workspace::Listing;
+use kod_room::{
+    CaretAt, Closed, Connection, Event, Invite, Known, Left, OWNER, Opened, Person, Rights,
+    ToGuest, ToHost,
+};
+use rune::{Color, El, TextHighlight, Tx, el, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement};
+
+use crate::app::{App, Doc, DocId, Message, Place, Prompt};
+use crate::guides::{PAD_X, PAD_Y};
+use crate::picker::{PickerKind, Source};
+use crate::shared::{Hunk, Shared, difference, moved_range};
+
+/// Where the files of a guest are. No real folder has this name.
+const NOWHERE: &str = "\u{e000}room";
+/// Those that people can choose from, by the names in the settings.
+pub const COLORS: [(&str, &str, (u8, u8, u8)); kod_room::COLORS as usize] = [
+    ("blue", "Blue", (0x4c, 0x8d, 0xf6)),
+    ("orange", "Orange", (0xe8, 0x7d, 0x2f)),
+    ("green", "Green", (0x35, 0xa8, 0x5a)),
+    ("pink", "Pink", (0xe0, 0x56, 0x9b)),
+    ("purple", "Purple", (0x9a, 0x6b, 0xf0)),
+    ("teal", "Teal", (0x1f, 0xa5, 0xa8)),
+];
+const NAME_HEIGHT: f32 = 16.0;
+
+#[derive(Default)]
+pub struct Online {
+    pub room: Option<Room>,
+    /// Counts the rooms, so that what comes from an old one can be told.
+    number: u64,
+    /// What [`Prompt::JoinRoom`] is about.
+    pub asked: Option<Invite>,
+    /// Quit once the room is closed.
+    quitting: bool,
+    /// The person whose name the pointer is on, and the view.
+    hovered: Option<(DocId, u32)>,
+}
+
+pub struct Room {
+    connection: Connection,
+    pub owns: bool,
+    invite: Invite,
+    /// Set while there is a connection to the server.
+    pub online: bool,
+    /// Why there is none.
+    why: String,
+    /// The window's own number. `None` until the owner has answered.
+    me: Option<u32>,
+    pub writes: bool,
+    pub people: Vec<Person>,
+    /// The files in the room, relative to the folder.
+    files: HashSet<String>,
+    /// For a guest, to show the tree again.
+    listing: Listing,
+    open: HashMap<u32, DocId>,
+    /// The files that a guest waits for.
+    opening: HashMap<String, Option<Place>>,
+    places: HashMap<u32, kod_room::Place>,
+    /// Counts the changes of `places`.
+    revision: u64,
+    /// Where the others were told that the user is.
+    told: Option<(DocId, u64, usize, usize)>,
+    /// The person to go to once their file is open.
+    wanted: Option<u32>,
+}
+
+/// What a document has in a room.
+pub struct Linked {
+    /// `None` until the room has answered.
+    file: Option<u32>,
+    pub dirty: bool,
+    /// What the room knows.
+    format: Format,
+    /// There are changes here that the room has not seen.
+    unsent: bool,
+    /// The text here does not count.
+    stale: bool,
+    out: Rc<RefCell<Vec<Vec<u8>>>>,
+    /// What [`Doc::seen`] was made from.
+    seen_at: (u64, u64),
+}
+
+impl Linked {
+    fn new(shared: &Shared, format: Format, dirty: bool) -> Self {
+        let out = Rc::default();
+        shared.send_to(&out);
+        Self {
+            file: None,
+            dirty,
+            format,
+            unsent: false,
+            stale: false,
+            out,
+            seen_at: (0, 0),
+        }
+    }
+
+    pub fn has_changes(&self) -> bool {
+        !self.out.borrow().is_empty()
+    }
+}
+
+/// Where somebody else is in a text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub who: u32,
+    pub anchor: usize,
+    pub focus: usize,
+}
+
+/// Whether a file is only in a room and not on this computer.
+pub fn is_remote(path: &Path) -> bool {
+    path.starts_with(NOWHERE)
+}
+
+/// A path as the user should see it.
+pub fn shown_path(path: &Path) -> String {
+    let path = path.strip_prefix(NOWHERE).unwrap_or(path);
+    path.display().to_string()
+}
+
+fn color_of(person: &Person) -> Color {
+    let (_, _, (r, g, b)) = COLORS[usize::from(person.color) % COLORS.len()];
+    Color::srgb_u8(r, g, b)
+}
+
+impl Room {
+    fn person(&self, who: u32) -> Option<&Person> {
+        self.people.iter().find(|person| person.id == who)
+    }
+
+    /// Whether what is done here reaches the files.
+    fn is_connected(&self) -> bool {
+        self.owns || (self.online && self.me.is_some())
+    }
+
+    fn state(&self) -> String {
+        if !self.online {
+            let doing = if self.owns { "offline" } else { "connecting" };
+            return format!("Room: {doing}");
+        }
+        match self.people.len() {
+            0 | 1 => "Room: only you".into(),
+            count => format!("Room: {count} people"),
+        }
+    }
+}
+
+impl App {
+    pub fn is_guest(&self) -> bool {
+        self.root.as_deref().is_some_and(is_remote)
+    }
+
+    /// The open folder, if it is on this computer.
+    pub fn local_root(&self) -> Option<&PathBuf> {
+        self.root.as_ref().filter(|root| !is_remote(root))
+    }
+
+    /// Whether the user may change a document.
+    pub fn can_write(&self, doc: &Doc) -> bool {
+        let room = self.online.room.as_ref();
+        doc.linked.is_none() || room.is_none_or(|room| room.writes)
+    }
+
+    /// Whether changes would be lost if the document was closed. What is in a room stays there.
+    pub fn would_lose(&self, doc: &Doc) -> bool {
+        let connected = self.online.room.as_ref().is_some_and(Room::is_connected);
+        doc.dirty && !(doc.linked.is_some() && connected)
+    }
+
+    /// The name that a file has in the room.
+    fn name_in_room(&self, path: &Path) -> Option<String> {
+        let inside = path.strip_prefix(self.root.as_ref()?).ok()?;
+        let name = inside.to_str()?;
+        Some(name.replace(std::path::MAIN_SEPARATOR, "/"))
+    }
+
+    fn path_in_room(&self, name: &str) -> Option<PathBuf> {
+        let is_name = |part: Component| matches!(part, Component::Normal(_));
+        let name = Path::new(name);
+        name.components()
+            .all(is_name)
+            .then(|| Some(self.root.as_ref()?.iter().chain(name).collect()))?
+    }
+
+    /// Tells the part that owns the files something, if it runs here.
+    pub fn tell_own_room(&self, message: ToHost) {
+        if let Some(room) = self.online.room.as_ref().filter(|room| room.owns) {
+            room.connection.send(message);
+        }
+    }
+
+    pub fn can_run_room(&self, command: Command) -> bool {
+        let room = self.online.room.as_ref();
+        match command {
+            Command::CreateRoom => room.is_none() && self.local_root().is_some(),
+            Command::JoinRoom => room.is_none(),
+            _ => room.is_some(),
+        }
+    }
+
+    pub fn run_room(&mut self, command: Command, tx: &mut Tx) {
+        if !self.can_run_room(command) {
+            self.notice = Some(match command {
+                Command::CreateRoom if self.root.is_none() => "Open a folder first".into(),
+                Command::CreateRoom | Command::JoinRoom => "This window is in a room".into(),
+                _ => "This window is not in a room".into(),
+            });
+            return;
+        }
+        match command {
+            Command::CreateRoom => self.prompt = Some(Prompt::CreateRoom),
+            Command::JoinRoom => {
+                self.open_picker_with(PickerKind::JoinRoom, Source::None, "", tx);
+            }
+            Command::CopyInvitation => {
+                if let Some(link) = self.invitation() {
+                    tx.copy(link);
+                    self.notice =
+                        Some("The invitation is copied. Whoever has it can come in".into());
+                }
+            }
+            Command::LeaveRoom => {
+                if let Some(room) = &self.online.room {
+                    room.connection.close();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The link to the room, for others.
+    pub fn invitation(&self) -> Option<String> {
+        Some(self.online.room.as_ref()?.invite.to_string())
+    }
+
+    /// Asks whether to go into a room.
+    pub fn ask_join(&mut self, link: &str) {
+        match Invite::parse(link) {
+            _ if self.online.room.is_some() => {
+                self.notice = Some("This window is in a room already".into());
+            }
+            Ok(invite) => {
+                self.online.asked = Some(invite);
+                self.prompt = Some(Prompt::JoinRoom);
+            }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+
+    fn hello(&self) -> ToHost {
+        let settings = &self.config.settings;
+        let own = settings.online_name.trim();
+        let system = || env::var(if cfg!(windows) { "USERNAME" } else { "USER" });
+        let name = match own.is_empty() {
+            true => system().unwrap_or_default(),
+            false => own.to_owned(),
+        };
+        let color = settings.online_color as u8;
+        ToHost::Hello { name, color }
+    }
+
+    /// The answer to a question that says so also turns it on.
+    fn turn_on(&mut self) {
+        if !self.config.settings.online {
+            self.change_setting("online", true);
+        }
+    }
+
+    fn on_event(&mut self) -> impl Fn(Event) + Clone + Send + 'static {
+        self.online.number += 1;
+        let number = self.online.number;
+        let (sender, waker) = self.outside();
+        move |event| {
+            if sender.send(Message::Room { number, event }).is_ok()
+                && let Some(wake) = &waker
+            {
+                wake();
+            }
+        }
+    }
+
+    pub fn create_room(&mut self, write: bool) {
+        self.turn_on();
+        let Some(root) = self.local_root().cloned() else {
+            return;
+        };
+        let server = self.config.settings.online_server.clone();
+        let made = kod_room::host(root, Rights { write }, &server, self.on_event());
+        match made {
+            Ok((connection, invite)) => {
+                connection.send(self.hello());
+                self.enter(connection, invite, true);
+            }
+            Err(e) => self.notice = Some(format!("Could not create a room: {e}")),
+        }
+    }
+
+    pub fn join_asked(&mut self) {
+        let Some(invite) = self.online.asked.take() else {
+            return;
+        };
+        self.turn_on();
+        match kod_room::join(invite.clone(), self.hello(), self.on_event()) {
+            Ok(connection) => self.enter(connection, invite, false),
+            Err(e) => self.notice = Some(format!("Could not join the room: {e}")),
+        }
+    }
+
+    fn enter(&mut self, connection: Connection, invite: Invite, owns: bool) {
+        self.online.room = Some(Room {
+            connection,
+            owns,
+            invite,
+            online: false,
+            why: "Connecting to the server".into(),
+            me: None,
+            writes: owns,
+            people: Vec::new(),
+            files: HashSet::new(),
+            listing: Listing::default(),
+            open: HashMap::new(),
+            opening: HashMap::new(),
+            places: HashMap::new(),
+            revision: 1,
+            told: None,
+            wanted: None,
+        });
+    }
+
+    pub fn on_room(&mut self, number: u64, event: Event, tx: &mut Tx) {
+        if number != self.online.number {
+            return;
+        }
+        let Some(room) = &mut self.online.room else {
+            return;
+        };
+        match event {
+            Event::Online => (room.online, room.why) = (true, String::new()),
+            Event::Offline(why) => {
+                (room.online, room.why) = (false, why);
+                if !room.owns {
+                    // The owner greets again after the break, and the files are opened again.
+                    room.me = None;
+                    room.open.clear();
+                    let mut saving = Vec::new();
+                    for doc in &mut self.docs {
+                        let is_saving = doc.is_saving();
+                        if let Some(linked) = &mut doc.linked {
+                            linked.file = None;
+                            // The last changes may not have arrived.
+                            linked.unsent |= linked.dirty;
+                            saving.extend(is_saving.then_some(doc.id));
+                        }
+                    }
+                    for id in saving {
+                        self.save_failed(id);
+                    }
+                }
+            }
+            Event::Invite(invite) => room.invite = invite,
+            Event::Message(message) => self.room_says(message, tx),
+            Event::Closed(closed) => self.room_closed(closed, tx),
+        }
+    }
+
+    fn room_says(&mut self, message: ToGuest, tx: &mut Tx) {
+        let Some(room) = &mut self.online.room else {
+            return;
+        };
+        let doc_of = |room: &Room, file: u32| room.open.get(&file).copied();
+        match message {
+            ToGuest::Welcome {
+                you,
+                project,
+                rights,
+            } => {
+                room.me = Some(you);
+                room.writes = rights.write;
+                room.told = None;
+                if room.owns {
+                    return;
+                }
+                // It becomes a part of paths, and comes from somebody else.
+                let is_name = |char: &char| !char.is_control() && !r#"/\:"#.contains(*char);
+                let name: String = project.chars().filter(is_name).collect();
+                let name = match name.trim_matches(['.', ' ']) {
+                    "" => "room",
+                    name => name,
+                };
+                let root = Path::new(NOWHERE).join(name);
+                if self.root.as_ref() != Some(&root) {
+                    self.set_root(root);
+                }
+                self.open_again();
+            }
+            ToGuest::People(people) => {
+                room.places
+                    .retain(|who, _| people.iter().any(|person| person.id == *who));
+                room.people = people;
+                room.revision += 1;
+            }
+            ToGuest::Listing(listing) => self.room_listed(listing, tx),
+            ToGuest::Opened { path, result } => self.room_opened(&path, result, tx),
+            ToGuest::Update { file, update } => {
+                let id = doc_of(room, file);
+                if let Some(doc) = id.and_then(|id| self.doc_mut(id))
+                    && !doc.receive(&update)
+                {
+                    self.read_again(doc_id(id));
+                }
+            }
+            ToGuest::State {
+                file,
+                dirty,
+                format,
+            } => {
+                let id = doc_of(room, file);
+                if let Some(doc) = id.and_then(|id| self.doc_mut(id))
+                    && let Some(linked) = &mut doc.linked
+                {
+                    linked.dirty = dirty;
+                    linked.format = format;
+                    doc.format = format;
+                    doc.changed();
+                }
+            }
+            ToGuest::Saved { file, stamp } => {
+                let doc = doc_of(room, file).and_then(|id| self.doc(id));
+                if let Some(doc) = doc
+                    && let Some(path) = doc.path.clone()
+                {
+                    let project = doc.project.clone().unwrap_or_default();
+                    let text = (doc.edit.text.clone(), doc.format);
+                    self.saved(doc.id, path, project, text, Ok(stamp), tx);
+                }
+            }
+            ToGuest::NotSaved {
+                file,
+                reason,
+                changed,
+            } => {
+                let owns = room.owns;
+                let doc = doc_of(room, file).and_then(|id| self.doc(id));
+                if let Some(doc) = doc
+                    && let Some(path) = doc.path.clone()
+                {
+                    let project = doc.project.clone().unwrap_or_default();
+                    let error = match changed {
+                        true if owns => SaveError::Changed,
+                        true => SaveError::Io(std::io::Error::other(
+                            "it has changed on the disk of the owner, who has to save it",
+                        )),
+                        false => SaveError::Io(std::io::Error::other(reason)),
+                    };
+                    let text = (String::new(), doc.format);
+                    self.saved(doc.id, path, project, text, Err(error), tx);
+                }
+            }
+            ToGuest::Caret { who, place } => {
+                match place {
+                    Some(place) => room.places.insert(who, place),
+                    None => room.places.remove(&who),
+                };
+                room.revision += 1;
+            }
+            ToGuest::Found { id, matches } => self.searched(id, matches),
+            ToGuest::Moved { file, path } => {
+                let id = doc_of(room, file);
+                if let Some(id) = id
+                    && let Some(path) = self.path_in_room(&path)
+                    && self
+                        .doc(id)
+                        .is_some_and(|doc| doc.path.as_ref() != Some(&path))
+                {
+                    self.set_path(id, path);
+                }
+            }
+            // The connection keeps these for itself.
+            ToGuest::Secret(_) | ToGuest::Ended(_) => {}
+        }
+    }
+
+    fn room_listed(&mut self, listing: Listing, tx: &mut Tx) {
+        let Some(room) = &mut self.online.room else {
+            return;
+        };
+        let files = listing.entries.iter().filter(|entry| !entry.dir);
+        room.files = files.map(|entry| entry.path.clone()).collect();
+        if !room.owns
+            && let Some(root) = self.root.clone()
+        {
+            room.listing = listing.clone();
+            self.listed(root, listing, tx);
+        }
+    }
+
+    /// Shows a guest the files again, without what was only in the tree.
+    pub fn list_room(&self) {
+        let guest = self.root.clone().filter(|root| is_remote(root));
+        if let Some((root, room)) = guest.zip(self.online.room.as_ref()) {
+            let listing = room.listing.clone();
+            self.deliver()(Message::Listed { root, listing });
+        }
+    }
+
+    /// Asks for the open files again after a break.
+    fn open_again(&mut self) {
+        let Some(room) = &self.online.room else {
+            return;
+        };
+        for name in room.opening.keys() {
+            let (path, known) = (name.clone(), Known::Nothing);
+            room.connection.send(ToHost::Open { path, known });
+        }
+        for doc in self.docs.iter().filter(|doc| doc.linked.is_some()) {
+            let name = doc.path.as_deref().and_then(|path| self.name_in_room(path));
+            if let Some((path, shared)) = name.zip(doc.shared.as_ref()) {
+                let known = Known::Vector(shared.vector());
+                room.connection.send(ToHost::Open { path, known });
+            }
+        }
+    }
+
+    /// Takes the text of the room in place of the one here.
+    fn read_again(&mut self, id: DocId) {
+        let name = self.doc(id).and_then(|doc| doc.path.as_deref());
+        let Some(path) = name.and_then(|path| self.name_in_room(path)) else {
+            return;
+        };
+        if let Some(linked) = self.doc_mut(id).and_then(|doc| doc.linked.as_mut()) {
+            (linked.file, linked.stale, linked.unsent) = (None, true, false);
+            linked.out.borrow_mut().clear();
+        }
+        if let Some(room) = &mut self.online.room {
+            room.open.retain(|_, own| *own != id);
+            let known = Known::Nothing;
+            room.connection.send(ToHost::Open { path, known });
+        }
+    }
+
+    /// Opens a file as a guest.
+    pub fn open_in_room(&mut self, path: PathBuf, place: Option<Place>) {
+        let Some(name) = self.name_in_room(&path) else {
+            return;
+        };
+        if self.docs.iter().any(|doc| doc.path.as_ref() == Some(&path)) {
+            // It only gets shown, whatever the text is here.
+            let empty = Loaded {
+                text: String::new(),
+                format: Format::default(),
+                stamp: None,
+            };
+            self.deliver()(Message::Loaded {
+                path,
+                project: PathBuf::new(),
+                place,
+                result: Ok(empty),
+            });
+            return;
+        }
+        if let Some(room) = &mut self.online.room {
+            room.opening.insert(name.clone(), place);
+            let (path, known) = (name, Known::Nothing);
+            room.connection.send(ToHost::Open { path, known });
+        }
+    }
+
+    pub fn create_in_room(&mut self, path: &Path) {
+        let name = self.name_in_room(path);
+        if let Some((name, room)) = name.zip(self.online.room.as_mut()) {
+            room.opening.insert(name.clone(), None);
+            room.connection.send(ToHost::Create { path: name });
+        }
+    }
+
+    /// Searches as a guest. Returns whether it is one.
+    pub fn search_room(&self, id: u64, text: &str) -> bool {
+        if !self.is_guest() {
+            return false;
+        }
+        if let Some(room) = &self.online.room {
+            let (text, options) = (text.to_owned(), self.find.options);
+            room.connection.send(ToHost::Search { id, text, options });
+        }
+        true
+    }
+
+    fn room_opened(&mut self, name: &str, result: Result<Opened, String>, tx: &mut Tx) {
+        let Some(path) = self.path_in_room(name) else {
+            return;
+        };
+        let Some(room) = &mut self.online.room else {
+            return;
+        };
+        let (owns, place) = (room.owns, room.opening.remove(name));
+        let known = self
+            .docs
+            .iter()
+            .find(|doc| doc.path.as_ref() == Some(&path));
+        let mut id = known.filter(|doc| doc.linked.is_some()).map(|doc| doc.id);
+        let opened = match result {
+            Ok(opened) => opened,
+            Err(e) => {
+                self.glances.remove(&path);
+                match id {
+                    // It went away during a break.
+                    Some(id) if !owns => self.keep_text(id),
+                    // Such as a file that is too large. It stays out of the room.
+                    Some(id) => {
+                        if let Some(doc) = self.doc_mut(id) {
+                            doc.linked = None;
+                            doc.changed();
+                        }
+                    }
+                    None => {}
+                }
+                self.notice = Some(format!("Could not open {name} in the room: {e}"));
+                return;
+            }
+        };
+        let file = opened.file;
+        let is_new = id.is_none();
+        if let (None, Some(place)) = (id, place) {
+            let Some(shared) = Shared::from_room(&opened.update) else {
+                self.notice = Some(format!("Could not read {name}"));
+                return;
+            };
+            let loaded = Loaded {
+                text: shared.text().to_owned(),
+                format: opened.format,
+                stamp: opened.stamp,
+            };
+            let project = self.root.clone().unwrap_or_default();
+            self.loaded(path.clone(), project, place, Ok(loaded), tx);
+            let mut docs = self.docs.iter_mut();
+            if let Some(doc) = docs.find(|doc| doc.path.as_ref() == Some(&path)) {
+                doc.linked = Some(Linked::new(&shared, opened.format, opened.dirty));
+                doc.shared = Some(Box::new(shared));
+                id = Some(doc.id);
+            }
+        }
+        let Some(room) = &mut self.online.room else {
+            return;
+        };
+        let docs = &mut self.docs;
+        let Some(doc) = docs.iter_mut().find(|doc| Some(doc.id) == id) else {
+            // The tab was closed in the meantime.
+            room.connection.send(ToHost::Close { file });
+            return;
+        };
+        let id = doc.id;
+        let stale = doc.linked.as_ref().is_some_and(|linked| linked.stale);
+        let read = match () {
+            () if stale => doc.adopt(&opened.update, false),
+            // Somebody has opened the file before the owner.
+            () if owns && !opened.taken => doc.adopt(&opened.update, true),
+            () => opened.update.is_empty() || doc.receive(&opened.update),
+        };
+        if !read {
+            self.notice = Some(format!("Could not read {name}"));
+            return;
+        }
+        let mine = doc.stamp;
+        doc.stamp = opened.stamp;
+        if !opened.taken {
+            doc.format = opened.format;
+        }
+        if let Some((linked, shared)) = doc.linked.as_mut().zip(doc.shared.as_ref()) {
+            linked.file = Some(file);
+            linked.format = opened.format;
+            linked.dirty = opened.dirty;
+            (linked.stale, linked.unsent) = (false, false);
+            // All that the room does not have, also from before.
+            let typed = std::mem::take(&mut *linked.out.borrow_mut());
+            let same = typed.is_empty() && (is_new || opened.taken || stale);
+            if !same && let Some(update) = shared.missing_in(&opened.vector) {
+                room.connection.send(ToHost::Update { file, update });
+            }
+        }
+        doc.changed();
+        room.open.insert(file, id);
+        room.told = None;
+        if opened.taken && mine != opened.stamp {
+            match opened.dirty {
+                // The text here is older than the one on the disk.
+                true if self.prompt.is_none() => self.prompt = Some(Prompt::Overwrite(id)),
+                true => {}
+                false => room.connection.send(ToHost::Reload { file }),
+            }
+        }
+    }
+
+    /// Turns a file of a room into a new one, which only the user has.
+    fn keep_text(&mut self, id: DocId) {
+        if let Some(doc) = self.doc_mut(id) {
+            doc.unlink();
+            (doc.path, doc.project, doc.stamp) = (None, None, None);
+            doc.set_saved(String::new(), doc.format);
+        }
+    }
+
+    fn room_closed(&mut self, closed: Closed, tx: &mut Tx) {
+        let Some(room) = self.online.room.take() else {
+            return;
+        };
+        self.online.hovered = None;
+        if room.owns {
+            self.take_back(closed.left);
+        } else {
+            let linked = self
+                .docs
+                .iter()
+                .filter_map(|doc| Some((doc.id, doc.linked.as_ref()?)));
+            let ids: Vec<_> = linked.map(|(id, linked)| (id, linked.unsent)).collect();
+            for (id, unsent) in ids {
+                match unsent {
+                    true => self.keep_text(id),
+                    false => self.remove(id, tx),
+                }
+            }
+            if self.is_guest() {
+                self.forget_root();
+            }
+        }
+        if !closed.reason.is_empty() {
+            self.notice = Some(closed.reason);
+        }
+        if std::mem::take(&mut self.online.quitting) && self.can_quit() {
+            tx.quit();
+        }
+    }
+
+    /// Gives the owner the files back, with what nobody has saved.
+    fn take_back(&mut self, left: Vec<Left>) {
+        for doc in &mut self.docs {
+            doc.unlink();
+        }
+        for left in left {
+            let Some(path) = self.path_in_room(&left.path) else {
+                continue;
+            };
+            let known = self
+                .docs
+                .iter()
+                .find(|doc| doc.path.as_ref() == Some(&path));
+            let id = match known.map(|doc| doc.id) {
+                Some(id) => id,
+                None if (&left.text, left.format) == (&left.saved, left.saved_format) => continue,
+                None => {
+                    let loaded = Loaded {
+                        text: left.saved.clone(),
+                        format: left.saved_format,
+                        stamp: left.stamp,
+                    };
+                    let project = self.root.clone();
+                    let id = self.add_doc(Some(path), project, loaded);
+                    self.load_base(id);
+                    id
+                }
+            };
+            if let Some(doc) = self.doc_mut(id) {
+                (doc.stamp, doc.format) = (left.stamp, left.format);
+                if doc.edit.text != left.text {
+                    doc.set_text(&left.text, doc.edit.focus);
+                }
+                doc.set_saved(left.saved, left.saved_format);
+            }
+        }
+    }
+
+    /// Tells the room that a file or a folder has another name.
+    pub fn tell_moved(&self, from: &Path, to: &Path) {
+        let names = self.name_in_room(from).zip(self.name_in_room(to));
+        if let Some((from, to)) = names {
+            self.tell_own_room(ToHost::Moved { from, to });
+        }
+    }
+
+    /// Closes the room before the window. Returns whether that has to be waited for.
+    pub fn leave_to_quit(&mut self) -> bool {
+        match &self.online.room {
+            Some(room) if room.owns => {
+                room.connection.close();
+                self.online.quitting = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Saves a file that is in a room. `false` if it is not in one.
+    pub fn save_in_room(&mut self, id: DocId, force: bool) -> bool {
+        let file = match self.doc(id).map(|doc| &doc.linked) {
+            Some(Some(linked)) => linked.file,
+            _ => return false,
+        };
+        // What was typed has to be there before.
+        self.send_changes(id);
+        let Some(room) = &self.online.room else {
+            return false;
+        };
+        let connection = file.filter(|_| room.is_connected());
+        match connection {
+            Some(file) if room.writes => room.connection.send(ToHost::Save { file, force }),
+            Some(_) => {
+                self.notice = Some("You can only read in this room".into());
+                self.save_failed(id);
+            }
+            None => {
+                self.notice = Some("There is no connection to the room now".into());
+                self.save_failed(id);
+            }
+        }
+        true
+    }
+
+    /// Takes the text on the disk again. `false` if the file is not in a room.
+    pub fn reload_in_room(&self, id: DocId) -> bool {
+        let Some(Some(linked)) = self.doc(id).map(|doc| &doc.linked) else {
+            return false;
+        };
+        if let Some(file) = linked.file {
+            self.tell_own_room(ToHost::Reload { file });
+        }
+        true
+    }
+
+    fn send_changes(&mut self, id: DocId) {
+        let docs = &mut self.docs;
+        let Some(doc) = docs.iter_mut().find(|doc| doc.id == id) else {
+            return;
+        };
+        let (Some(room), Some(linked)) = (&self.online.room, &mut doc.linked) else {
+            return;
+        };
+        let out = std::mem::take(&mut *linked.out.borrow_mut());
+        let Some(file) = linked.file else {
+            // Once the room has answered, it gets all that it does not have.
+            linked.unsent |= !out.is_empty();
+            return;
+        };
+        if !out.is_empty() && !room.writes {
+            self.notice = Some("You can only read in this room".into());
+            return self.read_again(id);
+        }
+        for update in out {
+            room.connection.send(ToHost::Update { file, update });
+        }
+        if linked.format != doc.format {
+            linked.format = doc.format;
+            let format = doc.format;
+            room.connection.send(ToHost::Format { file, format });
+        }
+    }
+
+    /// Tells the room what has happened here, and finds where the others are.
+    pub fn sync_room(&mut self, tx: &mut Tx) -> bool {
+        let Some(room) = &self.online.room else {
+            return false;
+        };
+        if !self.config.settings.online {
+            room.connection.close();
+        }
+        if room.owns {
+            self.link_files();
+        }
+        for id in self.docs.iter().map(|doc| doc.id).collect::<Vec<_>>() {
+            self.send_changes(id);
+        }
+        let Some(room) = &mut self.online.room else {
+            return false;
+        };
+        let docs = &self.docs;
+        room.open.retain(|&file, id| {
+            let open = docs.iter().any(|doc| doc.id == *id);
+            if !open {
+                room.connection.send(ToHost::Close { file });
+            }
+            open
+        });
+        self.tell_caret();
+        let changed = self.find_people();
+        self.go_to_wanted(tx);
+        changed
+    }
+
+    /// Brings the open files of the owner into the room.
+    fn link_files(&mut self) {
+        let Some(room) = &self.online.room else {
+            return;
+        };
+        let is_new = |doc: &&Doc| {
+            doc.linked.is_none()
+                && doc.viewer.is_none()
+                && doc.stamp.is_some()
+                && !doc.is_saving()
+                && doc.edit.preedit().is_none()
+        };
+        let new = self.docs.iter().filter(is_new).filter_map(|doc| {
+            let name = self.name_in_room(doc.path.as_deref()?)?;
+            room.files.contains(&name).then_some((doc.id, name))
+        });
+        for (id, path) in new.collect::<Vec<_>>() {
+            let docs = &mut self.docs;
+            let (Some(doc), Some(room)) =
+                (docs.iter_mut().find(|doc| doc.id == id), &self.online.room)
+            else {
+                continue;
+            };
+            let known = Known::State(doc.link());
+            room.connection.send(ToHost::Open { path, known });
+        }
+    }
+
+    fn tell_caret(&mut self) {
+        let doc = self
+            .active
+            .and_then(|id| self.docs.iter().find(|doc| doc.id == id));
+        let Some(room) = &mut self.online.room else {
+            return;
+        };
+        let Some((doc, linked)) = doc.and_then(|doc| Some((doc, doc.linked.as_ref()?))) else {
+            // The last file is only left when nothing of the room is shown.
+            if let Some((id, ..)) = room.told.take()
+                && let Some((&file, _)) = room.open.iter().find(|(_, own)| **own == id)
+            {
+                room.connection.send(ToHost::Caret { file, caret: None });
+            }
+            return;
+        };
+        let (anchor, focus) = (doc.edit.anchor, doc.edit.focus);
+        let now = Some((doc.id, doc.edit.content_revision(), anchor, focus));
+        if room.told == now {
+            return;
+        }
+        if let (Some(file), Some(shared)) = (linked.file, &doc.shared)
+            && let (Some(anchor), Some(focus)) = (shared.place(anchor), shared.place(focus))
+        {
+            room.told = now;
+            let caret = Some(CaretAt { anchor, focus });
+            room.connection.send(ToHost::Caret { file, caret });
+        }
+    }
+
+    /// Finds the places of the others in the open files. Returns whether something has changed.
+    fn find_people(&mut self) -> bool {
+        let Some(room) = &self.online.room else {
+            return false;
+        };
+        let root = self.root.clone().unwrap_or_default();
+        let mut changed = false;
+        for doc in &mut self.docs {
+            let (Some(linked), Some(shared)) = (&mut doc.linked, &doc.shared) else {
+                continue;
+            };
+            let now = (doc.edit.content_revision(), room.revision);
+            if linked.seen_at == now {
+                continue;
+            }
+            linked.seen_at = now;
+            let here = doc
+                .path
+                .as_deref()
+                .and_then(|path| path.strip_prefix(&root).ok());
+            let places = room.places.iter();
+            let places = places.filter(|(who, place)| {
+                Some(**who) != room.me && Some(Path::new(&place.path)) == here
+            });
+            let mut seen: Vec<_> = places
+                .filter_map(|(&who, place)| {
+                    Some(Seen {
+                        who,
+                        anchor: shared.at_place(&place.caret.anchor)?,
+                        focus: shared.at_place(&place.caret.focus)?,
+                    })
+                })
+                .collect();
+            seen.sort_by_key(|seen| seen.who);
+            changed |= seen != doc.seen;
+            doc.seen = seen;
+        }
+        changed
+    }
+
+    fn go_to_person(&mut self, who: u32) {
+        let place = self
+            .online
+            .room
+            .as_ref()
+            .and_then(|room| room.places.get(&who));
+        let Some(path) = place.and_then(|place| self.path_in_room(&place.path)) else {
+            self.notice = Some("They have no file of the room open".into());
+            return;
+        };
+        if let Some(room) = &mut self.online.room {
+            room.wanted = Some(who);
+        }
+        self.open_file(path, None);
+    }
+
+    fn go_to_wanted(&mut self, tx: &mut Tx) {
+        let Some(who) = self.online.room.as_ref().and_then(|room| room.wanted) else {
+            return;
+        };
+        let seen = self.active_doc().and_then(|doc| {
+            let seen = doc.seen.iter().find(|seen| seen.who == who)?;
+            Some((doc.id, seen.focus))
+        });
+        if let (Some((id, at)), Some(room)) = (seen, &mut self.online.room) {
+            room.wanted = None;
+            self.show_bytes(id, at..at, tx);
+        }
+    }
+
+    fn remove_person(&mut self, who: u32) {
+        if let Some(room) = &self.online.room {
+            room.connection.remove(who);
+        }
+    }
+}
+
+fn doc_id(id: Option<DocId>) -> DocId {
+    id.unwrap_or_default()
+}
+
+impl Doc {
+    /// Makes the text ready for a room. Returns it with its history.
+    fn link(&mut self) -> Vec<u8> {
+        let (format, dirty) = (self.format, self.dirty);
+        let shared = self.shared_now();
+        let state = shared.state();
+        self.linked = Some(Linked::new(shared, format, dirty));
+        state
+    }
+
+    fn unlink(&mut self) {
+        if self.linked.take().is_some() {
+            self.seen.clear();
+            if let Some(shared) = &self.shared {
+                shared.send_no_more();
+            }
+            self.saving_ended();
+        }
+    }
+
+    /// Takes the text of the room, which has another history. `merge` puts what has not been saved
+    /// here into it.
+    fn adopt(&mut self, update: &[u8], merge: bool) -> bool {
+        let Some(shared) = Shared::from_room(update) else {
+            return false;
+        };
+        let (own, base) = (self.edit.text.clone(), self.saved_text().to_owned());
+        let mine = difference(&base, &own).filter(|_| merge);
+        let theirs = difference(&base, shared.text());
+        if let Some(linked) = &self.linked {
+            shared.send_to(&linked.out);
+        }
+        self.replace_shared(shared);
+        if let Some(Hunk { old, new }) = mine {
+            let old = moved_range(&old, theirs.as_slice());
+            let caret = self.edit.focus;
+            self.show_long_lines();
+            self.edit.clear_extra_carets();
+            self.edit.set_selection(old.start, old.end);
+            self.edit.insert(&new);
+            self.edit
+                .set_caret(self.edit.text.floor_char_boundary(caret));
+            self.changed();
+        }
+        true
+    }
+}
+
+/// What the others have selected.
+pub fn marks(app: &App, doc: &Doc) -> Vec<TextHighlight> {
+    let Some(room) = &app.online.room else {
+        return Vec::new();
+    };
+    let marks = doc.seen.iter().filter_map(|seen| {
+        let range: Range<usize> = seen.anchor.min(seen.focus)..seen.anchor.max(seen.focus);
+        let color = color_of(room.person(seen.who)?);
+        (!range.is_empty()).then(|| TextHighlight::new(range, color.alpha(0.25)).radius(0.0))
+    });
+    marks.collect()
+}
+
+/// The carets of the others, with their names above them.
+pub fn carets(app: &App, doc: &Doc, lines: &[usize], k: &Kit) -> Vec<El> {
+    let Some(room) = &app.online.room else {
+        return Vec::new();
+    };
+    let (style, view) = (app.config.style, doc.view);
+    let carets = doc
+        .seen
+        .iter()
+        .filter(|seen| lines.contains(&doc.line_at(seen.focus)));
+    let carets = carets.filter_map(|seen| {
+        let person = room.person(seen.who)?;
+        let who = seen.who;
+        let [x, y] = doc.position(seen.focus, style)?;
+        let (x, y) = (PAD_X + x, PAD_Y + y);
+        let color = color_of(person);
+        let clear = app.online.hovered == Some((view, who));
+        let name = text(person.name.clone())
+            .font(k.ty.small)
+            .color(if clear {
+                Color::WHITE
+            } else {
+                color.alpha(0.6)
+            })
+            .nowrap();
+        let name = row()
+            .key("name")
+            .h(NAME_HEIGHT)
+            .px(4.0)
+            .center_y()
+            .fill(color.alpha(if clear { 1.0 } else { 0.12 }))
+            .child(name);
+        // There is no space above the first line.
+        let above = y >= NAME_HEIGHT;
+        let (top, bar) = match above {
+            true => (y - NAME_HEIGHT, NAME_HEIGHT),
+            false => (y, 0.0),
+        };
+        let name = name.pin(
+            Some(0.0),
+            Some(if above { 0.0 } else { style.line_height }),
+            None,
+            None,
+        );
+        let bar = el()
+            .pin(Some(0.0), Some(bar), None, None)
+            .w(2.0)
+            .h(style.line_height)
+            .fill(color)
+            .key("bar");
+        let hover = move |app: &mut App, over: bool, _: &mut Tx| {
+            app.online.hovered = match over {
+                true => Some((view, who)),
+                false => app.online.hovered.filter(|own| *own != (view, who)),
+            };
+        };
+        Some(
+            el().key(format!("person-{who}"))
+                .pin(Some(x - 1.0), Some(top), None, None)
+                .w(2.0)
+                .h(style.line_height + NAME_HEIGHT)
+                .child(bar.on_hover_change(hover))
+                .child(name.on_hover_change(hover)),
+        )
+    });
+    carets.collect()
+}
+
+/// Who is in the room, in the status bar.
+pub fn status(app: &App, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
+    let room = app.online.room.as_ref()?;
+    let help = match room.why.as_str() {
+        "" if room.owns => "The people in your room",
+        "" => "The people in the room",
+        why => why,
+    };
+    let trigger = Button::new(room.state())
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .build(k)
+        .key("room-button")
+        .help(help);
+    let mut menu = Menu::new("room")
+        .label("Room")
+        .trigger(trigger)
+        .placement(Placement::TopEnd)
+        .open_state(&app.status_menus.room, |app: &mut App| {
+            &mut app.status_menus.room
+        });
+    let others = |person: &&Person| Some(person.id) != room.me;
+    for person in &room.people {
+        let who = person.id;
+        let role = match who {
+            _ if Some(who) == room.me => " (you)",
+            OWNER => " (owner)",
+            _ => "",
+        };
+        let item = MenuItem::new(format!("{}{role}", person.name))
+            .key(format!("room-{who}"))
+            .lead(el().size(8.0, 8.0).fill(color_of(person)));
+        menu = menu.item(match Some(who) == room.me {
+            true => item,
+            false => item
+                .help("Go to where they are")
+                .on_select(move |app: &mut App| app.go_to_person(who)),
+        });
+    }
+    if room.owns && room.people.iter().any(|person| others(&person)) {
+        menu = menu.separator();
+        for person in room.people.iter().filter(others) {
+            let who = person.id;
+            menu = menu.item(
+                MenuItem::new(format!("Remove {}", person.name))
+                    .key(format!("room-remove-{who}"))
+                    .help("They can't come back with the link that they have")
+                    .danger(true)
+                    .on_select(move |app: &mut App| app.remove_person(who)),
+            );
+        }
+    }
+    menu = menu.separator();
+    for command in [Command::CopyInvitation, Command::LeaveRoom] {
+        let title = match command {
+            Command::LeaveRoom if room.owns => "Close Room",
+            Command::LeaveRoom => "Leave Room",
+            _ => command.title(),
+        };
+        menu = menu.item(
+            MenuItem::new(title)
+                .key(command.id())
+                .on_select_tx(move |app: &mut App, tx| app.run(command, tx)),
+        );
+    }
+    Some(menu.build(k, layer))
+}
+
+/// Reads a place that somebody else has sent.
+pub fn catch<T>(work: impl FnOnce() -> Option<T>) -> Option<T> {
+    // The CRDT was not made for places that somebody has damaged on purpose.
+    catch_unwind(AssertUnwindSafe(work)).ok().flatten()
+}

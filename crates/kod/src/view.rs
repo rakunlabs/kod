@@ -27,6 +27,7 @@ use crate::crumbs;
 use crate::debug;
 use crate::files;
 use crate::find;
+use crate::folds;
 use crate::git;
 use crate::guides;
 use crate::lint;
@@ -473,6 +474,12 @@ fn editor(
                 .radius(0.0)
         });
     let char_width = rune::text::advance("0", app.config.style);
+    let wraps = app.config.settings.wrap_lines;
+    doc.shape.wraps.set(wraps);
+    let scroll = minimap::scrolled(doc, cx);
+    let near = guides::rows_near(scroll, height, app.config.style.line_height);
+    let near = doc.rows(app.config.style).lines(near);
+    let near = near.first().copied().unwrap_or(0)..near.last().map_or(0, |last| last + 1);
     let mut editor = CodeEditor::new(&doc.edit)
         .key(editor_key(id))
         .label(doc.name())
@@ -485,6 +492,10 @@ fn editor(
         .plain()
         .style(doc.style(app.config.style))
         .height(height)
+        .wrap(wraps)
+        .wrap_anywhere(wraps)
+        .folds(&doc.folds_near(near))
+        .on_fold_toggle(move |app: &mut App, line, _| app.toggle_fold(id, line))
         .scroll_bar(true)
         .indent(match indent.style {
             IndentStyle::Space => EditorIndent::Spaces(indent.width.into()),
@@ -567,8 +578,8 @@ fn editor(
             });
     }
     let mut editor = editor.build(&look);
+    folds::keep_focus(&mut editor);
     long::watch(&mut editor, doc);
-    let scroll = minimap::scrolled(doc, cx);
     guides::draw(&mut editor, app, doc, scroll, height, k);
     let stuck = guides::stuck(app, doc, scroll, height, &syntax, cx, k);
     if let Some((_, height)) = &stuck

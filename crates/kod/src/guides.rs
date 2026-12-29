@@ -14,6 +14,8 @@ use rune_kit::syntax::SyntaxTheme;
 use crate::app::{App, Doc, editor_key, scroll_key};
 use crate::colors;
 use crate::conflicts;
+use crate::long::{MAX_WIDTH, width};
+use crate::rows::Rows;
 use crate::runs;
 
 /// The space that the editor leaves around the text, and next to the line numbers.
@@ -30,6 +32,8 @@ const MAX_LINE: usize = 2000;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Larger texts are drawn without ligatures.
 const MAX_LIGATURES: usize = 512 * 1024;
+/// The same while lines are wrapped or folded. Then the editor measures all of the text.
+const MAX_MEASURED: usize = 16 * 1024;
 const MAX_STUCK: usize = 5;
 
 /// Those of the extension indent-rainbow.
@@ -40,19 +44,19 @@ const COLORS: [(u8, u8, u8); 4] = [
     (79, 236, 236),
 ];
 
+/// Something about a text, with the revision of the text.
+type Known<T> = RefCell<Option<(u64, Rc<T>)>>;
+
 /// What was last read from a text. Finding a line without this goes through all of the text.
 #[derive(Default)]
 pub struct Outline {
-    indents: RefCell<Option<(u64, Rc<Indents>)>>,
+    indents: Known<Indents>,
     /// Where the lines start.
-    starts: RefCell<Option<(u64, Rc<[usize]>)>>,
+    starts: Known<[usize]>,
+    folds: Known<[Range<usize>]>,
 }
 
-fn known<T: ?Sized>(
-    cache: &RefCell<Option<(u64, Rc<T>)>>,
-    revision: u64,
-    read: impl FnOnce() -> Rc<T>,
-) -> Rc<T> {
+fn known<T: ?Sized>(cache: &Known<T>, revision: u64, read: impl FnOnce() -> Rc<T>) -> Rc<T> {
     let mut cache = cache.borrow_mut();
     match &*cache {
         Some((old, known)) if *old == revision => Rc::clone(known),
@@ -80,6 +84,17 @@ impl Doc {
         })
     }
 
+    /// The first and last lines of what can be folded.
+    pub fn fold_ranges(&self) -> Rc<[Range<usize>]> {
+        known(&self.outline.folds, self.edit.content_revision(), || {
+            if self.edit.text.len() > MAX_BYTES {
+                Rc::new([])
+            } else {
+                self.indents().folds().into()
+            }
+        })
+    }
+
     pub fn line_at(&self, byte: usize) -> usize {
         self.starts().partition_point(|&start| start <= byte) - 1
     }
@@ -102,30 +117,37 @@ impl Doc {
     pub fn byte_at(&self, [x, y]: [f32; 2], style: TextStyle) -> Option<(usize, bool)> {
         let [left, top, ..] = self.text_rect()?;
         let (x, row) = (x - left, (y - top) / style.line_height);
-        let line = self.line((row.max(0.0) as usize).min(self.line_count() - 1));
-        let text = self.edit.text[line.clone()].trim_end_matches('\r');
-        let end = line.start + text.len();
-        if text.len() > MAX_LINE {
+        let rows = self.rows(style);
+        let (line, part) = rows.line_at(row.max(0.0) as usize);
+        let range = self.row_range(&rows, line, part);
+        let text = self.edit.text[range.clone()].trim_end_matches('\r');
+        let end = range.start + text.len();
+        if text.len() > MAX_WIDTH {
             // Measuring it takes too long. Nearly all characters are as wide as this one.
             let column = (x / rune::text::advance("0", style)).max(0.0) as usize;
-            let drawn = self.drawn(line.start..end);
-            let found = self.edit.text[drawn.clone()].char_indices().nth(column);
-            return Some(found.map_or((drawn.end, false), |(at, _)| (drawn.start + at, true)));
+            let found = text.char_indices().nth(column);
+            return Some(found.map_or((end, false), |(at, _)| (range.start + at, true)));
         }
-        let starts = |byte: usize| self.position(byte, style).map(|[x, _]| x);
-        if starts(end)? <= x {
+        let starts = |at: usize| width(&text[..at], style);
+        if starts(text.len()) <= x {
             return Some((end, false));
         }
-        let bytes: Vec<_> = text.char_indices().map(|(at, _)| line.start + at).collect();
+        let bytes: Vec<_> = text.char_indices().map(|(at, _)| at).collect();
         // The last character that starts before the place.
-        let after = bytes.partition_point(|&at| starts(at).is_some_and(|start| start <= x));
-        let byte = bytes.get(after.saturating_sub(1)).copied();
-        Some((byte.unwrap_or(line.start), x >= 0.0 && row >= 0.0))
+        let after = bytes.partition_point(|&at| starts(at) <= x);
+        let at = bytes.get(after.saturating_sub(1)).copied().unwrap_or(0);
+        Some((range.start + at, x >= 0.0 && row >= 0.0))
     }
 
     /// How to draw the text. Characters that can be drawn as one take longer to lay out.
     pub fn style(&self, style: TextStyle) -> TextStyle {
-        if self.edit.text.len() > MAX_LIGATURES {
+        let measured = self.shape.wraps.get() || !self.folds.lines().is_empty();
+        let most = if measured {
+            MAX_MEASURED
+        } else {
+            MAX_LIGATURES
+        };
+        if self.edit.text.len() > most {
             TextStyle {
                 features: "",
                 ..style
@@ -144,13 +166,19 @@ pub fn find<'a>(of: &'a mut El, key: &str) -> Option<&'a mut El> {
     of.children.iter_mut().find_map(|child| find(child, key))
 }
 
+/// The rows in view and some around them.
+pub fn rows_near(scroll: f32, height: f32, line_height: f32) -> Range<usize> {
+    let first = ((scroll / line_height) as usize).saturating_sub(AROUND);
+    first..first + (height / line_height) as usize + 2 * AROUND
+}
+
 /// Puts the drawings behind the text. They are a part of what scrolls.
 pub fn draw(editor: &mut El, app: &App, doc: &Doc, scroll: f32, height: f32, k: &Kit) {
     let settings = &app.config.settings;
     let line_height = app.config.style.line_height;
-    let first = ((scroll / line_height) as usize).saturating_sub(AROUND);
-    let shown = (height / line_height) as usize + 2 * AROUND;
-    let lines = first..(first + shown).min(doc.line_count());
+    let rows = doc.rows(app.config.style);
+    let lines = rows.lines(rows_near(scroll, height, line_height));
+    let lines = lines.as_slice();
 
     let mut layer = el()
         .key("guides")
@@ -158,15 +186,16 @@ pub fn draw(editor: &mut El, app: &App, doc: &Doc, scroll: f32, height: f32, k: 
         .inert()
         .a11y_hidden();
     if settings.indent_colors {
-        layer = layer.children(indent_colors(app, doc, lines.clone(), k));
+        layer = layer.children(indent_colors(app, doc, &rows, lines, k));
     }
+    layer = layer.children(folded(app, doc, lines, k));
     if settings.line_ends {
-        layer = layer.children(line_ends(app, doc, lines.clone(), k));
+        layer = layer.children(line_ends(app, doc, lines, k));
     }
     if settings.line_author {
         layer = layer.children(author(app, doc, k));
     }
-    let mut buttons = runs::buttons(app, doc, lines.clone(), k);
+    let mut buttons = runs::buttons(app, doc, lines, k);
     buttons.extend(conflicts::buttons(app, doc, lines, k));
     if let Some(pane) = find(editor, "code-pane") {
         // The text is the last one.
@@ -176,7 +205,7 @@ pub fn draw(editor: &mut El, app: &App, doc: &Doc, scroll: f32, height: f32, k: 
     }
 }
 
-fn indent_colors(app: &App, doc: &Doc, lines: Range<usize>, k: &Kit) -> Vec<El> {
+fn indent_colors(app: &App, doc: &Doc, rows: &Rows, lines: &[usize], k: &Kit) -> Vec<El> {
     let style = doc.style(app.config.style);
     let char_width = rune::text::advance("0", style);
     let indent = doc.indent();
@@ -184,7 +213,7 @@ fn indent_colors(app: &App, doc: &Doc, lines: Range<usize>, k: &Kit) -> Vec<El> 
         IndentStyle::Tab => TAB,
         IndentStyle::Space => usize::from(indent.width).max(1),
     };
-    let widths = lines.clone().map(|line| {
+    let widths = lines.iter().map(|&line| {
         let line = &doc.edit.text[doc.line(line)];
         let rest = line.trim_start_matches([' ', '\t']);
         columns(&line[..line.len() - rest.len()], TAB)
@@ -203,14 +232,16 @@ fn indent_colors(app: &App, doc: &Doc, lines: Range<usize>, k: &Kit) -> Vec<El> 
         let mut start = 0;
         // Lines with the same indentation share one rectangle.
         for at in 1..=widths.len() {
-            if at < widths.len() && width(at) == width(start) {
+            // The other rows of a wrapped line are not indented.
+            let joins = at < widths.len() && rows.height(lines[at - 1]) == 1;
+            if joins && width(at) == width(start) {
                 continue;
             }
             if width(start) > 0 {
                 let left = PAD_X + (level * unit) as f32 * char_width;
-                let top = PAD_Y + (lines.start + start) as f32 * style.line_height;
+                let top = PAD_Y + rows.top(lines[start]) as f32 * style.line_height;
                 drawn.push(
-                    el().key(format!("indent-{level}-{}", lines.start + start))
+                    el().key(format!("indent-{level}-{}", lines[start]))
                         .pin(Some(left), Some(top), None, None)
                         .w(width(start) as f32 * char_width)
                         .h((at - start) as f32 * style.line_height)
@@ -229,7 +260,7 @@ fn after(app: &App, doc: &Doc, line: usize, label: String, gap: f32, k: &Kit) ->
     let length = doc.edit.text[range.clone()]
         .trim_end_matches(['\n', '\r'])
         .len();
-    if length > MAX_LINE {
+    if length > MAX_LINE && !doc.shape.wraps.get() {
         return None;
     }
     let [x, y] = doc.position(range.start + length, app.config.style)?;
@@ -242,8 +273,18 @@ fn after(app: &App, doc: &Doc, line: usize, label: String, gap: f32, k: &Kit) ->
     )
 }
 
-fn line_ends(app: &App, doc: &Doc, lines: Range<usize>, k: &Kit) -> Vec<El> {
-    let signs = lines.filter_map(|line| {
+/// A sign after the lines that others are folded into.
+fn folded(app: &App, doc: &Doc, lines: &[usize], k: &Kit) -> Vec<El> {
+    let folded = lines.iter().filter(|line| doc.is_folded(**line));
+    let signs = folded.filter_map(|&line| {
+        let gap = rune::text::advance("0", app.config.style) * 1.5;
+        Some(after(app, doc, line, "⋯".into(), gap, k)?.key(format!("folded-{line}")))
+    });
+    signs.collect()
+}
+
+fn line_ends(app: &App, doc: &Doc, lines: &[usize], k: &Kit) -> Vec<El> {
+    let signs = lines.iter().filter_map(|&line| {
         let range = doc.line(line);
         // Only the last line has no end. The range may leave it out.
         let next = doc.edit.text[range.start..].find('\n')?;
@@ -260,7 +301,7 @@ fn line_ends(app: &App, doc: &Doc, lines: Range<usize>, k: &Kit) -> Vec<El> {
 }
 
 fn author(app: &App, doc: &Doc, k: &Kit) -> Option<El> {
-    let line = doc.edit.line_of_byte(doc.edit.focus);
+    let line = doc.line_at(doc.edit.focus);
     let author = doc.authors.of(line)?;
     let label = if author.commit.starts_with("00000000") {
         "Not committed".into()
@@ -287,9 +328,10 @@ pub fn stuck(
         return None;
     }
     let style = doc.style(app.config.style);
+    let rows = doc.rows(app.config.style);
     let top = ((scroll - PAD_Y) / style.line_height).max(0.0) as usize;
     let most = ((height / style.line_height / 3.0) as usize).min(MAX_STUCK);
-    let lines = doc.indents().stuck(top, most);
+    let lines = doc.indents().stuck(|at| rows.line_at(top + at).0, most);
     if lines.is_empty() {
         return None;
     }

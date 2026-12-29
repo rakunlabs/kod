@@ -166,6 +166,20 @@ impl Host for Page<'_> {
         (self.app.modes.height.get() / line) as usize
     }
 
+    fn unfolded(&self, at: usize, down: bool) -> usize {
+        let Some(doc) = self.app.doc(self.id) else {
+            return at;
+        };
+        let line = doc.line_at(at);
+        let hidden = doc.hidden_lines().into_iter();
+        let mut hidden = hidden.filter(|lines| lines.contains(&line));
+        match hidden.next() {
+            Some(lines) if down && lines.end < doc.line_count() => doc.line(lines.end).start,
+            Some(lines) => doc.line(lines.start - 1).start,
+            None => at,
+        }
+    }
+
     fn ask(&mut self, ask: Ask) {
         self.asked.push(ask);
     }

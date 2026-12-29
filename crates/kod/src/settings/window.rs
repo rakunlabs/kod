@@ -124,6 +124,13 @@ pub const ENTRIES: &[Entry] = &[
         control: Control::Choice(&[("standard", "Standard"), ("vim", "Vim"), ("helix", "Helix")]),
     },
     Entry {
+        name: "wrap_lines",
+        group: "Text",
+        title: "Wrap lines",
+        help: "Show the end of long lines under their start, in place of scrolling sideways.",
+        control: Control::Switch,
+    },
+    Entry {
         name: "ligatures",
         group: "Text",
         title: "Ligatures",

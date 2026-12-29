@@ -20,7 +20,8 @@
 # Edit as in most editors ("standard"), or with the modes of "vim" or "helix".
 # keys = "standard"
 
-# Draw signs such as -> and != as one. Files over 512 KB are always drawn without this, as it is slower.
+# Draw signs such as -> and != as one. Files over 512 KB are always drawn without this, as it is slower,
+# and those over 16 KB while lines are wrapped or folded.
 # ligatures = true
 
 # The font of the terminal. An empty one is the same as "font". Symbols that it doesn't have come
@@ -32,6 +33,9 @@
 
 # The colors of the terminal: "standard" for those most terminals have, or "theme".
 # terminal_colors = "standard"
+
+# Show the end of long lines under their start, in place of scrolling sideways.
+# wrap_lines = false
 
 # Show the small picture of the text at the right.
 # minimap = true

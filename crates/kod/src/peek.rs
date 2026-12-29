@@ -59,9 +59,10 @@ impl App {
 
         // Scrolls the line up when there is no room for the panel under it.
         let line_height = self.config.style.line_height;
-        let bottom = (line + 1) as f32 * line_height + PAD_Y + HEIGHT;
-        let lines = doc.edit.line_of_byte(doc.edit.text.len()) + 1;
-        let end = lines as f32 * line_height + 2.0 * PAD_Y;
+        let rows = doc.rows(self.config.style);
+        let under = rows.top(line) + rows.height(line);
+        let bottom = under as f32 * line_height + PAD_Y + HEIGHT;
+        let end = rows.count() as f32 * line_height + 2.0 * PAD_Y;
         let [x, y] = doc.layout.scroll_offset();
         let height = self.modes.height.get();
         if bottom - y > height && bottom <= end && height > HEIGHT + line_height {
@@ -206,9 +207,11 @@ pub fn panel(
     let place = &peek.places[peek.active];
     let style = app.config.style;
     let line = doc.edit.line_of_byte(peek.caret.min(doc.edit.text.len()));
-    let under = (line + 1) as f32 * style.line_height + PAD_Y - scroll;
+    let rows = doc.rows(style);
+    let own_top = rows.top(line) as f32 * style.line_height + PAD_Y - scroll;
+    let under = own_top + rows.height(line) as f32 * style.line_height;
     let own_height = HEIGHT.min(height);
-    let over = under - style.line_height - own_height;
+    let over = own_top - own_height;
     // At the end of the text there is no room under the line.
     let top = if under + own_height > height && over >= 0.0 {
         over

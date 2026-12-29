@@ -1,7 +1,6 @@
 //! Buttons that run or debug a test or a program next to where it is written. The language packs
 //! say what to look for and how to run it.
 
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -263,7 +262,7 @@ impl App {
 }
 
 /// The buttons at the ends of the lines. They come after the text, to be over it.
-pub fn buttons(app: &App, doc: &Doc, lines: Range<usize>, k: &Kit) -> Vec<El> {
+pub fn buttons(app: &App, doc: &Doc, lines: &[usize], k: &Kit) -> Vec<El> {
     if !app.config.settings.run_buttons {
         return Vec::new();
     }

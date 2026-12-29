@@ -269,6 +269,7 @@ impl App {
             doc.show_long_lines();
             doc.edit.set_selection(anchor, caret);
             doc.hide_long_lines();
+            doc.set_folds(tab.folds);
             doc.layout.set_scroll_offset(tab.scroll);
             doc.temporary = tab.temporary && !doc.dirty;
             doc.chosen_language = tab.language;
@@ -303,6 +304,7 @@ impl App {
                 caret: doc.edit.focus,
                 scroll: doc.layout.scroll_offset(),
                 temporary: doc.temporary,
+                folds: doc.folds.lines().to_vec(),
                 language: doc.chosen_language.clone(),
                 unsaved: None,
             });

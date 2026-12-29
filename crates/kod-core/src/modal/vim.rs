@@ -287,6 +287,14 @@ fn both_action(key: Key, reader: &mut Reader) -> Result<Action, Stop> {
         Key::Char('K') => Action::Ask(Asked::Hover),
         Key::Ctrl('o') => Action::Run(Command::GoBack),
         Key::Ctrl('i') => Action::Run(Command::GoForward),
+        Key::Char('z') => Action::Run(match reader.next()? {
+            Key::Char('a') => Command::ToggleFold,
+            Key::Char('c') => Command::Fold,
+            Key::Char('o') => Command::Unfold,
+            Key::Char('M') => Command::FoldAll,
+            Key::Char('R') => Command::UnfoldAll,
+            _ => return Err(Stop::Unknown),
+        }),
         Key::Char('Z') => match reader.next()? {
             Key::Char('Z') => Action::Ask(Asked::SaveAndClose),
             Key::Char('Q') => Action::Ask(Asked::CloseWithoutSaving),
@@ -518,7 +526,7 @@ impl Modal {
             to
         };
         let vertical = |down: bool, lines: usize, goal: usize| {
-            let line = motion::lines_away(text, at, lines, down);
+            let line = host.lines_away(at, lines, down);
             motion::at_column(text, line, goal)
         };
         let goal = self.goal.unwrap_or_else(|| motion::column(text, at));

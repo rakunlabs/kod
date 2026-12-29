@@ -84,6 +84,7 @@ pub struct Settings {
     pub terminal_font: String,
     pub terminal_font_size: f32,
     pub terminal_colors: TerminalColors,
+    pub wrap_lines: bool,
     pub minimap: bool,
     pub breadcrumbs: bool,
     pub sticky_lines: bool,
@@ -112,6 +113,7 @@ impl Default for Settings {
             terminal_font: String::new(),
             terminal_font_size: 13.0,
             terminal_colors: TerminalColors::Standard,
+            wrap_lines: false,
             minimap: true,
             breadcrumbs: true,
             sticky_lines: true,
@@ -471,7 +473,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 23);
+        assert_eq!(shown.len(), 24);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()

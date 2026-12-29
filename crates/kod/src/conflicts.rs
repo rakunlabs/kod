@@ -1,7 +1,6 @@
 //! Choosing between two versions where git could not put them together: colors and buttons in the
 //! text, and both versions side by side above it.
 
-use std::ops::Range;
 use std::rc::Rc;
 
 use kod_core::command::Command;
@@ -250,7 +249,7 @@ pub fn fills(doc: &Doc, k: &Kit) -> Vec<LineFill> {
 }
 
 /// The buttons at the start of each conflict.
-pub fn buttons(app: &App, doc: &Doc, lines: Range<usize>, k: &Kit) -> Vec<El> {
+pub fn buttons(app: &App, doc: &Doc, lines: &[usize], k: &Kit) -> Vec<El> {
     if doc.conflicts.revision != Some(doc.edit.content_revision()) {
         return Vec::new();
     }

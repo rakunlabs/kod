@@ -9,10 +9,12 @@ use rune::edit::Caret;
 use rune::{El, TextStyle, Tx};
 
 use crate::app::{App, Doc};
-use crate::guides::{TAB, find};
+use crate::guides::{PAD_X, PAD_Y, TAB, find};
 
 /// Longer lines are drawn in part.
 const MAX_LINE: usize = 10_000;
+/// Measuring a longer text takes too long.
+pub const MAX_WIDTH: usize = 2000;
 /// The part moves in steps of this many bytes, so that it stays put while the caret is near.
 const STEP: usize = 3_000;
 
@@ -28,6 +30,12 @@ pub struct LongLines {
     hides: bool,
     /// Where the text is in the window.
     rect: Rc<Cell<Option<[f32; 4]>>>,
+}
+
+impl LongLines {
+    pub fn near(&self) -> Option<(usize, usize)> {
+        self.near
+    }
 }
 
 impl Doc {
@@ -130,20 +138,16 @@ impl Doc {
 
     /// Where a byte is in the text, in points.
     pub fn position(&self, byte: usize, style: TextStyle) -> Option<[f32; 2]> {
-        let line = self.line_at(byte);
-        let y = line as f32 * style.line_height;
-        let range = self.line(line);
-        if range.len() <= MAX_LINE {
-            let end = self.edit.text.floor_char_boundary(byte.min(range.end));
-            let before = &self.edit.text[range.start..end.max(range.start)];
+        // A mark of a linter can be inside of a character after an edit.
+        let byte = self.edit.text.floor_char_boundary(byte);
+        let (row, range) = self.row_of(&self.rows(style), byte);
+        let y = row as f32 * style.line_height;
+        let before = &self.edit.text[range.start..byte.clamp(range.start, range.end)];
+        if before.len() <= MAX_WIDTH {
             return Some([width(before, style), y]);
         }
         // Measuring it takes too long, so all characters are taken to be as wide as this one.
         let width = rune::text::advance("0", style);
-        let drawn = self.drawn(self.line(line));
-        // A mark of a linter can be inside of a character after an edit.
-        let end = byte.clamp(drawn.start, drawn.end);
-        let before = &self.edit.text[drawn.start..self.edit.text.floor_char_boundary(end)];
         let columns = before.chars().fold(0, |at, char| match char {
             '\t' => (at / TAB + 1) * TAB,
             _ => at + 1,
@@ -153,7 +157,7 @@ impl Doc {
 }
 
 /// The width of the start of a line.
-fn width(text: &str, style: TextStyle) -> f32 {
+pub fn width(text: &str, style: TextStyle) -> f32 {
     let tab = rune::text::advance("0", style) * TAB as f32;
     let mut parts = text.split('\t');
     let first = parts.next().unwrap_or_default();
@@ -167,12 +171,18 @@ fn width(text: &str, style: TextStyle) -> f32 {
 /// that after each change.
 pub fn watch(editor: &mut El, doc: &Doc) {
     let rect = Rc::clone(&doc.long.rect);
-    let text = find(editor, "code-pane").and_then(|pane| pane.children.last_mut());
-    if let Some(text) = text {
-        let own = std::mem::replace(text, rune::el());
-        *text = own.on_layout_any_exact(move |at, tx| {
-            rect.set(Some(at));
-            tx.live_only();
+    let wraps = doc.shape.wraps.get();
+    // The editor itself watches the text in it.
+    if let Some(pane) = find(editor, "code-pane") {
+        let own = std::mem::replace(pane, rune::el());
+        *pane = own.on_layout_any_exact(move |[x, y, width, height], tx| {
+            let width = (width - 2.0 * PAD_X).max(0.0);
+            let at = [x + PAD_X, y + PAD_Y, width, height - 2.0 * PAD_Y];
+            let old = rect.replace(Some(at));
+            // Another width wraps the lines at other places.
+            if !wraps || old.is_some_and(|old| old[2] == width) {
+                tx.live_only();
+            }
         });
     }
     let layout = doc.layout.clone();

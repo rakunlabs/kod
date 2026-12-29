@@ -37,6 +37,8 @@ pub struct Tab {
     pub caret: usize,
     pub scroll: [f32; 2],
     pub temporary: bool,
+    /// The first lines of what is folded.
+    pub folds: Vec<usize>,
     /// The language chosen in place of the one for the file.
     pub language: Option<String>,
     pub unsaved: Option<Unsaved>,

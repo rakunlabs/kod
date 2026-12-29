@@ -86,6 +86,8 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Ctrl+Shift+K` | Delete the line |
 | `Ctrl+Enter` `Ctrl+Shift+Enter` | Insert a line below, above |
 | `Ctrl+]` `Ctrl+[` | Indent, outdent the line |
+| `Ctrl+Shift+[` `Ctrl+Shift+]` | Fold or unfold the function or block at the cursor |
+| `Alt+Z` (`Cmd+Alt+Z` on macOS) | Wrap long lines, or scroll sideways |
 | `Ctrl+Shift+\` | Go to the matching bracket |
 | `Ctrl+X` `Ctrl+C` with nothing selected | Cut or copy the line |
 | `Ctrl+B` | Show or hide the sidebar |
@@ -135,6 +137,7 @@ font = "JetBrains Mono"
 font_size = 14
 line_height = 1.6
 keys = "vim"           # or "helix", "standard"
+wrap_lines = true
 ligatures = false
 terminal_font = "FiraCode Nerd Font Mono"
 terminal_font_size = 12
@@ -196,9 +199,11 @@ The path above the text shows the folders, the file, and the function or type th
 
 Language servers also tell what a name is, and it gets the color for that. The other places of the name at the caret are marked.
 
+Click the triangle next to a line to fold what is in it. `Fold All` and `Unfold All` are in the View menu. What can be folded goes by the indentation. Folds are kept with the tabs, and open when the cursor goes into them, such as from a search. In Vim mode, `za`, `zc`, `zo`, `zM` and `zR` do the same.
+
 While you hold `Ctrl`, the name under the pointer is underlined if a click leads somewhere. When there are several places, a panel opens next to the line. `Up` and `Down` choose a place, `Enter` or a double click goes there, and `Esc` closes it. Right click the text for all of this, and for refactoring, call and type hierarchies and git.
 
-Files over 512 KB are drawn without ligatures, which would make them slower. Of a line with more than 10,000 bytes, as in minified files, only the part around the cursor is drawn. Searching, editing and saving still use all of it.
+Files over 512 KB are drawn without ligatures, which would make them slower. While lines are wrapped or folded, that goes for files over 16 KB. Of a line with more than 10,000 bytes, as in minified files, only the part around the cursor is drawn. Searching, editing and saving still use all of it.
 
 ### Run and debug tests
 

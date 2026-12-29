@@ -12,6 +12,7 @@ use rune_kit::syntax::{Highlight, SyntaxTheme};
 use crate::app::{App, Doc, editor_key, scroll_key};
 use crate::colors;
 use crate::columns;
+use crate::rows::Rows;
 
 pub const WIDTH: f32 = 100.0;
 /// The height of a line in points. The last one stays empty.
@@ -27,7 +28,9 @@ const MAX_HIGHLIGHT: usize = 256 * 1024;
 #[derive(PartialEq)]
 struct Drawn {
     revision: u64,
-    lines: Range<usize>,
+    shape: Rc<Rows>,
+    /// The rows in the picture.
+    rows: Range<usize>,
     theme: SyntaxTheme,
     text: Color,
     changes: Rc<[Change]>,
@@ -38,6 +41,8 @@ struct Colors {
     revision: u64,
     theme: SyntaxTheme,
     block: usize,
+    /// The line after the highlighted text.
+    end: usize,
     /// Where the highlighted text starts.
     from: usize,
     highlights: Rc<[Highlight]>,
@@ -107,18 +112,20 @@ pub fn scrolled(doc: &Doc, cx: &mut Cx<App>) -> f32 {
 
 pub fn view(app: &App, doc: &Doc, scroll: f32, height: f32, theme: SyntaxTheme, k: &Kit) -> El {
     let id = doc.id;
-    let lines = doc.line_count();
-    let at = Geometry::new(lines, scroll, app.config.style.line_height, height);
+    let shape = doc.rows(app.config.style);
+    let count = shape.count();
+    let at = Geometry::new(count, scroll, app.config.style.line_height, height);
     let shown = (height / PITCH as f32).ceil() as usize;
     let drawn = Drawn {
         revision: doc.edit.content_revision(),
-        lines: at.first..(at.first + shown).min(lines),
+        shape,
+        rows: at.first..(at.first + shown).min(count),
         theme,
         text: k.c.text_base,
         changes: Rc::clone(&doc.changes),
         tab: usize::from(doc.indent().width),
     };
-    let rows = drawn.lines.len() * PITCH;
+    let rows = drawn.rows.len() * PITCH;
     let pixels = doc.minimap.picture(doc, drawn, k);
 
     let slider = el()
@@ -181,10 +188,14 @@ impl Minimap {
     }
 
     fn highlights(&self, doc: &Doc, wanted: &Drawn) -> (usize, Rc<[Highlight]>) {
-        let block = wanted.lines.start / BLOCK;
+        let first = wanted.shape.line_at(wanted.rows.start).0;
+        let end = wanted.shape.line_at(wanted.rows.end).0;
+        let block = first / BLOCK;
+        // Folded lines are between those in the picture.
+        let end = ((block + 3) * BLOCK).max(end.next_multiple_of(BLOCK));
         let mut colors = self.colors.borrow_mut();
         if let Some(old) = &*colors
-            && (old.revision, old.block) == (wanted.revision, block)
+            && (old.revision, old.block, old.end) == (wanted.revision, block, end)
             && old.theme == wanted.theme
         {
             return (old.from, Rc::clone(&old.highlights));
@@ -193,12 +204,8 @@ impl Minimap {
         // It starts a block earlier, for comments that begin above.
         let from = doc.line(block.saturating_sub(1) * BLOCK).start;
         let last = doc.line_count() - 1;
-        let to = doc.line((block + 3) * BLOCK).end;
-        let to = if (block + 3) * BLOCK >= last {
-            edit.text.len()
-        } else {
-            to
-        };
+        let to = doc.line(end).end;
+        let to = if end >= last { edit.text.len() } else { to };
         let highlights = if let Some(columns) = &doc.columns {
             columns::highlight(&edit.text[from..to], columns.separator, &wanted.theme).into()
         } else if to - from <= MAX_HIGHLIGHT {
@@ -210,6 +217,7 @@ impl Minimap {
             revision: wanted.revision,
             theme: wanted.theme,
             block,
+            end,
             from,
             highlights: Rc::clone(&highlights),
         });
@@ -233,16 +241,18 @@ pub fn change_color(kind: ChangeKind, k: &Kit) -> Color {
 
 fn draw(doc: &Doc, wanted: &Drawn, from: usize, highlights: &[Highlight], k: &Kit) -> Pixels {
     let width = WIDTH as usize;
-    let mut rgba = vec![0; width * wanted.lines.len() * PITCH * 4];
+    let mut rgba = vec![0; width * wanted.rows.len() * PITCH * 4];
     let mut set = |x: usize, row: usize, color: [u8; 4]| {
         let at = (row * width + x) * 4;
         rgba[at..at + 4].copy_from_slice(&color);
     };
     let plain = bytes(wanted.text, OPACITY);
-    let start = doc.line(wanted.lines.start).start;
+    let shape = &wanted.shape;
+    let start = doc.line(shape.line_at(wanted.rows.start).0).start;
     let mut next = highlights.partition_point(|(range, _)| from + range.end <= start);
-    for (index, line) in wanted.lines.clone().enumerate() {
-        let range = doc.line(line);
+    for (index, row) in wanted.rows.clone().enumerate() {
+        let (line, part) = shape.line_at(row);
+        let range = doc.row_range(shape, line, part);
         let mut x = MARK + 2;
         for (offset, char) in doc.edit.text[range.clone()].char_indices() {
             if x >= width {
@@ -276,16 +286,17 @@ fn draw(doc: &Doc, wanted: &Drawn, from: usize, highlights: &[Highlight], k: &Ki
     for change in wanted.changes.iter() {
         let color = bytes(change_color(change.kind, k), 1.0);
         let end = change.lines.end.max(change.lines.start + 1);
-        let shown = change.lines.start.max(wanted.lines.start)..end.min(wanted.lines.end);
-        for line in shown {
+        let end = shape.top(end - 1) + shape.height(end - 1);
+        let start = shape.top(change.lines.start);
+        for own in start.max(wanted.rows.start)..end.min(wanted.rows.end) {
             for row in 0..PITCH {
                 for x in 0..MARK {
-                    set(x, (line - wanted.lines.start) * PITCH + row, color);
+                    set(x, (own - wanted.rows.start) * PITCH + row, color);
                 }
             }
         }
     }
-    Pixels::from_rgba(width as u32, (wanted.lines.len() * PITCH) as u32, rgba)
+    Pixels::from_rgba(width as u32, (wanted.rows.len() * PITCH) as u32, rgba)
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ macro_rules! commands {
                     // Alt types other letters there.
                     Command::FindCase if cfg!(target_os = "macos") => &["mod+alt+c"],
                     Command::FindWord if cfg!(target_os = "macos") => &["mod+alt+w"],
+                    Command::ToggleWrap if cfg!(target_os = "macos") => &["mod+alt+z"],
                     Command::FindRegex if cfg!(target_os = "macos") => &["mod+alt+r"],
                     $(Command::$variant => &[$($key),*],)*
                 }
@@ -38,7 +39,7 @@ macro_rules! commands {
             /// while the terminal or a text field has the focus.
             pub fn is_for_text(self) -> bool {
                 use Command::*;
-                matches!(self, SelectNext | SkipNext | SelectAllMatches | UndoSelection | AddCaretAbove | AddCaretBelow | CaretsAtLineEnds | SelectLine | GoToBracket | MoveLineUp | MoveLineDown | CopyLineUp | CopyLineDown | DeleteLine | InsertLineBelow | InsertLineAbove | JoinLines | IndentLines | OutdentLines | SortLines | SortLinesDown | RemoveDuplicateLines | TrimLineEnds | UpperCase | LowerCase | TitleCase)
+                matches!(self, SelectNext | SkipNext | SelectAllMatches | UndoSelection | AddCaretAbove | AddCaretBelow | CaretsAtLineEnds | SelectLine | GoToBracket | MoveLineUp | MoveLineDown | CopyLineUp | CopyLineDown | DeleteLine | InsertLineBelow | InsertLineAbove | JoinLines | IndentLines | OutdentLines | SortLines | SortLinesDown | RemoveDuplicateLines | TrimLineEnds | Fold | Unfold | ToggleFold | FoldAll | UnfoldAll | UpperCase | LowerCase | TitleCase)
             }
 
             /// Whether it only works while searching.
@@ -49,6 +50,11 @@ macro_rules! commands {
             /// Whether it is for a file with conflicts.
             pub fn is_for_conflicts(self) -> bool {
                 self.id().starts_with("conflict.")
+            }
+
+            /// Whether it hides or shows a part of the text.
+            pub fn is_for_folds(self) -> bool {
+                self.id().starts_with("fold.")
             }
 
             /// Whether it is about running a program in a debugger.
@@ -180,6 +186,11 @@ commands! {
     SortLinesDown, "line.sort_descending", "Sort Lines Descending", [];
     RemoveDuplicateLines, "line.remove_duplicates", "Remove Duplicate Lines", [];
     TrimLineEnds, "line.trim", "Trim Spaces at Line Ends", [];
+    Fold, "fold.fold", "Fold", ["mod+shift+["];
+    Unfold, "fold.unfold", "Unfold", ["mod+shift+]"];
+    ToggleFold, "fold.toggle", "Toggle Fold", [];
+    FoldAll, "fold.all", "Fold All", [];
+    UnfoldAll, "fold.unfold_all", "Unfold All", [];
     UpperCase, "text.upper", "Upper Case", [];
     LowerCase, "text.lower", "Lower Case", [];
     TitleCase, "text.title", "Title Case", [];
@@ -252,6 +263,7 @@ commands! {
     ShrinkColumns, "csv.shrink", "Shrink CSV Columns", [];
     SwitchAppearance, "view.appearance", "Switch Light and Dark", [];
     ToggleMinimap, "view.toggle_minimap", "Toggle Minimap", [];
+    ToggleWrap, "view.toggle_wrap", "Toggle Line Wrap", ["alt+z"];
     TogglePreview, "view.toggle_preview", "Toggle Preview", ["mod+shift+v"];
     ToggleTerminal, "terminal.toggle", "Toggle Terminal", ["ctrl+`", "mod+j"];
     NewTerminal, "terminal.new", "New Terminal", ["ctrl+shift+`"];

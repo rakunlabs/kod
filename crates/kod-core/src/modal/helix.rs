@@ -590,7 +590,7 @@ impl Modal {
         let moved = all.into_iter().map(|selection| {
             let at = cursor(text, selection);
             let vertical = |down, lines| {
-                let line = motion::lines_away(text, at, lines, down);
+                let line = host.lines_away(at, lines, down);
                 let column = goal.unwrap_or_else(|| motion::column(text, at));
                 motion::at_column(text, line, column)
             };

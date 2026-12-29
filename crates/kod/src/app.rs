@@ -32,6 +32,7 @@ use crate::conflicts::Conflicts;
 use crate::debug::{Debug, FoundFrame, Prepared, SessionId};
 use crate::files::{Changes, Files, TREE};
 use crate::find::{self, Find};
+use crate::folds::Folds;
 use crate::git::{Base, Git};
 use crate::graph::Graph;
 use crate::guides::Outline;
@@ -49,6 +50,7 @@ use crate::peek::Peek;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::places::Places;
 use crate::rebase::Rebase;
+use crate::rows::Layout;
 use crate::runs::{self, Job, Runnables};
 use crate::scm::{Scm, Side};
 use crate::scrolls::Scrolls;
@@ -132,6 +134,8 @@ pub struct Doc {
     pub minimap: Minimap,
     pub outline: Outline,
     pub long: LongLines,
+    pub folds: Folds,
+    pub shape: Layout,
     pub symbols: Symbols,
     pub words: Words,
     pub authors: Authors,
@@ -233,6 +237,7 @@ impl Doc {
         self.len = self.edit.text.len();
         self.hide_long_lines();
         self.move_marks(grown);
+        self.move_folds();
         let caret = self.edit.focus;
         self.stops.take_if(|stops| !stops.typed(grown, caret));
         grown
@@ -782,6 +787,7 @@ impl App {
             }
         }
         self.sync_modes();
+        changed |= self.sync_folds(tx);
         changed |= self.sync_long_lines(tx);
         self.sync_files();
         self.sync_places();
@@ -867,6 +873,9 @@ impl App {
         }
         if menus {
             return false;
+        }
+        if self.folds_key(event) {
+            return true;
         }
         if self.typing_key(event) || self.line_clipboard_key(event, tx) {
             return true;
@@ -1136,6 +1145,9 @@ impl App {
             }
             Command::AlignColumns | Command::ShrinkColumns => self.change_columns(command, tx),
             Command::ToggleMinimap => self.change_setting("minimap", !self.config.settings.minimap),
+            Command::ToggleWrap => {
+                self.change_setting("wrap_lines", !self.config.settings.wrap_lines);
+            }
             Command::ToggleTerminal => self.toggle_terminal(tx),
             Command::NewTerminal => self.new_terminal(tx),
             Command::MaximizeTerminal => self.maximize_terminal(tx),
@@ -1152,6 +1164,7 @@ impl App {
             Command::Quit => tx.request_quit(),
             _ if command.is_for_debugger() => self.run_debug(command, tx),
             _ if command.is_for_conflicts() => self.run_conflicts(command, tx),
+            _ if command.is_for_folds() => self.run_folds(command, tx),
             _ if command.is_for_find() => self.run_find(command, tx),
             _ if command.is_for_files() => self.run_files(command, tx),
             _ => match What::of(command) {
@@ -1371,6 +1384,8 @@ impl App {
             minimap: Minimap::default(),
             outline: Outline::default(),
             long: LongLines::default(),
+            folds: Folds::default(),
+            shape: Layout::default(),
             symbols: Symbols::default(),
             words: Words::default(),
             authors: Authors::default(),
@@ -1548,6 +1563,7 @@ impl App {
         let Some(doc) = self.doc_mut(id) else { return };
         let byte = |at| doc.edit.text.floor_char_boundary(at);
         let (start, end) = (byte(range.start), byte(range.end));
+        doc.show_folded(start..end);
         doc.show_long_lines();
         doc.edit.clear_extra_carets();
         doc.edit.set_selection(start, end);

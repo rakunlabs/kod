@@ -3176,3 +3176,218 @@ fn works_with_real_servers() {
         eprintln!("{name} works");
     }
 }
+
+const NESTED: &str =
+    "fn a() {\n    if x {\n        y();\n    }\n    z();\n}\n\nfn b() {\n    c();\n}\n";
+
+#[test]
+fn folds_blocks_and_opens_them_for_the_caret() {
+    use kod_core::command::Command;
+    let (_dir, path, mut rt) = open_file(NESTED);
+    rt.settle_all();
+    let style = rt.state.config.style;
+    let count = |rt: &Runtime<App>| rt.state.docs[0].rows(style).count();
+    assert_eq!(count(&rt), 11);
+    click(&mut rt, "fold-0");
+    assert_eq!(count(&rt), 7);
+    rt.settle_all();
+    assert!(rt.find("folded-0").is_some());
+    let row = |rt: &Runtime<App>, at| rt.state.docs[0].position(at, style).unwrap()[1];
+    let closing = NESTED.find("}\n\n").unwrap();
+    assert_eq!(row(&rt, closing), style.line_height);
+
+    // The keys go around what is folded, and typing before it leaves it folded.
+    rt.update(|app, tx| app.show_bytes(app.docs[0].id, 0..0, tx));
+    rt.settle_all();
+    press(&mut rt, Key::End, Mods::NONE);
+    rt.settle_all();
+    assert_eq!((selected(&rt), count(&rt)), ((8, 8), 7));
+    type_text(&mut rt, " //");
+    press(&mut rt, Key::Down, Mods::NONE);
+    rt.settle_all();
+    assert_eq!(selected(&rt).0, closing + 3 + 1);
+    assert_eq!(count(&rt), 7);
+    assert!(
+        rt.state.docs[0]
+            .edit
+            .text
+            .starts_with("fn a() { //\n    if x")
+    );
+
+    // Lines above it move it.
+    rt.update(|app, tx| app.show_bytes(app.docs[0].id, 0..0, tx));
+    press(&mut rt, Key::Enter, Mods::NONE);
+    rt.settle_all();
+    assert_eq!(rt.state.docs[0].folds.lines(), [1]);
+
+    // Going to a line in it opens it.
+    rt.update(|app, tx| app.go_to_line(3, 0, tx));
+    assert_eq!(count(&rt), 12);
+    rt.update(|app, tx| app.run(Command::Fold, tx));
+    assert_eq!(rt.state.docs[0].folds.lines(), [2]);
+    rt.update(|app, tx| app.run(Command::FoldAll, tx));
+    assert_eq!(rt.state.docs[0].folds.lines(), [1, 2, 8]);
+    rt.update(|app, tx| app.run(Command::UnfoldAll, tx));
+    assert_eq!(count(&rt), 12);
+    command(&mut rt, 's');
+    wait(&mut rt, "the save", |app| !app.docs[0].dirty);
+    let written = fs::read_to_string(path).unwrap();
+    assert!(
+        written.contains("        y();\n    }\n    z();\n"),
+        "{written}"
+    );
+}
+
+#[test]
+fn deleting_next_to_a_fold_opens_it_first() {
+    let (_dir, _path, mut rt) = open_file(NESTED);
+    rt.settle_all();
+    let closing = NESTED.find("}\n\n").unwrap();
+    let word = if cfg!(target_os = "macos") {
+        Mods::ALT
+    } else {
+        Mods::CTRL
+    };
+    for (at, key, mods) in [
+        (8, Key::Delete, Mods::NONE),
+        (7, Key::Delete, word),
+        (closing, Key::Backspace, Mods::NONE),
+        (closing + 1, Key::Backspace, word),
+    ] {
+        rt.update(|app, _| {
+            app.docs[0].set_text(NESTED, at);
+            app.docs[0].set_folds(vec![0]);
+        });
+        rt.settle_all();
+        press(&mut rt, key.clone(), mods);
+        rt.settle_all();
+        let doc = &rt.state.docs[0];
+        assert_eq!(
+            (doc.edit.text.as_str(), doc.folds.lines()),
+            (NESTED, &[][..])
+        );
+        // Now the key does what it says.
+        press(&mut rt, key, mods);
+        let text = &rt.state.docs[0].edit.text;
+        assert!(text.len() < NESTED.len(), "{at}");
+        assert!(text.contains("y();") && text.contains("z();"), "{text}");
+    }
+    // Next to other characters, nothing opens.
+    rt.update(|app, _| {
+        app.docs[0].set_text(NESTED, 3);
+        app.docs[0].set_folds(vec![0]);
+    });
+    rt.settle_all();
+    press(&mut rt, Key::Delete, Mods::NONE);
+    rt.settle_all();
+    assert_eq!(rt.state.docs[0].folds.lines(), [0]);
+    assert_eq!(rt.state.docs[0].edit.text, NESTED.replacen('a', "", 1));
+}
+
+#[test]
+fn vim_goes_over_folds() {
+    let (_dir, _path, mut rt) = open_file(NESTED);
+    rt.state.modes.set_style(kod_core::modal::Style::Vim);
+    rt.settle_all();
+    type_text(&mut rt, "zcj");
+    rt.settle_all();
+    assert_eq!(selected(&rt).0, NESTED.find("}\n\n").unwrap());
+    type_text(&mut rt, "k");
+    rt.settle_all();
+    assert_eq!(
+        (selected(&rt).0, rt.state.docs[0].folds.lines()),
+        (0, &[0][..])
+    );
+    type_text(&mut rt, "zo");
+    assert!(rt.state.docs[0].folds.lines().is_empty());
+}
+
+#[test]
+fn knows_where_wrapped_text_is_drawn() {
+    use rune_kit::code_editor::{CodeLayoutOptions, CodeLayoutSnapshot};
+    let words = "some words and ğü 😀 more\tof them, 日本語 ".repeat(20);
+    let content = format!(
+        "fn a() {{\n\t{words}\n    b;\n}}\n{}\nend\n",
+        // More than the window has room for, as the text is never lower than that.
+        "x".repeat(4000)
+    );
+    let (_dir, _path, mut rt) = open_file(&content);
+    // The width is known after the first time it is drawn.
+    let draw = |rt: &mut Runtime<App>| {
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    rt.update(|app, _| app.config.settings.wrap_lines = true);
+    draw(&mut rt);
+    for folds in [vec![], vec![0]] {
+        rt.update(|app, _| app.docs[0].set_folds(folds));
+        draw(&mut rt);
+        let style = rt.state.config.style;
+        let doc = &rt.state.docs[0];
+        let [_, _, width, height] = doc.text_rect().unwrap();
+        let mut options = CodeLayoutOptions::new(style);
+        options.wrap_width = Some(width);
+        options.wrap_anywhere = true;
+        let ranges = doc.folds_near(0..99);
+        let drawn = CodeLayoutSnapshot::build(&content, &ranges, options);
+        let rows = doc.rows(style);
+        assert_eq!(rows.count(), drawn.visual_row_count());
+        let shown = doc.line_count() - doc.hidden_lines().iter().map(|l| l.len()).sum::<usize>();
+        assert!(rows.count() > shown);
+        // This is what the window has drawn.
+        let all = rows.count() as f32 * style.line_height;
+        assert!(
+            (all - height).abs() < 1.0,
+            "{all} {height} {width} {}",
+            drawn.total_height()
+        );
+        let [left, top, ..] = doc.text_rect().unwrap();
+        for row in drawn.visual_rows() {
+            let line = doc.line_at(row.byte_start);
+            assert_eq!(rows.line_at(row.visual_row), (line, row.sub_row));
+            for (at, _) in content[row.byte_start..row.byte_end].char_indices() {
+                let byte = row.byte_start + at;
+                let [x, y] = doc.position(byte, style).unwrap();
+                let [own_x, _] = drawn.position_for_byte(byte);
+                let off = [x - own_x, y - row.y];
+                assert!(off.iter().all(|off| off.abs() < 0.6), "{byte}: {off:?}");
+                let place = [left + x + 1.0, top + y + 4.0];
+                assert_eq!(doc.byte_at(place, style), Some((byte, true)));
+            }
+        }
+    }
+}
+
+#[test]
+fn what_is_folded_and_wrapped_is_kept() {
+    let (config, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let path = dir.path().join("a.rs");
+    fs::write(&path, NESTED).unwrap();
+    let mut rt = window(config.path(), &[dir.path(), &path]);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    rt.state.load_settings(config.path().into());
+    press(
+        &mut rt,
+        Key::Text("z".into()),
+        if cfg!(target_os = "macos") {
+            Mods::CMD | Mods::ALT
+        } else {
+            Mods::ALT
+        },
+    );
+    assert!(rt.state.config.settings.wrap_lines);
+    rt.update(|app, _| app.toggle_fold(app.docs[0].id, 0));
+    rt.settle_all();
+    assert_eq!(rt.request_close(), rune::CloseResponse::Close);
+    drop(rt);
+    // Without the lines that were folded, nothing is.
+    for (text, folds) in [(NESTED, &[0][..]), ("a\n", &[])] {
+        fs::write(&path, text).unwrap();
+        let mut rt = window(config.path(), &[]);
+        wait(&mut rt, "the tab", |app| app.active.is_some());
+        rt.settle_all();
+        assert_eq!(rt.state.docs[0].folds.lines(), folds);
+        assert_eq!(rt.request_close(), rune::CloseResponse::Close);
+    }
+}

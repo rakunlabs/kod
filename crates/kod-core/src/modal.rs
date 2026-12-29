@@ -98,6 +98,23 @@ pub trait Host {
     /// How many lines fit on the screen.
     fn page(&self) -> usize;
     fn ask(&mut self, ask: Ask);
+    /// The start of the line to stop at when going down or up to the line that starts at `at`. It
+    /// is another one if that is folded.
+    fn unfolded(&self, at: usize, _down: bool) -> usize {
+        at
+    }
+    /// The start of the line `count` lines below or above, without those that are folded.
+    fn lines_away(&self, at: usize, count: usize, down: bool) -> usize {
+        let mut start = motion::line_start(self.text(), at);
+        for _ in 0..count {
+            let next = self.unfolded(motion::lines_away(self.text(), start, 1, down), down);
+            if next == start {
+                break;
+            }
+            start = next;
+        }
+        start
+    }
 }
 
 /// A text that was deleted or copied.

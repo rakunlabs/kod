@@ -16,4 +16,16 @@ if command -v wslpath >/dev/null 2>&1; then
         set -- "$@" "$arg"
     done
 fi
-exec "$exe" "$@"
+case "${1:-}" in
+    --foreground | -h | --help | -V | --version) exec "$exe" "$@" ;;
+esac
+[ -f "$exe" ] || {
+    echo "kod: $exe is missing" >&2
+    exit 1
+}
+# WSL can wait for a window as long as it is open, so the terminal must not wait for WSL. Closing
+# the terminal must not end it either.
+(
+    trap '' HUP
+    exec "$exe" "$@"
+) </dev/null >/dev/null 2>&1 &

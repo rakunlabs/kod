@@ -49,7 +49,7 @@ struct Part<'a> {
 impl App {
     pub fn open_peek(&mut self, what: What, places: Vec<Reference>, tx: &mut Tx) {
         let Some(doc) = self.active_doc() else { return };
-        let (id, caret) = (doc.id, doc.edit.focus);
+        let (id, view, caret) = (doc.id, doc.view, doc.edit.focus);
         // It starts at the place after the caret's own.
         let line = doc.edit.line_of_byte(caret);
         let own = places.iter().position(|place| {
@@ -66,7 +66,7 @@ impl App {
         let [x, y] = doc.layout.scroll_offset();
         let height = self.modes.height.get();
         if bottom - y > height && bottom <= end && height > HEIGHT + line_height {
-            tx.scroll_to_instant(scroll_key(id), x, bottom - height);
+            tx.scroll_to_instant(scroll_key(view), x, bottom - height);
         }
         self.peek = Some(Peek {
             doc: id,

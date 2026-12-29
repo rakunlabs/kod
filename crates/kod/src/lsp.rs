@@ -637,9 +637,14 @@ impl App {
     /// Called for each move of the pointer over the text. Returns whether it is on other text now.
     /// This doesn't ask Rune what is there, which can answer for where the text was before it
     /// scrolled.
-    pub fn pointer_at(&mut self, id: DocId, at: [f32; 2]) -> bool {
+    pub fn pointer_at(&mut self, view: DocId, at: [f32; 2]) -> bool {
         let style = self.config.style;
-        let byte = self.doc(id).and_then(|doc| {
+        // The twin of a document has no cards and links.
+        let doc = self.by_view(view).filter(|doc| self.is_main(doc));
+        let Some(id) = doc.map(|doc| doc.id) else {
+            return false;
+        };
+        let byte = doc.and_then(|doc| {
             let (byte, on_it) = doc.byte_at(at, style)?;
             let char = doc.edit.text[byte..].chars().next();
             (on_it && char.is_some_and(|char| !char.is_whitespace())).then_some(byte)
@@ -693,7 +698,7 @@ impl App {
         let Some((id, byte)) = self.lsp.hover_target else {
             return;
         };
-        let Some(doc) = self.active_doc().filter(|doc| doc.id == id) else {
+        let Some(doc) = self.doc(id) else {
             return;
         };
         let problem = doc.marks_at(byte).next().map(|mark| mark.range.clone());

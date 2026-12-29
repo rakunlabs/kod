@@ -12,6 +12,7 @@ use rune_kit::syntax::{Highlight, SyntaxTheme};
 use crate::app::{App, Doc, editor_key, scroll_key};
 use crate::colors;
 use crate::columns;
+use crate::panes::area_key;
 use crate::rows::Rows;
 
 pub const WIDTH: f32 = 100.0;
@@ -101,9 +102,9 @@ impl Geometry {
 
 /// How far the text is scrolled. Reading where it is makes the view follow the scrolling.
 pub fn scrolled(doc: &Doc, cx: &mut Cx<App>) -> f32 {
-    let editor = editor_key(doc.id);
+    let editor = editor_key(doc.view);
     let text = cx.window_layout_in_with(&editor, "body", |rect| rect[1].round());
-    let top = cx.window_layout_with("editor-area", |rect| rect[1].round());
+    let top = cx.window_layout_with(area_key(doc.pane), |rect| rect[1].round());
     match (text, top) {
         (Some(text), Some(top)) => (top - text).max(0.0),
         _ => doc.layout.scroll_offset()[1],
@@ -111,7 +112,7 @@ pub fn scrolled(doc: &Doc, cx: &mut Cx<App>) -> f32 {
 }
 
 pub fn view(app: &App, doc: &Doc, scroll: f32, height: f32, theme: SyntaxTheme, k: &Kit) -> El {
-    let id = doc.id;
+    let view = doc.view;
     let shape = doc.rows(app.config.style);
     let count = shape.count();
     let at = Geometry::new(count, scroll, app.config.style.line_height, height);
@@ -152,12 +153,12 @@ pub fn view(app: &App, doc: &Doc, scroll: f32, height: f32, theme: SyntaxTheme, 
         .on_wheel(move |_: &mut App, wheel, tx| {
             let zooms = wheel.mods.primary();
             if !zooms {
-                tx.forward_wheel_to(scroll_key(id));
+                tx.forward_wheel_to(scroll_key(view));
             }
             !zooms
         })
         .on_drag(move |app: &mut App, drag: &mut Drag, tx: &mut Tx| {
-            let Some(doc) = app.doc(id) else { return };
+            let Some(doc) = app.by_view(view) else { return };
             let [x, y] = doc.layout.scroll_offset();
             let to = match drag.phase {
                 Phase::Down => {
@@ -169,7 +170,7 @@ pub fn view(app: &App, doc: &Doc, scroll: f32, height: f32, theme: SyntaxTheme, 
                 Phase::Move => drag.data + drag.dy * at.ratio,
                 Phase::Up => return,
             };
-            tx.scroll_to_instant(scroll_key(id), x, to.clamp(0.0, at.max_scroll));
+            tx.scroll_to_instant(scroll_key(view), x, to.clamp(0.0, at.max_scroll));
         })
 }
 

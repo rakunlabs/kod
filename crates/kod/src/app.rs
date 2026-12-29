@@ -24,7 +24,7 @@ use rune::{
 };
 use rune_kit::code_editor::CodeLayoutHandle;
 use rune_kit::diff::FileDiff;
-use rune_kit::shell::{PaneState, TabDragState, TabReorder};
+use rune_kit::shell::PaneState;
 use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 
 use crate::columns::Columns;
@@ -47,6 +47,7 @@ use crate::lsp::{
 };
 use crate::minimap::Minimap;
 use crate::modes::Modes;
+use crate::panes::{Panes, tabs_key};
 use crate::peek::Peek;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::places::Places;
@@ -96,6 +97,12 @@ impl Place {
 
 pub struct Doc {
     pub id: DocId,
+    /// Its editor in the window. A twin has another one.
+    pub view: DocId,
+    /// Where it is, 0 for the left side.
+    pub pane: usize,
+    /// The same document on the other side.
+    pub twin: Option<Box<Doc>>,
     /// `None` until a new file is first saved.
     pub path: Option<PathBuf>,
     pub edit: TextEdit,
@@ -165,6 +172,70 @@ pub struct Doc {
 }
 
 impl Doc {
+    fn new(id: DocId, view: DocId, pane: usize, loaded: Loaded) -> Self {
+        let mut edit = TextEdit::new(loaded.text.clone());
+        edit.set_caret(0);
+        Self {
+            id,
+            view,
+            pane,
+            twin: None,
+            language: None,
+            chosen_language: None,
+            path: None,
+            edit,
+            viewer: None,
+            preview: Preview::default(),
+            format: loaded.format,
+            chosen_indent: None,
+            mixed_endings: loaded.text.contains("\r\n"),
+            dirty: false,
+            temporary: false,
+            layout: CodeLayoutHandle::new(),
+            project: None,
+            marks: Vec::new(),
+            stops: None,
+            steps: Steps::default(),
+            commands: Vec::new(),
+            command_start: 0,
+            forgotten: 0,
+            history: (0, 0),
+            changes: Rc::new([]),
+            base: Base::default(),
+            minimap: Minimap::default(),
+            outline: Outline::default(),
+            long: LongLines::default(),
+            folds: Folds::default(),
+            shape: Layout::default(),
+            symbols: Symbols::default(),
+            words: Words::default(),
+            authors: Authors::default(),
+            rest: (None, None),
+            runs: Runnables::default(),
+            conflicts: Conflicts::default(),
+            columns: None,
+            auto_saving: None,
+            len: loaded.text.len(),
+            saved: loaded.text,
+            saved_format: loaded.format,
+            stamp: loaded.stamp,
+            linted: None,
+            saving: false,
+            formatting: None,
+            save_again: false,
+            close_after_save: false,
+        }
+    }
+
+    pub fn empty(id: DocId, view: DocId, pane: usize) -> Self {
+        let empty = Loaded {
+            text: String::new(),
+            format: Format::default(),
+            stamp: None,
+        };
+        Self::new(id, view, pane, empty)
+    }
+
     pub fn is_settings(&self) -> bool {
         matches!(self.viewer, Some(Viewer::Settings))
     }
@@ -239,6 +310,7 @@ impl Doc {
         self.hide_long_lines();
         self.move_marks(grown);
         self.move_folds();
+        self.update_twin();
         let caret = self.edit.focus;
         self.stops.take_if(|stops| !stops.typed(grown, caret));
         grown
@@ -481,7 +553,7 @@ pub struct App {
     pub file_ops: Files,
     pub docs: Vec<Doc>,
     pub active: Option<DocId>,
-    pub tab_drag: TabDragState,
+    pub panes: Panes,
     pub context: Option<ContextMenu>,
     /// The files that are being opened in a temporary tab.
     pub glances: HashSet<PathBuf>,
@@ -549,7 +621,7 @@ impl App {
             paths: Vec::new(),
             docs: Vec::new(),
             active: None,
-            tab_drag: TabDragState::new(),
+            panes: Panes::default(),
             context: None,
             glances: HashSet::new(),
             closing: Vec::new(),
@@ -804,6 +876,17 @@ impl App {
         changed |= self.sync_runs();
         changed |= self.sync_job(tx);
         changed |= self.sync_changes();
+        changed |= self.for_other_pane(|app| {
+            app.sync_symbols();
+            app.sync_words();
+            app.sync_rest();
+            let columns = app.sync_columns();
+            let runs = app.sync_runs();
+            app.sync_changes() | runs | columns
+        });
+        for doc in &mut self.docs {
+            changed |= doc.update_twin();
+        }
         self.schedule_auto_save();
         self.sync_session();
         changed
@@ -813,6 +896,7 @@ impl App {
         if !self.has_dialog() && self.record_key(event, tx) {
             return true;
         }
+        self.follow_focus();
         if self.prompt.is_some() {
             // This one can come while the user types, and a space would press its button.
             let types = matches!(&event.key, Key::Text(text) if text == " ");
@@ -894,6 +978,7 @@ impl App {
             command if command.is_for_debugger() => self.can_debug(command),
             command if command.is_for_conflicts() => self.can_run_conflicts(),
             command if command.is_for_find() => self.find.open,
+            command if command.is_for_panes() => self.can_run_panes(command),
             command if command.is_for_files() => self.can_run_files(command),
             CloseTab | NextTab | PreviousTab => self.active.is_some(),
             CloseOtherTabs | CloseTabsRight | CloseTabsLeft | CloseSavedTabs | CloseAllTabs
@@ -1157,6 +1242,7 @@ impl App {
             _ if command.is_for_debugger() => self.run_debug(command, tx),
             _ if command.is_for_conflicts() => self.run_conflicts(command, tx),
             _ if command.is_for_folds() => self.run_folds(command, tx),
+            _ if command.is_for_panes() => self.run_panes(command, tx),
             _ if command.is_for_find() => self.run_find(command, tx),
             _ if command.is_for_files() => self.run_files(command, tx),
             _ => match What::of(command) {
@@ -1338,7 +1424,10 @@ impl App {
     ) -> DocId {
         let id = self.take_id();
         let temporary = path.as_ref().is_some_and(|path| self.glances.remove(path));
-        let replaced = self.docs.iter().position(|doc| doc.temporary);
+        let replaced = self
+            .docs
+            .iter()
+            .position(|doc| doc.temporary && doc.pane == self.panes.active);
         let at = match replaced.filter(|_| temporary) {
             Some(at) => {
                 self.docs.remove(at);
@@ -1346,56 +1435,12 @@ impl App {
             }
             None => self.docs.len(),
         };
-        let mut edit = TextEdit::new(loaded.text.clone());
-        edit.set_caret(0);
         let language = self.language_for(path.as_deref());
-        let doc = Doc {
-            id,
-            language,
-            chosen_language: None,
-            path,
-            edit,
-            viewer: None,
-            preview: Preview::default(),
-            format: loaded.format,
-            chosen_indent: None,
-            mixed_endings: loaded.text.contains("\r\n"),
-            dirty: false,
-            temporary,
-            layout: CodeLayoutHandle::new(),
-            project,
-            marks: Vec::new(),
-            stops: None,
-            steps: Steps::default(),
-            commands: Vec::new(),
-            command_start: 0,
-            forgotten: 0,
-            history: (0, 0),
-            changes: Rc::new([]),
-            base: Base::default(),
-            minimap: Minimap::default(),
-            outline: Outline::default(),
-            long: LongLines::default(),
-            folds: Folds::default(),
-            shape: Layout::default(),
-            symbols: Symbols::default(),
-            words: Words::default(),
-            authors: Authors::default(),
-            rest: (None, None),
-            runs: Runnables::default(),
-            conflicts: Conflicts::default(),
-            columns: None,
-            auto_saving: None,
-            len: loaded.text.len(),
-            saved: loaded.text,
-            saved_format: loaded.format,
-            stamp: loaded.stamp,
-            linted: None,
-            saving: false,
-            formatting: None,
-            save_again: false,
-            close_after_save: false,
-        };
+        let mut doc = Doc::new(id, id, self.panes.active, loaded);
+        doc.path = path;
+        doc.project = project;
+        doc.language = language;
+        doc.temporary = temporary;
         self.docs.insert(at, doc);
         self.docs[at].hide_long_lines();
         id
@@ -1429,6 +1474,7 @@ impl App {
         let added = self.add_doc(Some(path), None, empty);
         if let Some(doc) = self.doc_mut(added) {
             doc.id = id;
+            doc.view = id;
             doc.viewer = Some(viewer);
         }
     }
@@ -1516,14 +1562,14 @@ impl App {
     }
 
     pub fn select(&mut self, id: DocId, tx: &mut Tx) {
+        self.activate(id);
         let Some(doc) = self.doc(id) else { return };
         let [x, y] = doc.layout.scroll_offset();
         if doc.viewer.is_none() {
-            tx.scroll_to_instant(scroll_key(id), x, y);
+            tx.scroll_to_instant(scroll_key(doc.view), x, y);
         }
         self.scrolls.restore(id, tx);
         self.terminals.maximized = false;
-        self.active = Some(id);
         self.focus_editor(tx);
     }
 
@@ -1531,10 +1577,13 @@ impl App {
     fn sync_covered(&mut self, tx: &mut Tx) {
         let covers = self.terminals.covers_editor();
         let covered = std::mem::replace(&mut self.terminals.covered, covers);
-        if let Some(doc) = self.active_doc().filter(|_| covered && !covers) {
+        if !covered || covers {
+            return;
+        }
+        for doc in [0, 1].into_iter().filter_map(|pane| self.shown_in(pane)) {
             if doc.viewer.is_none() {
                 let [x, y] = doc.layout.scroll_offset();
-                tx.scroll_to_instant(scroll_key(doc.id), x, y);
+                tx.scroll_to_instant(scroll_key(doc.view), x, y);
             }
             self.scrolls.restore(doc.id, tx);
         }
@@ -1552,6 +1601,7 @@ impl App {
     }
 
     pub fn show_bytes(&mut self, id: DocId, range: Range<usize>, tx: &mut Tx) {
+        self.activate(id);
         let Some(doc) = self.doc_mut(id) else { return };
         let byte = |at| doc.edit.text.floor_char_boundary(at);
         let (start, end) = (byte(range.start), byte(range.end));
@@ -1561,7 +1611,6 @@ impl App {
         doc.edit.set_selection(start, end);
         doc.hide_long_lines();
         self.terminals.maximized = false;
-        self.active = Some(id);
         self.focus_editor(tx);
         self.reveal_caret(tx);
     }
@@ -1592,32 +1641,26 @@ impl App {
         let path = self.active_doc().and_then(|doc| doc.path.as_ref());
         if let Some(id) = self.active {
             if clicked.is_none() || clicked.as_ref() != path {
-                tx.focus_when_shown(editor_key(id), false);
+                tx.focus_when_shown(self.editor_key(id), false);
             }
-            tx.scroll_into_view_in("tabs-scroll", format!("t-{id}"));
+            self.show_tab(id, tx);
         }
+    }
+
+    /// Scrolls the tabs to that of the active document.
+    pub fn show_tab(&self, id: DocId, tx: &mut Tx) {
+        let tabs = tabs_key(self.panes.active);
+        tx.scroll_into_view_in(format!("{tabs}-scroll"), format!("t-{id}"));
+    }
+
+    pub fn editor_key(&self, id: DocId) -> String {
+        editor_key(self.doc(id).map_or(id, |doc| doc.view))
     }
 
     /// Scrolls the active document to its caret, unless it is in view.
     pub fn reveal_caret(&self, tx: &mut Tx) {
         if let Some(id) = self.active {
-            tx.scroll_center_unless_visible_in_instant(editor_key(id), CARET_KEY);
-        }
-    }
-
-    fn step_tab(&mut self, step: isize, tx: &mut Tx) {
-        let Some(at) = self.docs.iter().position(|doc| Some(doc.id) == self.active) else {
-            return;
-        };
-        let next = (at as isize + step).rem_euclid(self.docs.len() as isize) as usize;
-        self.select(self.docs[next].id, tx);
-    }
-
-    pub fn reorder_tab(&mut self, reorder: TabReorder) {
-        if reorder.from < self.docs.len() && reorder.to < self.docs.len() {
-            let mut doc = self.docs.remove(reorder.from);
-            doc.temporary = false;
-            self.docs.insert(reorder.to, doc);
+            tx.scroll_center_unless_visible_in_instant(self.editor_key(id), CARET_KEY);
         }
     }
 
@@ -1705,6 +1748,11 @@ impl App {
         let Some(doc) = self.doc_mut(id) else { return };
         if !doc.dirty {
             return self.close(id, tx);
+        }
+        if doc.twin.is_some() {
+            self.save(id, tx);
+            self.close_twin(id, tx);
+            return;
         }
         doc.close_after_save = true;
         self.save(id, tx);
@@ -1924,9 +1972,12 @@ impl App {
     }
 
     pub fn close(&mut self, id: DocId, tx: &mut Tx) {
+        if self.close_twin(id, tx) {
+            return;
+        }
         match self.doc_mut(id) {
             Some(doc) if doc.dirty => {
-                self.active = Some(id);
+                self.activate(id);
                 self.prompt = Some(Prompt::CloseTab(id));
             }
             Some(doc) if doc.saving => doc.close_after_save = true,
@@ -1943,10 +1994,8 @@ impl App {
         self.scrolls.closed(id);
         if self.active == Some(id) {
             self.active = None;
-            if let Some(doc) = self.docs.get(at).or(self.docs.last()) {
-                self.select(doc.id, tx);
-            }
         }
+        self.settle_panes(at, tx);
     }
 
     /// Whether the app can close now. If not, asks what to do with unsaved documents.
@@ -1985,7 +2034,7 @@ impl App {
         }
         match self.docs.iter().find(|doc| doc.dirty).map(|doc| doc.id) {
             Some(id) => {
-                self.active = Some(id);
+                self.activate(id);
                 self.save(id, tx);
             }
             None => {
@@ -2081,11 +2130,11 @@ fn line_bounds(edit: &TextEdit, line: usize) -> Range<usize> {
     range.start..range.start + text.trim_end_matches(['\n', '\r']).len()
 }
 
-pub fn editor_key(id: DocId) -> String {
-    format!("editor-{id}")
+pub fn editor_key(view: DocId) -> String {
+    format!("editor-{view}")
 }
 
 /// The path CodeEditor gives its viewport when it draws a scroll bar.
-pub fn scroll_key(id: DocId) -> String {
-    format!("{}/scroll-scroll-area/scroll", editor_key(id))
+pub fn scroll_key(view: DocId) -> String {
+    format!("{}/scroll-scroll-area/scroll", editor_key(view))
 }

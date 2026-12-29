@@ -24,6 +24,10 @@ pub struct Session {
     pub tabs: Vec<Tab>,
     /// An index in `tabs`.
     pub active: Option<usize>,
+    /// The tabs that the left and the right side show, as indices in `tabs`.
+    pub shown: [Option<usize>; 2],
+    /// The side that was used last.
+    pub pane: usize,
     /// In milliseconds since 1970.
     pub saved: u64,
 }
@@ -42,6 +46,20 @@ pub struct Tab {
     /// The language chosen in place of the one for the file.
     pub language: Option<String>,
     pub unsaved: Option<Unsaved>,
+    /// The side it is on.
+    pub pane: usize,
+    /// Set for a file that is on both sides.
+    pub other: Option<Beside>,
+}
+
+/// The place in a file on the other side.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Beside {
+    pub anchor: usize,
+    pub caret: usize,
+    pub scroll: [f32; 2],
+    pub folds: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

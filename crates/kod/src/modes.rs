@@ -11,7 +11,7 @@ use kod_core::search::{self, Options, Query};
 use rune::{Color, Ime, Key, KeyEvent, TextEdit, TextHighlight, Tx};
 use rune_kit::Kit;
 
-use crate::app::{App, CARET_KEY, Doc, DocId, editor_key};
+use crate::app::{App, CARET_KEY, Doc, DocId};
 use crate::picker::{PickerKind, Source};
 use crate::viewer;
 
@@ -225,8 +225,8 @@ impl App {
 
     /// Goes back to normal mode in another document.
     pub fn sync_modes(&mut self) {
-        if self.modes.doc != self.active {
-            self.modes.doc = self.active;
+        if self.modes.doc != self.active_view() {
+            self.modes.doc = self.active_view();
             self.modes.waiting = None;
             self.modes.modal.reset();
         }
@@ -335,7 +335,7 @@ impl App {
             }
             if before != (doc.edit.content_revision(), doc.edit.caret_stamp()) {
                 doc.stops = None;
-                tx.scroll_into_view_in(editor_key(id), CARET_KEY);
+                tx.scroll_into_view_in(self.editor_key(id), CARET_KEY);
             }
         }
         for ask in asked {
@@ -392,7 +392,7 @@ impl App {
                     self.hover_at(id, at);
                 }
             }
-            Ask::CloseWithoutSaving => self.remove(id, tx),
+            Ask::CloseWithoutSaving => self.close_unsaved(id, tx),
             Ask::SaveAndClose => self.save_and_close(id, tx),
         }
     }
@@ -477,7 +477,7 @@ impl App {
                 }
             }
             Ex::Close { force: false } => self.close(id, tx),
-            Ex::Close { force: true } => self.remove(id, tx),
+            Ex::Close { force: true } => self.close_unsaved(id, tx),
             Ex::Quit { force: false } => tx.request_quit(),
             Ex::Quit { force: true } => tx.quit(),
             Ex::WriteClose => self.save_and_close(id, tx),

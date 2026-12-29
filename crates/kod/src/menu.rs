@@ -97,6 +97,12 @@ const VIEW: Entries = &[
     Some(Command::ZoomOut),
     Some(Command::ResetZoom),
     None,
+    Some(Command::OpenBeside),
+    Some(Command::MoveTab),
+    Some(Command::LeftPane),
+    Some(Command::RightPane),
+    Some(Command::JoinPanes),
+    None,
     Some(Command::NextTab),
     Some(Command::PreviousTab),
 ];

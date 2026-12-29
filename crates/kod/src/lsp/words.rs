@@ -26,8 +26,29 @@ pub struct Words {
 }
 
 impl Words {
+    #[cfg(test)]
     pub fn colors(&self) -> &[Highlight] {
         &self.colors
+    }
+
+    /// The colors that touch a part of the text.
+    pub fn colors_in(&self, part: Range<usize>) -> &[Highlight] {
+        let first = self
+            .colors
+            .partition_point(|(range, _)| range.end <= part.start);
+        let last = self
+            .colors
+            .partition_point(|(range, _)| range.start < part.end);
+        &self.colors[first..last.max(first)]
+    }
+
+    /// Takes the colors of the same text. Returns whether they are others.
+    pub fn copy_colors(&mut self, from: &Self) -> bool {
+        let other = self.colors != from.colors;
+        if other {
+            self.colors.clone_from(&from.colors);
+        }
+        other
     }
 
     /// Asks about everything again, as a server knows more now. What is known stays until then.

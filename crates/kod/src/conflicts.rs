@@ -40,6 +40,15 @@ struct Shown {
 }
 
 impl Conflicts {
+    pub fn copy(&mut self, from: &Self) -> bool {
+        let other = self.revision != from.revision;
+        if other {
+            self.revision = from.revision;
+            self.found.clone_from(&from.found);
+        }
+        other
+    }
+
     pub fn is_empty(&self) -> bool {
         self.found.is_empty()
     }
@@ -97,11 +106,9 @@ impl App {
         true
     }
 
-    /// Whether git still waits for the active file, although nothing in it is left to choose.
-    fn is_resolved(&self) -> bool {
-        self.active_doc().is_some_and(|doc| {
-            doc.viewer.is_none() && doc.conflicts.is_empty() && self.git_waits_for(doc)
-        })
+    /// Whether git still waits for a file, although nothing in it is left to choose.
+    fn is_resolved(&self, doc: &Doc) -> bool {
+        doc.viewer.is_none() && doc.conflicts.is_empty() && self.git_waits_for(doc)
     }
 
     /// Saves the file and tells git that its conflicts are resolved.
@@ -293,7 +300,7 @@ pub fn buttons(app: &App, doc: &Doc, lines: &[usize], k: &Kit) -> Vec<El> {
 
 /// What is above the text of a file with conflicts. `room` is the height of the window's middle.
 pub fn panel(app: &App, doc: &Doc, room: f32, syntax: SyntaxTheme, k: &Kit) -> Option<El> {
-    let resolved = app.is_resolved();
+    let resolved = app.is_resolved(doc);
     if doc.viewer.is_some() || (doc.conflicts.is_empty() && !resolved) {
         return None;
     }

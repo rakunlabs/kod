@@ -36,6 +36,14 @@ pub struct Runnables {
 }
 
 impl Runnables {
+    pub fn copy(&mut self, from: &Self) -> bool {
+        let other = self.found != from.found;
+        if other {
+            self.found.clone_from(&from.found);
+        }
+        other
+    }
+
     /// Returns whether something else can run now.
     fn set(&mut self, mut found: Vec<Found>) -> bool {
         // A line break would end the command in the terminal.

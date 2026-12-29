@@ -24,6 +24,7 @@ mod lsp;
 mod menu;
 mod minimap;
 mod modes;
+mod panes;
 mod peek;
 mod picker;
 mod places;

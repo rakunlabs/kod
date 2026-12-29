@@ -61,6 +61,11 @@ macro_rules! commands {
                 self.id().starts_with("fold.")
             }
 
+            /// Whether it is about the two editors side by side.
+            pub fn is_for_panes(self) -> bool {
+                self.id().starts_with("pane.")
+            }
+
             /// Whether it is about running a program in a debugger.
             pub fn is_for_debugger(self) -> bool {
                 self.id().starts_with("debug.")
@@ -117,6 +122,11 @@ commands! {
     KeepTab, "tab.keep", "Keep Tab Open", [];
     CopyPath, "file.copy_path", "Copy Path", [];
     CopyRelativePath, "file.copy_relative_path", "Copy Relative Path", [];
+    OpenBeside, "pane.open", "Open to the Side", ["mod+\\"];
+    MoveTab, "pane.move", "Move to the Other Side", [];
+    LeftPane, "pane.left", "Go to the Left Side", ["mod+1"];
+    RightPane, "pane.right", "Go to the Right Side", ["mod+2"];
+    JoinPanes, "pane.join", "Join Both Sides", [];
     NextTab, "tab.next", "Next Tab", ["ctrl+tab", "ctrl+pagedown"];
     PreviousTab, "tab.previous", "Previous Tab", ["ctrl+shift+tab", "ctrl+pageup"];
     Undo, "edit.undo", "Undo", [];

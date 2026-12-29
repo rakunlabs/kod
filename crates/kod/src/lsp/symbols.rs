@@ -22,6 +22,15 @@ pub struct Symbols {
 }
 
 impl Symbols {
+    pub fn copy(&mut self, from: &Self) -> bool {
+        let other = self.all != from.all;
+        if other {
+            self.all.clone_from(&from.all);
+            self.encoding = from.encoding;
+        }
+        other
+    }
+
     pub fn ask_again(&mut self) {
         self.asked = None;
     }
@@ -57,7 +66,7 @@ impl App {
         let waits = |purpose: &Purpose| matches!(purpose, Purpose::Symbols);
         let mut pending = self.lsp.pending.iter();
         if doc.symbols.asked == Some(revision)
-            || pending.any(|p| p.doc == id && waits(&p.purpose))
+            || pending.any(|p| waits(&p.purpose))
             || !self.server_can(|server| server.symbols)
         {
             return;

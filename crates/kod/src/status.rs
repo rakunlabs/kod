@@ -11,7 +11,7 @@ use rune::{El, Tx, WheelEvent};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, MenuState, Placement};
 use serde_json::{Map, Value};
 
-use crate::app::{App, Doc, editor_key};
+use crate::app::{App, Doc};
 use crate::debug::Breakpoints;
 use crate::view::shortcut;
 
@@ -98,6 +98,9 @@ impl App {
         let size = |name: &str| state.get(name).and_then(Value::as_f64).map(|v| v as f32);
         self.graph.sizes.height = size("graph_height");
         self.graph.sizes.files = size("graph_files");
+        if let Some(share) = size("left_pane") {
+            self.panes.share = share;
+        }
         self.state_file = Some(file);
     }
 
@@ -241,7 +244,7 @@ fn status_menu(app: &App, key: &str, label: String, help: &str, k: &Kit) -> Menu
         .trigger(trigger)
         .placement(Placement::TopEnd);
     match app.active {
-        Some(id) => menu.focus_return(editor_key(id)),
+        Some(id) => menu.focus_return(app.editor_key(id)),
         None => menu,
     }
 }

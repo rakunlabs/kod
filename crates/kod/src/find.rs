@@ -310,7 +310,7 @@ impl App {
             doc.edit.set_selection(found.start, found.end);
             doc.hide_long_lines();
             // The caret is at the end, so showing that could leave the start out of view.
-            tx.scroll_center_unless_visible_in_instant(editor_key(id), START_KEY);
+            tx.scroll_center_unless_visible_in_instant(editor_key(doc.view), START_KEY);
         }
     }
 }

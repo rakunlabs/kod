@@ -3504,3 +3504,347 @@ fn changes_shortcuts_in_the_settings() {
         crate::keys::label(Command::NewFile) == "F6" && !app.doc(id).unwrap().dirty
     });
 }
+
+/// Opens files in one folder.
+fn open_files(texts: &[&str]) -> (tempfile::TempDir, Runtime<App>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for (index, text) in texts.iter().enumerate() {
+        paths.push(dir.path().join(format!("{index}.txt")));
+        fs::write(&paths[index], text).unwrap();
+    }
+    let all: Vec<_> = paths.iter().map(|path| path.as_path()).collect();
+    let mut rt = open(&all);
+    wait(&mut rt, "the files", |app| app.docs.len() == texts.len());
+    rt.settle_all();
+    (dir, rt)
+}
+
+fn run(rt: &mut Runtime<App>, command: kod_core::command::Command) {
+    rt.update(|app, tx| app.run(command, tx));
+    // The first frames find out how large things are.
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.settle_all();
+}
+
+/// The names of the tabs on both sides.
+fn tabs(app: &App) -> [Vec<String>; 2] {
+    [0, 1].map(|pane| app.tabs_in(pane).map(|doc| doc.name()).collect())
+}
+
+#[test]
+fn both_sides_edit_the_same_text() {
+    use kod_core::command::Command;
+    let (_dir, path, mut rt) = open_file("one\ntwo\nthree\n");
+    run(&mut rt, Command::OpenBeside);
+    assert!(rt.find("panes-resize").is_some() && rt.find("tabs-2").is_some());
+    let caret = |rt: &Runtime<App>, pane| rt.state.shown_in(pane).unwrap().edit.focus;
+    let text = |rt: &Runtime<App>, pane| rt.state.shown_in(pane).unwrap().edit.text.clone();
+    // The right side has the focus. The caret of the left one stays at its text.
+    rt.update(|app, tx| app.show_bytes(app.docs[0].id, 4..4, tx));
+    rt.settle_all();
+    run(&mut rt, Command::LeftPane);
+    rt.update(|app, tx| app.show_bytes(app.docs[0].id, 8..8, tx));
+    rt.settle_all();
+    assert_eq!((caret(&rt, 0), caret(&rt, 1)), (8, 4));
+    run(&mut rt, Command::RightPane);
+    type_text(&mut rt, "xy");
+    rt.settle_all();
+    for pane in [0, 1] {
+        assert_eq!(text(&rt, pane), "one\nxytwo\nthree\n");
+    }
+    assert_eq!((caret(&rt, 0), caret(&rt, 1)), (10, 6));
+
+    // Undo is shared, also from the other side.
+    run(&mut rt, Command::LeftPane);
+    type_text(&mut rt, "z");
+    rt.settle_all();
+    assert_eq!(text(&rt, 1), "one\nxytwo\nzthree\n");
+    command(&mut rt, 'z');
+    command(&mut rt, 'z');
+    rt.settle_all();
+    assert_eq!(
+        (text(&rt, 0), text(&rt, 1)),
+        (text(&rt, 1), "one\ntwo\nthree\n".into())
+    );
+
+    // A click goes to a side, and typing follows it.
+    let view = rt.state.shown_in(1).unwrap().view;
+    let [x, y, ..] = rt.state.by_view(view).unwrap().text_rect().unwrap();
+    rt.pointer_down(x + 2.0, y + 4.0);
+    rt.pointer_up(x + 2.0, y + 4.0);
+    let draw = |rt: &mut Runtime<App>| {
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    draw(&mut rt);
+    let focused =
+        |rt: &Runtime<App>| [0, 1].map(|pane| rt.state.shown_in(pane).unwrap().edit.focused);
+    assert_eq!((rt.state.panes.active, caret(&rt, 1)), (1, 0));
+    assert_eq!(focused(&rt), [false, true]);
+    run(&mut rt, Command::Find);
+    assert_eq!(focused(&rt), [false, false]);
+    press(&mut rt, Key::Escape, Mods::NONE);
+    draw(&mut rt);
+    assert_eq!(focused(&rt), [false, true]);
+    type_text(&mut rt, "!");
+    rt.settle_all();
+    assert_eq!(text(&rt, 0), "!one\ntwo\nthree\n");
+
+    // Closing one of the tabs doesn't ask, as the text is still there.
+    command(&mut rt, 'w');
+    rt.settle_all();
+    assert_eq!(rt.state.prompt, None);
+    assert!(!rt.state.is_split() && rt.state.docs[0].dirty);
+    type_text(&mut rt, "?");
+    command(&mut rt, 's');
+    wait(&mut rt, "the save", |app| !app.docs[0].dirty);
+    assert!(fs::read_to_string(&path).unwrap().contains('?'));
+    command(&mut rt, 'w');
+    assert!(rt.state.docs.is_empty());
+}
+
+#[test]
+fn folds_and_places_are_apart() {
+    use kod_core::command::Command;
+    let content = format!("{NESTED}{}", "line\n".repeat(300));
+    let (_dir, _path, mut rt) = open_file(&content);
+    run(&mut rt, Command::OpenBeside);
+    let (left, right) = (0, 1);
+    let view = |rt: &Runtime<App>, pane| rt.state.shown_in(pane).unwrap().view;
+    let own = view(&rt, right);
+    click(&mut rt, "fold-0");
+    let folds = |rt: &Runtime<App>, pane| rt.state.shown_in(pane).unwrap().folds.lines().len();
+    assert_eq!(folds(&rt, left) + folds(&rt, right), 1);
+    let scroll =
+        |rt: &Runtime<App>, pane: usize| rt.state.shown_in(pane).unwrap().layout.scroll_offset()[1];
+    rt.update(|_, tx| tx.scroll_to_instant(crate::app::scroll_key(own), 0.0, 700.0));
+    let draw = |rt: &mut Runtime<App>| {
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    draw(&mut rt);
+    assert_eq!((scroll(&rt, left), scroll(&rt, right)), (0.0, 700.0));
+    // Changing sides moves nothing.
+    for command in [Command::LeftPane, Command::RightPane, Command::LeftPane] {
+        run(&mut rt, command);
+        draw(&mut rt);
+        assert_eq!((scroll(&rt, left), scroll(&rt, right)), (0.0, 700.0));
+        assert_eq!(view(&rt, right), own);
+        assert_eq!(folds(&rt, left) + folds(&rt, right), 1);
+    }
+}
+
+#[test]
+fn tabs_have_a_side() {
+    use kod_core::command::Command;
+    let (_dir, mut rt) = open_files(&["a", "b", "c"]);
+    let select = |rt: &mut Runtime<App>, name: &str| {
+        rt.update(|app, tx| {
+            let id = app.docs.iter().find(|doc| doc.name() == name).unwrap().id;
+            app.select(id, tx);
+        });
+        rt.settle_all();
+    };
+    let sorted = |rt: &Runtime<App>| {
+        tabs(&rt.state).map(|mut names| {
+            names.sort();
+            names.join(" ")
+        })
+    };
+    select(&mut rt, "1.txt");
+    run(&mut rt, Command::MoveTab);
+    assert_eq!(sorted(&rt), ["0.txt 2.txt", "1.txt"]);
+    assert_eq!(rt.state.panes.active, 1);
+    // Going through the tabs stays on the side.
+    run(&mut rt, Command::NextTab);
+    assert_eq!(rt.state.active_doc().unwrap().name(), "1.txt");
+    select(&mut rt, "0.txt");
+    assert_eq!(rt.state.panes.active, 0);
+    run(&mut rt, Command::NextTab);
+    assert_eq!(rt.state.active_doc().unwrap().name(), "2.txt");
+    // Closing all tabs of the left side leaves the right one as the only one.
+    run(&mut rt, Command::CloseAllTabs);
+    assert_eq!(sorted(&rt), ["1.txt", ""]);
+    assert!(!rt.state.is_split());
+    assert_eq!(rt.state.active_doc().unwrap().name(), "1.txt");
+    type_text(&mut rt, "x");
+    assert_eq!(rt.state.docs[0].edit.text, "xb");
+
+    run(&mut rt, Command::OpenBeside);
+    run(&mut rt, Command::JoinPanes);
+    assert!(!rt.state.is_split());
+    type_text(&mut rt, "y");
+    assert_eq!(rt.state.docs[0].edit.text, "xyb");
+}
+
+#[test]
+fn both_sides_come_back() {
+    use kod_core::command::Command;
+    let (config, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = ["a.txt", "b.txt", "c.txt"].map(|name| dir.path().join(name));
+    for path in &paths {
+        fs::write(path, "one\ntwo\n").unwrap();
+    }
+    let mut rt = window(
+        config.path(),
+        &[dir.path(), &paths[0], &paths[1], &paths[2]],
+    );
+    wait(&mut rt, "the files", |app| app.docs.len() == 3);
+    let select = |rt: &mut Runtime<App>, name: &str| {
+        rt.update(|app, tx| {
+            let id = app.docs.iter().find(|doc| doc.name() == name).unwrap().id;
+            app.select(id, tx);
+        });
+        rt.settle_all();
+    };
+    select(&mut rt, "b.txt");
+    run(&mut rt, Command::MoveTab);
+    select(&mut rt, "a.txt");
+    run(&mut rt, Command::OpenBeside);
+    rt.update(|app, tx| app.show_bytes(app.active.unwrap(), 5..5, tx));
+    rt.settle_all();
+    // The right side has a.txt too, but shows another tab.
+    select(&mut rt, "b.txt");
+    let before = tabs(&rt.state);
+    assert_eq!(rt.request_close(), rune::CloseResponse::Close);
+    drop(rt);
+    wait_for_end(config.path());
+
+    let mut rt = window(config.path(), &[]);
+    wait(&mut rt, "the tabs", |app| app.docs.len() == 3);
+    rt.settle_all();
+    assert_eq!(tabs(&rt.state), before);
+    assert_eq!(rt.state.panes.active, 1);
+    let shown = [0, 1].map(|pane| {
+        let doc = rt.state.shown_in(pane).unwrap();
+        (doc.name(), doc.edit.focus)
+    });
+    assert_eq!(shown, [("a.txt".into(), 0), ("b.txt".into(), 0)]);
+    select(&mut rt, "a.txt");
+    let doc = rt.state.shown_in(1).unwrap();
+    assert_eq!((doc.name(), doc.edit.focus), ("a.txt".into(), 5));
+}
+
+#[cfg(unix)]
+#[test]
+fn servers_know_a_text_on_both_sides_once() {
+    use kod_core::command::Command;
+    let (_dir, _path, mut rt) = open_with_server("Bad one\nbad two\n");
+    run(&mut rt, Command::OpenBeside);
+    let marks = |app: &App, pane| {
+        let marks = app.shown_in(pane).unwrap().marks.iter();
+        marks.map(|mark| mark.range.clone()).collect::<Vec<_>>()
+    };
+    type_text(&mut rt, "bad ");
+    let wanted = [0..3, 12..15];
+    wait(&mut rt, "the problems", |app| {
+        [0, 1].iter().all(|pane| marks(app, *pane) == wanted)
+    });
+    wait(&mut rt, "the colors", |app| {
+        [0, 1].iter().all(|pane| {
+            let words = &app.shown_in(*pane).unwrap().words;
+            words
+                .colors()
+                .first()
+                .is_some_and(|(range, _)| *range == (4..7))
+        })
+    });
+}
+
+#[test]
+fn both_sides_stay_the_same_whatever_happens() {
+    use kod_core::command::Command::*;
+    let content = format!("{NESTED}{}\n{NESTED}", "long words ".repeat(60));
+    let (_dir, path, mut rt) = open_file(&content);
+    rt.update(|app, _| app.config.settings.wrap_lines = true);
+    run(&mut rt, OpenBeside);
+    let commands = [
+        LeftPane,
+        RightPane,
+        Undo,
+        Redo,
+        FoldAll,
+        UnfoldAll,
+        ToggleFold,
+        DeleteLine,
+        MoveLineDown,
+        CopyLineUp,
+        SelectNext,
+        AddCaretBelow,
+        Undo,
+        LeftPane,
+        RightPane,
+    ];
+    // The same numbers each time.
+    let mut seed = 7_u64;
+    let mut next = |most: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % most
+    };
+    for step in 0..400 {
+        match next(4) {
+            0 => {
+                let at = next(rt.state.docs[0].edit.text.len() + 1);
+                rt.update(|app, tx| app.show_bytes(app.docs[0].id, at..at, tx));
+            }
+            1 => type_text(&mut rt, ["x", "ğ", "}", "\t"][next(4)]),
+            2 => press(
+                &mut rt,
+                [Key::Enter, Key::Backspace, Key::Down][next(3)].clone(),
+                Mods::NONE,
+            ),
+            _ => rt.update(|app, tx| app.run(commands[next(commands.len())], tx)),
+        }
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let [left, right] = [0, 1].map(|pane| rt.state.shown_in(pane).unwrap());
+        assert_eq!(left.edit.text, right.edit.text, "step {step}");
+        for doc in [left, right] {
+            let text = &doc.edit.text;
+            for caret in doc.edit.carets() {
+                assert!(text.is_char_boundary(caret.anchor) && text.is_char_boundary(caret.focus));
+            }
+        }
+        assert!(!(left.edit.focused && right.edit.focused), "step {step}");
+    }
+    // What another program writes comes to both.
+    let id = rt.state.docs[0].id;
+    rt.update(|app, tx| app.save(id, tx));
+    wait(&mut rt, "the save", |app| !app.docs[0].dirty);
+    fs::write(&path, "new\n").unwrap();
+    rt.update(|app, _| app.reload(id));
+    wait(&mut rt, "the text", |app| {
+        [0, 1]
+            .iter()
+            .all(|pane| app.shown_in(*pane).unwrap().edit.text == "new\n")
+    });
+    assert!(!rt.state.docs[0].dirty);
+}
+
+#[test]
+fn vim_works_on_both_sides() {
+    use kod_core::command::Command;
+    let (_dir, _path, mut rt) = open_file("one two\nthree\n");
+    rt.state.modes.set_style(kod_core::modal::Style::Vim);
+    run(&mut rt, Command::OpenBeside);
+    type_text(&mut rt, "cwx");
+    press(&mut rt, Key::Escape, Mods::NONE);
+    rt.settle_all();
+    run(&mut rt, Command::LeftPane);
+    type_text(&mut rt, "jx");
+    rt.settle_all();
+    let text = |rt: &Runtime<App>| rt.state.docs[0].edit.text.clone();
+    assert_eq!(text(&rt), "x two\nhree\n");
+    type_text(&mut rt, "uu");
+    assert_eq!(text(&rt), "one two\nthree\n");
+    type_text(&mut rt, ":q");
+    rt.settle_all();
+    press(&mut rt, Key::Enter, Mods::NONE);
+    rt.settle_all();
+    assert_eq!(tabs(&rt.state).map(|tabs| tabs.len()), [1, 0]);
+}

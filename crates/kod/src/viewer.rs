@@ -174,13 +174,17 @@ impl App {
             .docs
             .iter()
             .find(|doc| doc.path.as_ref() == Some(&path));
-        let behind = self.sessions.behind.remove(&path) && self.active.is_some();
+        let side = self.sessions.behind.remove(&path);
+        let behind = side.is_some() && self.active.is_some();
         match result {
             Err(e) => self.notice = Some(format!("Could not show {}: {e}", path.display())),
             Ok(viewer) => {
                 let shown = open.map(|doc| doc.id);
                 if shown.is_none() {
                     self.add_viewer(id, path, viewer);
+                    if let (Some(side), Some(doc)) = (side, self.doc_mut(id)) {
+                        doc.pane = side;
+                    }
                 }
                 if !behind {
                     self.select(shown.unwrap_or(id), tx);
@@ -473,7 +477,7 @@ pub fn preview(app: &App, doc: &Doc, height: f32, theme: &SyntaxTheme, k: &Kit) 
         markdown.build(k)
     };
     let body = col().key("markdown").w_full().px(24.0).py(16.0).child(body);
-    let key = format!("preview-{id}");
+    let key = format!("preview-{}", doc.view);
     let keep = app.scrolls.keep(id, key.clone());
     k.scroll_bar(scroll(key, height, body).chain_scroll_offset(keep))
 }

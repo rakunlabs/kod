@@ -335,13 +335,13 @@ pub fn stuck(
     if lines.is_empty() {
         return None;
     }
-    let editor = editor_key(doc.id);
+    let editor = editor_key(doc.view);
     let left = cx.window_layout_in_with(&editor, "gutter", |rect| [rect[0], rect[2]]);
     let [left, gutter] = left?;
     let pane = cx.window_layout_in_with(&editor, "code-pane", |rect| rect[0].round())?;
     // How far the text is scrolled sideways.
     let shift = (pane - left - gutter).min(0.0);
-    let id = doc.id;
+    let view = doc.view;
     let language = doc.language.as_ref();
     let own_height = lines.len() as f32 * style.line_height + 1.0;
     let rows = lines.into_iter().map(|line| {
@@ -394,7 +394,7 @@ pub fn stuck(
         .on_wheel(move |_: &mut App, wheel, tx| {
             let zooms = wheel.mods.primary();
             if !zooms {
-                tx.forward_wheel_to(scroll_key(id));
+                tx.forward_wheel_to(scroll_key(view));
             }
             !zooms
         });

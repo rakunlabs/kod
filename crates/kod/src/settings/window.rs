@@ -302,7 +302,7 @@ impl App {
     pub fn focus_settings(&self, tx: &mut Tx) {
         tx.focus_when_shown(QUERY_KEY, false);
         if let Some(id) = self.active {
-            tx.scroll_into_view_in("tabs-scroll", format!("t-{id}"));
+            self.show_tab(id, tx);
         }
     }
 }

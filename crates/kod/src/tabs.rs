@@ -7,7 +7,7 @@ use kod_core::command::Command;
 use rune::{El, PointerPress, Span, Tx};
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem};
 
-use crate::app::{App, DocId, Place, Prompt, editor_key};
+use crate::app::{App, DocId, Place, Prompt};
 use crate::view::shortcut;
 
 /// A menu that a right click opened.
@@ -110,6 +110,8 @@ const TAB_MENU: &[Option<Command>] = &[
     Some(Command::CloseAllTabs),
     None,
     Some(Command::KeepTab),
+    Some(Command::OpenBeside),
+    Some(Command::MoveTab),
     None,
     Some(Command::CopyPath),
     Some(Command::CopyRelativePath),
@@ -170,10 +172,11 @@ impl App {
 
     /// The tabs that a command would close, when it is run on the tab `id`.
     fn tabs_to_close(&self, command: Command, id: DocId) -> Vec<DocId> {
-        let Some(own) = self.docs.iter().position(|doc| doc.id == id) else {
+        let tabs: Vec<_> = self.tabs_in(self.panes.active).collect();
+        let Some(own) = tabs.iter().position(|doc| doc.id == id) else {
             return Vec::new();
         };
-        let docs = self.docs.iter().enumerate();
+        let docs = tabs.iter().enumerate();
         let closes = docs.filter(|(at, doc)| match command {
             Command::CloseTab => *at == own,
             Command::CloseOtherTabs => *at != own,
@@ -192,6 +195,8 @@ impl App {
         };
         match command {
             Command::KeepTab => doc.temporary,
+            Command::MoveTab => self.can_move_tab(id),
+            Command::OpenBeside => doc.viewer.is_none(),
             Command::CopyPath => doc.path.is_some(),
             Command::CopyRelativePath => self.relative_path(id).is_some(),
             _ => !self.tabs_to_close(command, id).is_empty(),
@@ -208,6 +213,8 @@ impl App {
         match command {
             Command::CloseTab => self.close(id, tx),
             Command::KeepTab => self.keep_tab(id),
+            Command::MoveTab => self.move_tab(id, tx),
+            Command::OpenBeside => self.open_beside(id, tx),
             Command::CopyPath => {
                 if let Some(path) = self.doc(id).and_then(|doc| doc.path.as_ref()) {
                     tx.copy(path.display().to_string());
@@ -223,7 +230,8 @@ impl App {
     }
 
     /// Closes several tabs, after asking once about all that are not saved.
-    pub fn close_tabs(&mut self, ids: Vec<DocId>, tx: &mut Tx) {
+    pub fn close_tabs(&mut self, mut ids: Vec<DocId>, tx: &mut Tx) {
+        ids.retain(|id| !self.close_twin(*id, tx));
         let asks = self.unsaved_in(&ids) > 0;
         self.closing = ids;
         if asks {
@@ -264,7 +272,7 @@ impl App {
             self.closing.push(id);
         }
         if let Some(Some(id)) = unsaved {
-            self.active = Some(id);
+            self.activate(id);
             self.save(id, tx);
         }
     }
@@ -286,7 +294,7 @@ pub fn context_menu(app: &App, k: &Kit, layer: &mut Vec<El>) {
         .open(true)
         .on_close(|app: &mut App| app.context = None);
     if let Target::Tab(id) | Target::Text(id) = on {
-        menu = menu.focus_return(editor_key(id));
+        menu = menu.focus_return(app.editor_key(id));
     }
     let item = |command| command_item(app, command, on);
     let entries = match on {

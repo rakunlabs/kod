@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use kod_core::file::{self, Format, LoadError, Loaded};
-use kod_core::session::{self, Ended, Session, Store, Tab, Text};
+use kod_core::session::{self, Beside, Ended, Session, Store, Tab, Text};
 use rune::Tx;
 
 use crate::app::{App, Doc, DocId, Message};
@@ -35,8 +35,8 @@ pub struct Sessions {
     number: u64,
     /// Whether a write is running or about to.
     busy: bool,
-    /// Files that are opened without going to their tabs.
-    pub behind: HashSet<PathBuf>,
+    /// Files that are opened without going to their tabs, and the side they were on.
+    pub behind: HashMap<PathBuf, usize>,
 }
 
 impl Sessions {
@@ -51,6 +51,8 @@ pub struct Restored {
     continues: Vec<Ended>,
     /// Texts that could not be read.
     errors: Vec<String>,
+    /// The side that was used last.
+    pane: usize,
 }
 
 struct RestoredTab {
@@ -59,6 +61,8 @@ struct RestoredTab {
     loaded: Result<Loaded, LoadError>,
     text: Option<String>,
     active: bool,
+    /// The sides that showed it.
+    shown: [bool; 2],
 }
 
 impl App {
@@ -129,14 +133,19 @@ impl App {
         let mut wanted = Vec::new();
         let root = self.root.clone();
         let mut all = all;
+        let mut pane = 0;
         for (at, own) in sessions.iter().enumerate() {
             let whole = all && own.session.root == root;
             all &= !whole;
+            if whole {
+                pane = own.session.pane;
+            }
             for (index, tab) in own.session.tabs.iter().enumerate() {
                 if whole || tab.unsaved.is_some() {
                     let active = select && whole && own.session.active == Some(index);
                     let project = tab.path.as_deref().map(|path| self.find_project(path));
-                    wanted.push((at, tab.clone(), project, active));
+                    let shown = own.session.shown.map(|at| whole && at == Some(index));
+                    wanted.push((at, tab.clone(), project, active, shown));
                 }
             }
         }
@@ -148,7 +157,7 @@ impl App {
             let mut failed = HashSet::new();
             let mut errors = Vec::new();
             let mut tabs = Vec::new();
-            for (at, tab, project, active) in wanted {
+            for (at, tab, project, active, shown) in wanted {
                 let text = match tab.unsaved.as_ref().map(|own| sessions[at].text(own)) {
                     Some(Ok(text)) => Some(text),
                     Some(Err(e)) => {
@@ -172,6 +181,7 @@ impl App {
                     loaded,
                     text,
                     active,
+                    shown,
                 });
             }
             let sessions = sessions.into_iter().enumerate();
@@ -181,6 +191,7 @@ impl App {
                 tabs,
                 continues: continues.map(|(_, own)| own).collect(),
                 errors,
+                pane,
             })
         });
     }
@@ -192,17 +203,23 @@ impl App {
             self.notice = Some(e);
         }
         let mut active = None;
+        let mut shown = self.shown_tabs();
         for own in found.tabs {
-            let is_active = own.active;
+            let (is_active, is_shown) = (own.active, own.shown);
             let id = self.restore_tab(own);
             active = active.or(id.filter(|_| is_active));
+            for (shown, is_shown) in shown.iter_mut().zip(is_shown) {
+                *shown = shown.or(id.filter(|_| is_shown));
+            }
         }
         // The user may have opened something in the meantime.
         if self.active.is_none()
             && let Some(id) = active.or(self.docs.first().map(|doc| doc.id))
         {
+            self.show_tabs(shown, found.pane);
             self.select(id, tx);
         }
+        self.settle_panes(0, tx);
     }
 
     fn restore_tab(&mut self, own: RestoredTab) -> Option<DocId> {
@@ -212,6 +229,7 @@ impl App {
             loaded,
             text,
             active,
+            ..
         } = own;
         let is_open = |doc: &&Doc| doc.path.is_some() && doc.path == tab.path;
         let open = self.docs.iter().find(is_open);
@@ -221,7 +239,7 @@ impl App {
         {
             if open.is_none() && path.exists() {
                 if !active {
-                    self.sessions.behind.insert(path.clone());
+                    self.sessions.behind.insert(path.clone(), tab.pane.min(1));
                 }
                 self.open_viewer(path.clone(), kind);
             }
@@ -255,6 +273,8 @@ impl App {
                 id
             }
         };
+        let is_new = open.is_none();
+        let view = self.take_id();
         if let Some(doc) = self.doc_mut(id) {
             if let (Some(text), Some(unsaved)) = (text, &tab.unsaved) {
                 doc.format = unsaved.format;
@@ -273,6 +293,19 @@ impl App {
             doc.layout.set_scroll_offset(tab.scroll);
             doc.temporary = tab.temporary && !doc.dirty;
             doc.chosen_language = tab.language;
+            if is_new {
+                doc.pane = tab.pane.min(1);
+            }
+            if let Some(other) = tab.other.filter(|_| is_new) {
+                doc.add_twin(view, 1 - doc.pane);
+                if let Some(twin) = &mut doc.twin {
+                    let byte = |at: usize| twin.edit.text.floor_char_boundary(at);
+                    let (anchor, caret) = (byte(other.anchor), byte(other.caret));
+                    twin.edit.set_selection(anchor, caret);
+                    twin.set_folds(other.folds);
+                    twin.layout.set_scroll_offset(other.scroll);
+                }
+            }
         }
         self.update_language(id);
         Some(id)
@@ -282,8 +315,10 @@ impl App {
     fn session(&self) -> (Session, Vec<&Doc>) {
         let mut session = Session {
             root: self.root.clone(),
+            pane: self.panes.active,
             ..Session::default()
         };
+        let shown = self.shown_tabs();
         let only_unsaved = self.sessions.only_files && self.root.is_none();
         let mut docs = Vec::new();
         for doc in &self.docs {
@@ -298,6 +333,11 @@ impl App {
             if self.active == Some(doc.id) {
                 session.active = Some(docs.len());
             }
+            for (side, own) in session.shown.iter_mut().enumerate() {
+                if shown[side] == Some(doc.id) {
+                    *own = Some(docs.len());
+                }
+            }
             session.tabs.push(Tab {
                 path: doc.path.clone(),
                 anchor: doc.edit.anchor,
@@ -307,6 +347,13 @@ impl App {
                 folds: doc.folds.lines().to_vec(),
                 language: doc.chosen_language.clone(),
                 unsaved: None,
+                pane: doc.pane,
+                other: doc.twin.as_ref().map(|twin| Beside {
+                    anchor: twin.edit.anchor,
+                    caret: twin.edit.focus,
+                    scroll: twin.layout.scroll_offset(),
+                    folds: twin.folds.lines().to_vec(),
+                }),
             });
             docs.push(doc);
         }
@@ -389,10 +436,9 @@ impl App {
         let named: Vec<_> = docs.iter().map(|doc| doc.path.is_some()).collect();
         let only_files = self.sessions.only_files && self.root.is_none();
         let kept = |at: usize| named[at] && !only_files;
-        session.active = session.active.filter(|&at| kept(at));
-        session.active = session
-            .active
-            .map(|at| (0..at).filter(|&at| kept(at)).count());
+        let place = |at: usize| kept(at).then(|| (0..at).filter(|&at| kept(at)).count());
+        session.active = session.active.and_then(place);
+        session.shown = session.shown.map(|at| at.and_then(place));
         let mut at = 0..;
         session.tabs.retain(|_| at.next().is_some_and(kept));
         self.sessions.number += 1;

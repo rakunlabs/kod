@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -37,6 +38,7 @@ use crate::lsp::{Origin, Show, What};
 use crate::menu;
 use crate::minimap;
 use crate::modes;
+use crate::panes;
 use crate::peek;
 use crate::picker::{self, Choice, Picker, PickerKind, Source};
 use crate::scm;
@@ -90,11 +92,12 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let room = cx.layout_size("main").map_or(600.0, |size| size[1]);
     main = match app.active_doc() {
         _ if app.terminals.covers_editor() => main,
-        Some(doc) => main
-            .child(tab_bar(app, cx, &k, &mut layer))
-            .children(crumbs::bar(app, doc, &k))
-            .children(conflicts::panel(app, doc, room, syntax, &k))
-            .child(editor(app, doc, syntax, cx, &k, &mut layer)),
+        Some(_) if app.is_split() => {
+            let width = cx.layout_size("main").map_or(0.0, |size| size[0]);
+            let sides = [0, 1].map(|side| pane(app, side, room, syntax, cx, &k, &mut layer));
+            main.child(panes::both(app, sides, width, &k))
+        }
+        Some(_) => main.child(pane(app, 0, room, syntax, cx, &k, &mut layer)),
         None => main.child(welcome(&k)),
     };
     main = main.children(debug::panel(app, room, cx, &k));
@@ -142,6 +145,28 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let mut window = root(window, layer);
     square_scroll_bars(&mut window);
     window
+}
+
+/// The tabs of one side, and what they show.
+fn pane(
+    app: &App,
+    side: usize,
+    room: f32,
+    syntax: SyntaxTheme,
+    cx: &mut Cx<App>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let pane = col().w_full().h_full().min_h(0.0).grow(1.0);
+    let pane = pane.child(tab_bar(app, side, cx, k, layer));
+    let Some(doc) = app.shown_in(side) else {
+        return pane;
+    };
+    let conflicts = app.is_main(doc);
+    let conflicts = conflicts.then(|| conflicts::panel(app, doc, room, syntax, k));
+    pane.children(crumbs::bar(app, doc, k))
+        .children(conflicts.flatten())
+        .child(editor(app, doc, syntax, cx, k, layer))
 }
 
 /// The kit has no setting for the corners of its scroll bars. It adds the bars when the path of
@@ -353,9 +378,9 @@ fn folder_name(path: &Path) -> String {
         .into_owned()
 }
 
-fn tab_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
+fn tab_bar(app: &App, pane: usize, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
     let (line, unsaved) = (k.c.border_base, k.c.danger.fg);
-    let items = app.docs.iter().map(|doc| {
+    let items = app.tabs_in(pane).map(|doc| {
         let (id, dirty) = (doc.id, doc.dirty);
         let slanted = doc.temporary.then(|| doc.name());
         let item = TabItem::new(doc.id.to_string(), doc.name())
@@ -370,7 +395,10 @@ fn tab_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
             .on_secondary_press(move |app: &mut App, at, _| {
                 app.context = Some(ContextMenu::new(at, Target::Tab(id)));
             })
-            .marked(app.context.is_some_and(|menu| menu.on == Target::Tab(id)))
+            .marked(
+                pane == app.panes.active
+                    && app.context.is_some_and(|menu| menu.on == Target::Tab(id)),
+            )
             .decorate(move |mut tab, _| {
                 if let Some(name) = &slanted {
                     tabs::slant(&mut tab, name);
@@ -388,17 +416,19 @@ fn tab_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
             None => item,
         }
     });
-    let active = app.active.map(|id| id.to_string());
+    let active = app.shown_in(pane).map(|doc| doc.id.to_string());
     // The active tab looks like a part of the editor below it.
     let mut look = k.clone();
     look.c.pressed = k.c.page;
     look.c.layer_02 = Color::TRANSPARENT;
     look.ty.ui_medium.weight = k.ty.small.weight;
-    let strip = TabStrip::new("tabs", TabOrientation::Horizontal)
+    let strip = TabStrip::new(panes::tabs_key(pane), TabOrientation::Horizontal)
         .tabs(items)
         .active(active.as_deref())
-        .viewport_width(cx.layout_size("tabs").map(|size| size[0]))
-        .drag_state(&app.tab_drag, |app: &mut App| &mut app.tab_drag)
+        .viewport_width(cx.layout_size(panes::tabs_key(pane)).map(|size| size[0]))
+        .drag_state(&app.panes.drags[pane], move |app: &mut App| {
+            &mut app.panes.drags[pane]
+        })
         .overflow(TabOverflow::Scroll { fade_width: 16.0 })
         .overflow_chevrons(false)
         .tab_min_width(90.0)
@@ -409,8 +439,9 @@ fn tab_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .fill(k.c.bg_deep)
         // Otherwise a press on the active tab would leave the focus where it is.
         .select_on_drag_start(false)
-        .on_select(|app: &mut App, id, tx| {
+        .on_select(move |app: &mut App, id, tx| {
             if let Ok(id) = id.parse() {
+                app.activate_pane(pane);
                 app.select(id, tx);
             }
         })
@@ -419,18 +450,22 @@ fn tab_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
                 app.keep_tab(id);
             }
         })
-        .on_close(|app: &mut App, id, tx| {
+        .on_close(move |app: &mut App, id, tx| {
             if let Ok(id) = id.parse() {
+                app.activate_pane(pane);
                 app.close(id, tx);
             }
         })
-        .on_reorder(|app: &mut App, reorder, _| app.reorder_tab(reorder))
+        .on_reorder(move |app: &mut App, reorder, _| app.reorder_tab(pane, reorder))
         .build_layered(&look, layer);
     // The line is under the tabs, so the active one covers it.
     let bottom = el().pin(Some(0.0), None, Some(0.0), Some(0.0));
     row()
         .key("tab-bar")
-        .on_double_press(|app: &mut App, tx: &mut Tx| app.run(Command::NewFile, tx))
+        .on_double_press(move |app: &mut App, tx: &mut Tx| {
+            app.activate_pane(pane);
+            app.run(Command::NewFile, tx);
+        })
         .w_full()
         .h(TAB_BAR_HEIGHT)
         .fill(k.c.bg_deep)
@@ -446,13 +481,18 @@ fn editor(
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
-    let id = doc.id;
-    let [width, height] = cx.layout_size("editor-area").unwrap_or([0.0, 600.0]);
+    let (id, view) = (doc.id, doc.view);
+    let main = app.is_main(doc);
+    let active = app.active_view() == Some(view);
+    let area_key = panes::area_key(doc.pane);
+    let [width, height] = cx.layout_size(area_key).unwrap_or([0.0, 600.0]);
     if let Some(viewer) = &doc.viewer {
-        let area = col().key("editor-area").w_full().grow(1.0).min_h(0.0);
+        let area = col().key(area_key).w_full().grow(1.0).min_h(0.0);
         return area.child(viewer::view(app, doc, viewer, [width, height], k));
     }
-    app.modes.height.set(height);
+    if active {
+        app.modes.height.set(height);
+    }
     let indent = doc.indent();
     // The line numbers are on the same ground as the text.
     let mut look = k.clone();
@@ -481,8 +521,10 @@ fn editor(
     let near = guides::rows_near(scroll, height, app.config.style.line_height);
     let near = doc.rows(app.config.style).lines(near);
     let near = near.first().copied().unwrap_or(0)..near.last().map_or(0, |last| last + 1);
+    let last = near.end.min(doc.line_count()).saturating_sub(1);
+    let colored = doc.line(near.start.min(last)).start..doc.line(last).end;
     let mut editor = CodeEditor::new(&doc.edit)
-        .key(editor_key(id))
+        .key(editor_key(view))
         .label(doc.name())
         .language_opt(
             doc.language
@@ -496,7 +538,10 @@ fn editor(
         .wrap(wraps)
         .wrap_anywhere(wraps)
         .folds(&doc.folds_near(near))
-        .on_fold_toggle(move |app: &mut App, line, _| app.toggle_fold(id, line))
+        .on_fold_toggle(move |app: &mut App, line, _| {
+            app.activate_view(view);
+            app.toggle_fold(id, line);
+        })
         .scroll_bar(true)
         .indent(match indent.style {
             IndentStyle::Space => EditorIndent::Spaces(indent.width.into()),
@@ -504,14 +549,18 @@ fn editor(
         })
         .auto_close_pairs(true)
         .reveal_caret_on_focus(false)
+        .text_highlights(name_colors(doc, colored, syntax))
         .text_highlights(word_highlights(app, doc, k))
-        .text_highlights(find_highlights(app, k))
-        .spans(syntax.spans(doc.words.colors(), 0))
+        .text_highlights(if active {
+            find_highlights(app, k)
+        } else {
+            Vec::new()
+        })
         .text_highlights(stop_highlights(doc, k))
         .text_highlight(TextHighlight::caret(doc.edit.focus, Color::TRANSPARENT).key(CARET_KEY))
         .text_highlight(TextHighlight::caret(doc.edit.range().0, Color::TRANSPARENT).key(START_KEY))
         .text_highlights(app.modes.blocks(doc, char_width, k))
-        .on_edit_opt(move |app: &mut App| app.doc_mut(id).map(|doc| &mut doc.edit))
+        .on_edit_opt(move |app: &mut App| app.by_view_mut(view).map(|doc| &mut doc.edit))
         .text_decorations(problem_lines(doc, k))
         .text_decorations(
             app.lsp
@@ -527,6 +576,7 @@ fn editor(
             };
             // What is underlined is what the user has clicked.
             let byte = app.lsp.links.start().unwrap_or(byte);
+            app.activate_view(view);
             // Going back leads to what was clicked.
             if let Some(doc) = app.doc_mut(id) {
                 doc.show_long_lines();
@@ -538,10 +588,19 @@ fn editor(
         .without_field_menu()
         .on_secondary_press(move |app: &mut App, at, _| {
             app.close_card();
+            app.activate_view(view);
             app.point_at(id, [at.x, at.y]);
             app.context = Some(ContextMenu::new(at, Target::Text(id)));
         })
-        .on_change(move |app: &mut App, _| app.edited(id))
+        .on_focus_change(move |app: &mut App, focused, _| {
+            if focused {
+                app.activate_view(view);
+            }
+        })
+        .on_change(move |app: &mut App, _| {
+            app.activate_view(view);
+            app.edited(id);
+        })
         .line_fills(here)
         .line_fills(conflicts::fills(doc, k))
         .line_fills_include_gutter(true);
@@ -589,15 +648,17 @@ fn editor(
         // So that the caret doesn't go under these lines.
         viewport.set_scroll_padding_sides([*height, 0.0, 0.0, 0.0]);
     }
-    completion_menu(app, doc, syntax, k, layer);
-    call_card(app, doc, syntax, k, layer);
-    hover_card(app, doc, syntax, k, layer);
+    if main {
+        completion_menu(app, doc, syntax, k, layer);
+        call_card(app, doc, syntax, k, layer);
+        hover_card(app, doc, syntax, k, layer);
+    }
     let mut code = col()
         .h_full()
         .grow(1.0)
         .min_w(0.0)
         .on_pointer_move_local(move |app: &mut App, at, tx: &mut Tx| {
-            if at.pressing || !app.pointer_at(id, [at.window_x, at.window_y]) {
+            if at.pressing || !app.pointer_at(view, [at.window_x, at.window_y]) {
                 tx.live_only();
             }
         })
@@ -608,12 +669,14 @@ fn editor(
         })
         .child(editor);
     code = code.children(stuck.map(|(bar, _)| bar));
-    code = code.children(peek::panel(app, doc, scroll, height, syntax, k));
-    if app.find.open {
+    if main {
+        code = code.children(peek::panel(app, doc, scroll, height, syntax, k));
+    }
+    if app.find.open && active {
         code = code.child(find::bar(app, k));
     }
     let area = row()
-        .key("editor-area")
+        .key(area_key)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -926,9 +989,19 @@ fn hover_card(app: &App, doc: &Doc, syntax: SyntaxTheme, k: &Kit, layer: &mut Ve
 }
 
 /// The other places of the name at the caret.
+/// The colors that a server gave. As highlights they change no layout, so that typing in a large
+/// file stays fast.
+fn name_colors(doc: &Doc, part: Range<usize>, syntax: SyntaxTheme) -> Vec<TextHighlight> {
+    let colors = doc.words.colors_in(part).iter();
+    let highlight = |range: &Range<usize>| TextHighlight::new(range.clone(), Color::TRANSPARENT);
+    colors
+        .map(|(range, paint)| highlight(range).color(syntax.paint(*paint)))
+        .collect()
+}
+
 fn word_highlights(app: &App, doc: &Doc, k: &Kit) -> Vec<TextHighlight> {
     let places = doc.words.places(&doc.edit).iter();
-    let places = places.filter(|_| app.active == Some(doc.id));
+    let places = places.filter(|_| app.active_view() == Some(doc.view));
     let marks = places
         .map(|place| TextHighlight::new(place.clone(), k.c.text_muted.alpha(0.2)).radius(0.0));
     marks.collect()

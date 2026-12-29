@@ -4240,3 +4240,152 @@ fn divided_panes_come_back() {
     let active = rt.state.active_doc().unwrap();
     assert_eq!((active.name(), active.edit.focus), ("a.txt".into(), 5));
 }
+
+/// Runs a tool for an agent and returns what it is told.
+fn ask_agent(rt: &mut Runtime<App>, tool: &str, arguments: serde_json::Value) -> kod_mcp::Answer {
+    let (reply, answer) = kod_mcp::Reply::new();
+    let (sender, _) = rt.state.outside();
+    let call = kod_mcp::Call {
+        agent: "Bot".into(),
+        tool: tool.into(),
+        arguments,
+        reply,
+    };
+    sender.send(crate::app::Message::Agent(call)).unwrap();
+    for _ in 0..3000 {
+        rt.frame(1.0 / 60.0);
+        if let Ok(answer) = answer.try_recv() {
+            return answer;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("no answer from {tool}");
+}
+
+#[test]
+fn an_agent_edits_files_that_are_open() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("a.txt"), "one two\n").unwrap();
+    fs::write(root.join("b.txt"), "other\n").unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::write(root.join(".git/config"), "").unwrap();
+    let mut rt = open(&[&root, &root.join("a.txt")]);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    let user = rt.state.active;
+    type_text(&mut rt, "x");
+
+    let read = ask_agent(&mut rt, "read_file", json!({ "path": "a.txt" })).unwrap();
+    assert!(
+        read.contains("unsaved") && read.contains("1\txone two\n"),
+        "{read}"
+    );
+    let version = read.lines().next().unwrap().rsplit(' ').next().unwrap();
+    let edits = json!([{ "old_text": "two", "new_text": "three" }]);
+    let edit = json!({ "path": "a.txt", "version": version, "edits": edits });
+    ask_agent(&mut rt, "edit_file", edit.clone()).unwrap();
+    assert_eq!(rt.state.docs[0].edit.text, "xone three\n");
+    assert_eq!(rt.state.docs[0].edit.focus, 1, "the caret stays");
+    let again = ask_agent(&mut rt, "edit_file", edit).unwrap_err();
+    assert!(again.contains("has changed"), "{again}");
+    command(&mut rt, 'z');
+    assert_eq!(rt.state.docs[0].edit.text, "xone two\n");
+
+    // Reading opens no tab, and editing opens one behind the others.
+    ask_agent(&mut rt, "read_file", json!({ "path": root.join("b.txt") })).unwrap();
+    assert_eq!(rt.state.docs.len(), 1);
+    let edits = json!([{ "old_text": "other", "new_text": "new" }]);
+    ask_agent(
+        &mut rt,
+        "edit_file",
+        json!({ "path": "b.txt", "edits": edits }),
+    )
+    .unwrap();
+    assert_eq!((rt.state.docs.len(), rt.state.active), (2, user));
+    assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "other\n");
+    let close = ask_agent(&mut rt, "close_file", json!({ "path": "b.txt" }));
+    assert!(close.unwrap_err().contains("unsaved"));
+
+    let new = json!({ "path": "c/d.txt", "text": "hi\n" });
+    ask_agent(&mut rt, "create_file", new.clone()).unwrap();
+    assert!(ask_agent(&mut rt, "create_file", new).is_err());
+    let paths = json!({ "paths": ["b.txt", "c/d.txt"] });
+    let saved = ask_agent(&mut rt, "save_files", paths).unwrap();
+    assert_eq!(saved, "Saved b.txt\nSaved c/d.txt\n");
+    assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "new\n");
+    assert_eq!(fs::read_to_string(root.join("c/d.txt")).unwrap(), "hi\n");
+    ask_agent(&mut rt, "close_file", json!({ "path": "b.txt" })).unwrap();
+    let show = json!({ "path": "c/d.txt", "line": 2, "show": true });
+    ask_agent(&mut rt, "open_file", show).unwrap();
+    assert_eq!(rt.state.active_doc().unwrap().edit.focus, 3);
+    let list = ask_agent(&mut rt, "open_files", json!({})).unwrap();
+    assert!(list.contains("a.txt, unsaved changes\n"), "{list}");
+    assert!(
+        list.contains("c/d.txt, the user is here at line 2"),
+        "{list}"
+    );
+
+    for path in [
+        "../x",
+        "/etc/passwd",
+        ".git/config",
+        "a/../../x",
+        ".",
+        "no.txt",
+    ] {
+        let answer = ask_agent(&mut rt, "read_file", json!({ "path": path }));
+        assert!(answer.is_err(), "{path}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc", root.join("out")).unwrap();
+        let answer = ask_agent(&mut rt, "read_file", json!({ "path": "out/hosts" }));
+        assert!(answer.unwrap_err().contains("not in the folder"));
+    }
+    assert!(ask_agent(&mut rt, "nonsense", json!({})).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_asks_language_servers() {
+    use serde_json::json;
+    let (dir, _path, mut rt) = open_with_server("bad\n target");
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("other.fake"), "bad there\n").unwrap();
+    rt.state.open_folder(root);
+    let at = |line: u32, symbol: &str| json!({ "path": "a.fake", "line": line, "symbol": symbol });
+    let with = |mut to: serde_json::Value, key: &str, value: &str| {
+        to[key] = value.into();
+        to
+    };
+    let problems = ask_agent(&mut rt, "problems", json!({ "path": "a.fake" })).unwrap();
+    assert_eq!(problems, "a.fake:1\terror: this is bad\n");
+    let about = ask_agent(&mut rt, "describe_symbol", at(1, "bad")).unwrap();
+    assert_eq!(about, "**about** this");
+    let find = with(at(2, "target"), "what", "definition");
+    let found = ask_agent(&mut rt, "find_places", find).unwrap();
+    assert_eq!(found, "a.fake:2:2\ttarget\n");
+    let find = with(at(1, "bad"), "what", "references");
+    let found = ask_agent(&mut rt, "find_places", find).unwrap();
+    assert_eq!(found, "a.fake:1:1\tbad\nother.fake:1:1\tbad there\n");
+    let find = with(at(1, "bad"), "what", "callers");
+    let found = ask_agent(&mut rt, "find_places", find).unwrap();
+    assert_eq!(found, "a.fake:1:1\tbad\n");
+    let find = with(at(1, "bad"), "what", "subtypes");
+    assert!(ask_agent(&mut rt, "find_places", find).is_err());
+    assert!(ask_agent(&mut rt, "describe_symbol", at(1, "ba")).is_err());
+    let symbols = ask_agent(&mut rt, "file_symbols", json!({ "path": "a.fake" })).unwrap();
+    assert_eq!(symbols, "1-2\tclass Everything\n");
+    let symbols = ask_agent(&mut rt, "find_symbols", json!({ "query": "Some" })).unwrap();
+    assert!(symbols.ends_with("other.fake:1\tSomeThing\n"), "{symbols}");
+    let rename = with(at(1, "bad"), "new_name", "good");
+    let renamed = ask_agent(&mut rt, "rename_symbol", rename).unwrap();
+    assert!(
+        renamed.contains("a.fake: 1 changes, not saved yet"),
+        "{renamed}"
+    );
+    assert_eq!(rt.state.docs[0].edit.text, "good\n target");
+    let problems = ask_agent(&mut rt, "problems", json!({})).unwrap();
+    assert_eq!(problems, "No problems\n");
+}

@@ -14,6 +14,7 @@ kod-core = { path = "crates/kod-core" }
 kod-dap = { path = "crates/kod-dap" }
 kod-lang = { path = "crates/kod-lang" }
 kod-lsp = { path = "crates/kod-lsp" }
+kod-mcp = { path = "crates/kod-mcp" }
 kod-rpc = { path = "crates/kod-rpc" }
 
 # Rune is pre-release: every Rune line must share the same `rev`.
@@ -24,6 +25,7 @@ rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "e1186ab4c1
 
 emojis = "0.9"
 filedescriptor = "0.8"
+getrandom = "0.4"
 hayro = "0.10"
 ignore = "0.4"
 imara-diff = "0.2"

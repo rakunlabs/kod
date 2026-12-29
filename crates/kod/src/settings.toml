@@ -85,3 +85,6 @@
 
 # Look for new versions of kod on GitHub, and show a button in the title bar that installs them.
 # check_updates = true
+
+# Let AI agents that you start use the open files and the language servers, through "kod mcp".
+# agents = false

@@ -28,6 +28,7 @@ use rune_kit::diff::FileDiff;
 use rune_kit::shell::PaneState;
 use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 
+use crate::agents::Agents;
 use crate::columns::Columns;
 use crate::conflicts::Conflicts;
 use crate::debug::{Debug, FoundFrame, Prepared, SessionId};
@@ -490,6 +491,16 @@ pub enum Message {
         session: SessionId,
         event: kod_dap::Event,
     },
+    /// An agent wants something.
+    Agent(kod_mcp::Call),
+    /// It is time to look again at what agents wait for.
+    AgentsDue,
+    /// A file that an agent needs.
+    AgentOpened {
+        path: PathBuf,
+        project: PathBuf,
+        result: Result<Loaded, LoadError>,
+    },
     Terminal {
         id: TerminalId,
         event: crate::terminal::Event,
@@ -600,6 +611,7 @@ pub struct App {
     pub settings_page: SettingsPage,
     pub modes: Modes,
     pub lsp: Lsp,
+    pub agents: Agents,
     pub linters: Linters,
     pub git: Git,
     pub scm: Scm,
@@ -669,6 +681,7 @@ impl App {
             settings_page: SettingsPage::default(),
             modes: Modes::default(),
             lsp: Lsp::default(),
+            agents: Agents::default(),
             linters: Linters::default(),
             git: Git::default(),
             scm: Scm::default(),
@@ -763,6 +776,11 @@ impl App {
         }
     }
 
+    /// What [`Self::deliver`] uses, for what has to be cloned.
+    pub fn outside(&self) -> (Sender<Message>, Option<Waker>) {
+        (self.sender.clone(), self.waker.clone())
+    }
+
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let mut changed = false;
         while let Ok(message) = self.messages.try_recv() {
@@ -803,6 +821,13 @@ impl App {
                 Message::Prepared { session, result } => self.prepared(session, result, tx),
                 Message::Debugger { session, event } => self.on_debugger(session, event),
                 Message::Terminal { id, event } => self.on_terminal(id, event, tx),
+                Message::Agent(call) => self.agent_called(call),
+                Message::AgentsDue => self.agents_due(),
+                Message::AgentOpened {
+                    path,
+                    project,
+                    result,
+                } => self.agent_opened(path, project, result, tx),
                 Message::CommandRan => self.command_ran(),
                 Message::AutoSave { id, version } => self.auto_save(id, version),
                 Message::FontChecked { font, installed } => {
@@ -885,6 +910,7 @@ impl App {
         self.sync_font(tx);
         changed |= self.sync_trust();
         self.sync_servers();
+        self.sync_agents(tx);
         self.sync_symbols();
         self.sync_words();
         self.sync_hints();

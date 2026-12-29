@@ -39,6 +39,8 @@ pub enum Event {
     Ready(Capabilities),
     Diagnostics {
         path: PathBuf,
+        /// Of the text that they are about, if the server says so.
+        version: Option<i64>,
         items: Vec<Diagnostic>,
     },
     /// The answer to [`Client::request`].
@@ -309,6 +311,7 @@ fn receive(
             if let Some(path) = params["uri"].as_str().and_then(|uri| paths.from_uri(uri)) {
                 on_event(Event::Diagnostics {
                     path,
+                    version: params["version"].as_i64(),
                     items: diagnostics(params),
                 });
             }

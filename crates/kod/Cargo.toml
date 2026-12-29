@@ -14,6 +14,7 @@ kod-core = { workspace = true }
 kod-dap = { workspace = true }
 kod-lang = { workspace = true }
 kod-lsp = { workspace = true }
+kod-mcp = { workspace = true }
 kod-rpc = { workspace = true }
 portable-pty = { workspace = true }
 pulldown-cmark = { workspace = true }

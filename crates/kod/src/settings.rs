@@ -101,6 +101,8 @@ pub struct Settings {
     pub format_on_save: bool,
     pub lint: bool,
     pub check_updates: bool,
+    /// Whether AI agents can use the window.
+    pub agents: bool,
 }
 
 impl Default for Settings {
@@ -132,6 +134,7 @@ impl Default for Settings {
             format_on_save: false,
             lint: true,
             check_updates: true,
+            agents: false,
         }
     }
 }
@@ -479,7 +482,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 26);
+        assert_eq!(shown.len(), 27);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()

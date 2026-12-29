@@ -43,7 +43,7 @@ pub struct Offers {
 }
 
 impl App {
-    fn revisions(&self) -> Revisions {
+    pub(super) fn revisions(&self) -> Revisions {
         let docs = self.docs.iter();
         docs.map(|doc| (doc.id, doc.edit.content_revision()))
             .collect()

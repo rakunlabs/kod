@@ -326,7 +326,8 @@ impl Store {
     }
 }
 
-fn create_private(dir: &Path) -> io::Result<()> {
+/// Creates a folder that only the user can look into.
+pub fn create_private(dir: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -335,7 +336,7 @@ fn create_private(dir: &Path) -> io::Result<()> {
 }
 
 /// Replaces a file in one step. Only the user can read it.
-fn write_private(dir: &Path, name: &str, bytes: &[u8], sync: bool) -> io::Result<()> {
+pub fn write_private(dir: &Path, name: &str, bytes: &[u8], sync: bool) -> io::Result<()> {
     let mut temp = tempfile::Builder::new().prefix(".tmp-").tempfile_in(dir)?;
     temp.write_all(bytes)?;
     if sync {

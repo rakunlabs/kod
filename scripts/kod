@@ -4,6 +4,15 @@ set -eu
 
 exe="$(dirname "$(realpath "$0")")/kod.exe"
 
+# An agent talks to this one, so it has to stay.
+if [ "${1:-}" = mcp ]; then
+    folder="$(realpath -m -- "${2:-.}")"
+    if command -v wslpath >/dev/null 2>&1; then
+        folder="$(wslpath -w "$folder")"
+    fi
+    exec "$exe" mcp "$folder"
+fi
+
 # Git Bash and the like translate paths by themselves.
 if command -v wslpath >/dev/null 2>&1; then
     for arg do

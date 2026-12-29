@@ -1,5 +1,6 @@
 //! Language servers and what they show in the editor.
 
+mod agents;
 mod changes;
 mod completion;
 pub mod hints;
@@ -59,6 +60,8 @@ struct Opened {
     path: PathBuf,
     revision: u64,
     version: i64,
+    /// The server has told the problems of this version.
+    checked: bool,
     /// Only kept for a server that takes changes to it.
     text: String,
     language: String,
@@ -183,6 +186,11 @@ enum Purpose {
     Format {
         revision: u64,
     },
+    /// For an agent.
+    Agent {
+        want: agents::Want,
+        reply: kod_mcp::Reply,
+    },
 }
 
 impl Purpose {
@@ -206,6 +214,7 @@ impl Purpose {
             | Tokens { .. }
             | Hints { .. }
             | FolderSymbols { .. }
+            | Agent { .. }
             | Symbols => false,
         }
     }
@@ -325,6 +334,7 @@ impl App {
                     Some(opened) => {
                         opened.revision = revision;
                         opened.version += 1;
+                        opened.checked = false;
                         let text = &doc.edit.text;
                         let change = match capabilities.filter(|server| server.incremental) {
                             Some(server) => kod_lsp::change(&opened.text, text, server.encoding),
@@ -352,6 +362,7 @@ impl App {
                             path: path.clone(),
                             revision,
                             version: 1,
+                            checked: false,
                             text: doc.edit.text.clone(),
                             language: language.name.clone(),
                         };
@@ -461,13 +472,20 @@ impl App {
                     doc.hints = Hints::default();
                 }
             }
-            Event::Diagnostics { path, items } => {
+            Event::Diagnostics {
+                path,
+                version,
+                items,
+            } => {
                 let encoding = server.encoding();
                 let doc = self.docs.iter_mut().find(|doc| {
                     let path_of = doc.path.as_deref();
                     path_of.is_some_and(|own| server.paths.same(own, &path))
                 });
                 let Some(doc) = doc else { return };
+                if let Some(opened) = server.open.get_mut(&doc.id) {
+                    opened.checked |= version.is_none_or(|version| version == opened.version);
+                }
                 doc.marks.retain(|mark| mark.origin != Origin::Server(id));
                 doc.marks.extend(items.into_iter().map(|item| Mark {
                     origin: Origin::Server(id),
@@ -540,7 +558,8 @@ impl App {
         self.lsp.pending.retain(|pending| {
             // Several files can wait to be saved until they are formatted.
             let formats = matches!(pending.purpose, Purpose::Format { .. });
-            let other = formats && pending.doc != id;
+            let agents = matches!(pending.purpose, Purpose::Agent { .. });
+            let other = agents || (formats && pending.doc != id);
             let keep = other || std::mem::discriminant(&pending.purpose) != kind;
             if !keep && pending.server == server.id {
                 server.client.cancel(pending.id);
@@ -565,6 +584,9 @@ impl App {
         let result = match result {
             Ok(result) => result,
             Err(e) => {
+                if let Purpose::Agent { reply, .. } = pending.purpose {
+                    return reply.send(Err(format!("{name}: {}", e.message)));
+                }
                 if e.outdated {
                     self.ask_again(pending.doc, &pending.purpose);
                 }
@@ -619,6 +641,9 @@ impl App {
                 self.actions_came(pending.server, revisions, &result, tx);
             }
             Purpose::Command => {}
+            Purpose::Agent { want, reply } => {
+                self.answer_agent(pending.server, pending.doc, want, reply, &result);
+            }
             Purpose::Hover { byte } => {
                 if let Some(text) = kod_lsp::hover_text(&result) {
                     self.show_hover(pending.doc, byte, text);

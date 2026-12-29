@@ -178,6 +178,7 @@ auto_save = "delay"    # or "focus", "off"
 format_on_save = true
 lint = false
 check_updates = false
+agents = true
 ```
 
 `Choose Theme` in the View menu lists the themes and shows each one as you go through the list. With `auto_save`, kod saves a file a second after you stop typing (`"delay"`) or when you go to another window (`"focus"`). It never saves the settings file or a new file without a name by itself. `format_on_save` formats a file when you save it, but not when kod saves it by itself.
@@ -346,6 +347,28 @@ pattern = '^(?P<file>.+?):(?P<line>\d+):(?P<column>\d+): (?P<severity>\w+): (?P<
 
 This replaces the built-in linters of that language. `linter = []` turns them off.
 
+### AI agents
+
+kod has no chat. You can connect your own agent instead, such as Claude Code or OpenCode. It then works in the open window: it reads text that you have not saved yet, uses the language servers that already run, and makes its changes in the editor, where you see them and can undo them.
+
+Turn on `Let AI agents in` in the settings (`agents = true`), open the folder in kod, and tell the agent to start `kod mcp` as an [MCP](https://modelcontextprotocol.io) server in that folder. For Claude Code:
+
+```sh
+claude mcp add kod -- kod mcp
+```
+
+For OpenCode, in `opencode.json`:
+
+```json
+{ "mcp": { "kod": { "type": "local", "command": ["kod", "mcp"] } } }
+```
+
+`kod mcp FOLDER` connects to the window of another folder. Several agents can be connected at once. The status bar shows the one that did something last.
+
+An agent can read, edit, create, save, open and close files, see problems, find definitions, uses and symbols, and rename symbols. An edit names the text that it replaces, so it fails if you have changed that text in the meantime. Agents can only use files in the open folder, but not those in `.git`. That includes files such as `.env`. They can't run programs through kod, but language servers and linters can run code from files that an agent saves.
+
+Only programs of your user on this computer can connect. [`docs/online.md`](docs/online.md) has the plan for working together over the network.
+
 ### Trust
 
 Some servers and linters run code from the project, such as build scripts. So kod asks whether you trust a folder before it runs servers, formatters, linters, git or a terminal there. If you say no, you can still read and edit the files, and `Restricted` in the status bar lets you change your mind. Trusting a folder includes everything in it. To stop trusting one, remove it from `state.json` next to the settings file.
@@ -389,6 +412,7 @@ Building needs [Zig](https://ziglang.org/download/) 0.17, for the library of the
 |---|---|
 | `kod` | The window and its state |
 | `kod-core` | Files, folders, search and commands |
+| `kod-mcp` | The connection to AI agents |
 | `kod-lang` | Language files |
 | `kod-lsp` | The language server client |
 | `kod-dap` | The debugger client |

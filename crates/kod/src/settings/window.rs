@@ -246,6 +246,13 @@ pub const ENTRIES: &[Entry] = &[
         help: "Look for new versions on GitHub, and show a button in the title bar that installs them.",
         control: Control::Switch,
     },
+    Entry {
+        name: "agents",
+        group: "Agents",
+        title: "Let AI agents in",
+        help: "Agents that you start can use the open files and the language servers, through \"kod mcp\".",
+        control: Control::Switch,
+    },
 ];
 
 pub struct SettingsPage {

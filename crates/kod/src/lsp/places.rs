@@ -63,7 +63,7 @@ impl What {
     }
 
     /// What to ask about the place, and for a hierarchy, then about what is there.
-    fn methods(self) -> (&'static str, Option<&'static str>) {
+    pub(super) fn methods(self) -> (&'static str, Option<&'static str>) {
         let calls = "textDocument/prepareCallHierarchy";
         let types = "textDocument/prepareTypeHierarchy";
         match self {
@@ -78,7 +78,7 @@ impl What {
         }
     }
 
-    fn is_known_to(self, server: &Capabilities) -> bool {
+    pub(super) fn is_known_to(self, server: &Capabilities) -> bool {
         match self {
             Self::Definition => server.definition,
             Self::TypeDefinition => server.type_definition,

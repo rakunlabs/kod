@@ -1471,6 +1471,14 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::ShowGit, tx));
         left = left.child(operation);
     }
+    if let Some((agent, last)) = &app.agents.last {
+        let agent = label(agent.clone()).color(k.c.text_accent);
+        right = right.child(
+            agent
+                .key("agent")
+                .help(format!("The last thing it did: {last}")),
+        );
+    }
     let count = app.debug.breakpoints.count();
     if count > 0 {
         let plural = if count == 1 { "" } else { "s" };

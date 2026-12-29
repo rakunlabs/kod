@@ -2,6 +2,7 @@
 // Without this, Windows opens a console next to the editor.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agents;
 mod app;
 mod background;
 mod colors;
@@ -58,10 +59,13 @@ const HELP: &str = "\
 A code editor
 
 Usage: kod [--foreground] [PATH]...
+       kod mcp [FOLDER]
 
 PATH is a folder or a file to open. A file that doesn't exist is created when you save it.
 
 kod leaves the terminal free. With --foreground, the command ends when you close the window.
+
+kod mcp is for AI agents. It connects them to the window that has FOLDER open, or the current folder.
 
 Options:
       --foreground  Keep the terminal until the window is closed
@@ -73,6 +77,7 @@ fn main() {
     match first.as_deref() {
         Some("-h" | "--help") => println!("{HELP}"),
         Some("-V" | "--version") => println!("kod {}", env!("CARGO_PKG_VERSION")),
+        Some("mcp") => serve_agent(),
         _ => {
             let foreground = first.as_deref() == Some(background::FOREGROUND);
             if !foreground && background::detach() {
@@ -101,6 +106,20 @@ fn main() {
             }
             build(app).run();
         }
+    }
+}
+
+/// Connects an agent, which talks to this process, to a window.
+fn serve_agent() {
+    let folder = env::args_os().nth(2).unwrap_or(".".into());
+    let folder = absolute(Path::new(&folder));
+    let Some(config) = config_dir() else {
+        eprintln!("kod: there is no folder for settings");
+        return;
+    };
+    let (input, output) = (std::io::stdin().lock(), std::io::stdout());
+    if let Err(e) = kod_mcp::serve(input, output, &config.join("agents"), &folder) {
+        eprintln!("kod: {e}");
     }
 }
 

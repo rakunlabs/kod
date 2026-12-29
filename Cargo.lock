@@ -741,6 +741,7 @@ dependencies = [
  "kod-dap",
  "kod-lang",
  "kod-lsp",
+ "kod-mcp",
  "kod-rpc",
  "libghostty-vt",
  "portable-pty",
@@ -795,6 +796,18 @@ dependencies = [
  "kod-rpc",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "kod-mcp"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "kod-core",
+ "kod-rpc",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

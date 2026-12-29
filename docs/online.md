@@ -36,11 +36,24 @@ The owner chooses:
 
 ## Editing the same file
 
-The text becomes a CRDT, which merges changes that are made at the same time. Candidates are `loro` and `yrs`. The editor's text and undo are in Rune's `TextEdit` now, so a trial has to show first:
+The text becomes a CRDT, which merges changes that are made at the same time. A trial with Rune's `TextEdit` compared `yrs` 0.28 and `loro` 1.21. Both work, and `yrs` is the choice:
 
-- that changes from others keep the caret, the selection and the scroll position,
-- that undo only takes back one's own changes,
-- that this is fast enough in large files.
+| | `yrs` | `loro` |
+|---|---|---|
+| 199 random sessions of two people, with undo, end with the same text | Yes | Yes |
+| Undo only takes back one's own changes | Yes | Yes |
+| Showing a key of somebody else, in 1 MB / 10 MB of text | 0.2 / 5.7 ms | 0.5 / 11 ms |
+| Sent for a key | About 20 bytes | About 90 bytes |
+| Places in the text | Bytes, as in Rune | Characters in what it reports |
+| Packages that it brings, with itself | 40 | 131 |
+
+`loro` keeps the history in less space and can go back in it, which kod doesn't need: git does that.
+
+What the trial showed for kod:
+
+- `TextEdit::amend_text` puts in changes from others and moves the carets. It sees one changed part, so carets between two changes, and selections that start where somebody types, have to be placed by kod from the changes that the CRDT reports.
+- It adds those changes to the last step of Rune's own undo. So in a shared file, undo and redo have to come from the CRDT, also for the commands of Vim and Helix, which count Rune's steps.
+- Still to try in the window: the scroll position, input methods while others type, and a file in two panes.
 
 A CRDT merges text, not meaning. So an agent names the text that it replaces, and its edit fails if that text is not there any more. Agents could also mark a part that they work on.
 
@@ -55,7 +68,7 @@ Messages are encrypted between the participants. The key is in the part of the l
 ## Steps
 
 1. Agents on the same computer, over MCP. *Done.*
-2. A trial with a CRDT and Rune's text editor, then undo for each participant.
+2. A trial with a CRDT and Rune's text editor. *Done.* Then undo for each participant, first for agents on the same computer.
 3. The part that owns the files, separate from the window.
 4. The server, rooms with invitation links, and carets.
 5. Agents in rooms, and permissions.

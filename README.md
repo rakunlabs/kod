@@ -131,13 +131,15 @@ The changes go to `shortcuts.toml` next to the settings file. There, a command c
 
 ### Images, PDF and Markdown
 
-kod shows images (PNG, JPEG, GIF, WebP, BMP, ICO) and PDF files in a tab. `Ctrl+Shift+V` opens a preview next to a Markdown or SVG file, which follows what you type. The Markdown preview shows images from your disk but doesn't download any from the web.
+kod shows images (PNG, JPEG, GIF, WebP, BMP, ICO) and PDF files in a tab. `Ctrl+Shift+V`, or the button at the right of the tabs, opens a preview of a Markdown or SVG file in a split next to it, which follows what you type. The preview is a tab like any other, so you can drag it to another split. It closes with its file.
+
+Markdown looks as on GitHub, in the colors of your theme: with tables, task lists, alerts such as `> [!NOTE]`, footnotes, emoji such as `:rocket:`, `<details>`, and the HTML that is common in READMEs. Formulas in LaTeX, between `$` or `$$`, and `mermaid` diagrams are drawn too. The preview shows images from your disk and downloads those with `https` addresses, such as badges, with `curl`.
 
 ### Terminal
 
 The terminal opens under the editor, in the open folder. It runs your shell, or PowerShell on Windows. For a folder in WSL, it runs your shell inside WSL.
 
-The terminal is that of [Ghostty](https://ghostty.org): kod uses its library, which is a part of the program. Programs that know the newer keyboard protocol can tell keys such as `Shift+Enter` and `Enter` apart. You can scroll back about 10,000 lines.
+The terminal is that of [Ghostty](https://ghostty.org): kod uses its library, which is a part of the program. Programs that know the newer keyboard protocol can tell keys such as `Shift+Enter` and `Enter` apart. You can scroll back about 10,000 lines. Programs can show images with the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), such as `kitten icat` or `chafa -f kitty`, if they send them in their output and not as files.
 
 The terminal has its own font, size and colors in the settings. Symbols that its font does not have come from OpenMono Nerd, which has those of the [Nerd Fonts](https://www.nerdfonts.com) and comes with kod.
 
@@ -167,6 +169,7 @@ sticky_lines = false
 indent_colors = false
 line_ends = false
 line_author = true
+inlay_hints = false
 run_buttons = false
 merge_versions = false
 temporary_tabs = false
@@ -189,7 +192,7 @@ kod looks for a new version on GitHub when it starts and every six hours. If the
 
 ### CSV
 
-Each column of a CSV or TSV file has its own color. kod finds out whether commas, semicolons, tabs or `|` separate them. The status bar names the column at the cursor, and pointing at a field does too. Rows with another number of columns than the first are marked. `Ctrl+Shift+V` shows the file as a table next to the text, and a click on a row goes to it. `Align CSV Columns` and `Shrink CSV Columns` in the list of commands add and remove spaces. Files over 4 MB are shown as plain text.
+Each column of a CSV or TSV file has its own color. kod finds out whether commas, semicolons, tabs or `|` separate them. The status bar names the column at the cursor, and pointing at a field does too. Rows with another number of columns than the first are marked. `Ctrl+Shift+V` shows the file as a table in a split next to the text, and a click on a row goes to it. `Align CSV Columns` and `Shrink CSV Columns` in the list of commands add and remove spaces. Files over 4 MB are shown as plain text.
 
 ### Find and replace
 
@@ -299,6 +302,8 @@ command = "gopls"
 settings.gopls = { usePlaceholders = true }
 ```
 
+Types and names of parameters that the server knows are shown in the text, but are not a part of it. `inlay_hints` turns them off. They are not shown while lines are wrapped. In Go, `settings.gopls.hints` in `go.toml` chooses which there are.
+
 Renaming changes open files in the editor, where you can undo it, and writes the others to disk.
 
 The status bar shows the server's name. If it is yellow, the server isn't running, and pointing at it shows why. After installing a server, run `Restart Language Servers` from the command list.
@@ -397,4 +402,4 @@ To release, set the version in `Cargo.toml`, commit it with `Cargo.lock`, and pu
 
 [MIT](LICENSE)
 
-The default theme, `Kod`, is the `OpenCode` theme with a lighter dark background. The themes are from [OpenCode](https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode. The icon in `assets/icon` is made by `scripts/icons.sh`. The terminal library is from [Ghostty](https://github.com/ghostty-org/ghostty), MIT License, Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors. The font [OpenMono](https://github.com/anomalyco/openmono) is under the [SIL Open Font License](assets/fonts/OpenMono-OFL.txt).
+The default theme, `Kod`, is the `OpenCode` theme with a lighter dark background. The themes are from [OpenCode](https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode. The icon in `assets/icon` is made by `scripts/icons.sh`. The terminal library is from [Ghostty](https://github.com/ghostty-org/ghostty), MIT License, Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors. The font [OpenMono](https://github.com/anomalyco/openmono) is under the [SIL Open Font License](assets/fonts/OpenMono-OFL.txt). So is [Inter](https://github.com/rsms/inter), under [its own copy](assets/fonts/Inter-OFL.txt).

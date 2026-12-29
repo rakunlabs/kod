@@ -2,6 +2,7 @@
 
 mod changes;
 mod completion;
+pub mod hints;
 mod places;
 mod symbols;
 mod words;
@@ -22,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::app::{App, Doc, DocId, Message, Place};
 
+use self::hints::Hints;
 use changes::Revisions;
 pub use changes::{ALL_ACTIONS, Offers, REFACTORS, SOURCE_ACTIONS};
 pub use completion::{Call, Menu, Stops};
@@ -158,6 +160,9 @@ enum Purpose {
     Tokens {
         revision: u64,
     },
+    Hints {
+        revision: u64,
+    },
     /// Finds the function or type to ask more about.
     Prepare {
         what: What,
@@ -199,6 +204,7 @@ impl Purpose {
             | Link { .. }
             | SameName { .. }
             | Tokens { .. }
+            | Hints { .. }
             | FolderSymbols { .. }
             | Symbols => false,
         }
@@ -443,6 +449,7 @@ impl App {
             Event::Refresh => {
                 for doc in &mut self.docs {
                     doc.words.ask_again();
+                    doc.hints.ask_again();
                 }
             }
             Event::Stopped { reason } => {
@@ -451,6 +458,7 @@ impl App {
                 for doc in &mut self.docs {
                     doc.marks.retain(|mark| mark.origin != Origin::Server(id));
                     doc.words = Words::default();
+                    doc.hints = Hints::default();
                 }
             }
             Event::Diagnostics { path, items } => {
@@ -593,6 +601,9 @@ impl App {
             }
             Purpose::Tokens { revision } => {
                 self.tokens_came(pending.server, pending.doc, revision, &result);
+            }
+            Purpose::Hints { revision } => {
+                self.hints_came(pending.doc, revision, &result, encoding);
             }
             Purpose::Prepare { what, show } => {
                 self.prepared_places(pending.server, pending.doc, (what, show), &result);
@@ -789,6 +800,7 @@ impl Doc {
             mark.range = moved(mark.range.start)..moved(mark.range.end);
         }
         self.words.move_tokens(moved);
+        self.hints.follow(moved);
     }
 }
 

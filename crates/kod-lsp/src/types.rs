@@ -116,6 +116,8 @@ pub struct Capabilities {
     pub incremental: bool,
     /// Where else the name at a place is in the file.
     pub highlights: bool,
+    /// Can add types and names of parameters to the text.
+    pub hints: bool,
     /// Finds symbols in the whole project.
     pub folder_symbols: bool,
     /// The names of the kinds of tokens, by the numbers that the server uses. Empty when it can't
@@ -161,6 +163,7 @@ impl Capabilities {
                 sync.as_u64().or_else(|| sync["change"].as_u64()) == Some(2)
             },
             highlights: has("documentHighlightProvider"),
+            hints: has("inlayHintProvider"),
             folder_symbols: has("workspaceSymbolProvider"),
             token_kinds: {
                 let tokens = &server["semanticTokensProvider"];
@@ -474,6 +477,36 @@ pub fn highlights(result: &Value) -> Vec<Range> {
     let items = result.as_array().into_iter().flatten();
     let ranges = items.filter_map(|item| Range::deserialize(&item["range"]).ok());
     ranges.collect()
+}
+
+/// Reads the answer to a request for inlay hints: where each is in the text, in order, and what it
+/// says.
+pub fn hints(result: &Value, text: &str, encoding: Encoding) -> Vec<(usize, String)> {
+    let mut starts = vec![0];
+    starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
+    let items = result.as_array().into_iter().flatten();
+    let found = items.filter_map(|item| {
+        let position = Position::deserialize(&item["position"]).ok()?;
+        let start = *starts.get(position.line as usize)?;
+        let end = starts.get(position.line as usize + 1);
+        let line = &text[start..end.map_or(text.len(), |end| end - 1)];
+        let line = line.trim_end_matches('\r');
+        let on_line = Position {
+            line: 0,
+            ..position
+        };
+        let label = match &item["label"] {
+            Value::String(label) => label.clone(),
+            parts => {
+                let parts = parts.as_array()?.iter();
+                parts.filter_map(|part| part["value"].as_str()).collect()
+            }
+        };
+        Some((start + on_line.to_byte(line, encoding), label))
+    });
+    let mut found: Vec<_> = found.collect();
+    found.sort_by_key(|(at, _)| *at);
+    found
 }
 
 /// A word in a file, and what it is.

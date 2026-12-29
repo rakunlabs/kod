@@ -348,7 +348,7 @@ fn icon(glyph: &'static Icon, label: String) -> IconButton {
     IconButton::new(glyph)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .label(label)
+        .help(label)
 }
 
 pub fn replace_toggle(open: bool, k: &Kit) -> El {

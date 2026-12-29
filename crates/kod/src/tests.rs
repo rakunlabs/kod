@@ -858,13 +858,128 @@ fn previews_markdown_and_shows_images() {
             ..Mods::CMD
         },
     );
-    assert!(rt.state.docs[0].preview.open, "{:?}", rt.state.notice);
+    assert_eq!(rt.state.docs.len(), 2, "{:?}", rt.state.notice);
     assert!(rt.find("markdown").is_some());
     rt.state.open_file(dir.path().join("a.png"), None);
-    wait(&mut rt, "the image", |app| app.docs.len() == 2);
+    wait(&mut rt, "the image", |app| app.docs.len() == 3);
     let details = rt.state.active_doc().unwrap().viewer.as_ref().unwrap();
     assert_eq!(details.details(), "1200 × 800");
     assert!(rt.find("image").is_some());
+}
+
+#[test]
+fn a_button_beside_the_tabs_shows_the_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let (page, code) = (dir.path().join("a.md"), dir.path().join("a.rs"));
+    fs::write(&page, "# Title\n").unwrap();
+    fs::write(&code, "").unwrap();
+    let mut rt = open(&[&page]);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    let file = rt.state.active.unwrap();
+    click(&mut rt, "preview-toggle-0");
+    rt.settle_all();
+    let preview = rt.state.preview_of(file).unwrap();
+    assert_eq!((preview.name().as_str(), preview.pane), ("Preview a.md", 1));
+    let preview = preview.id;
+    assert!(rt.find("markdown").is_some());
+    assert_eq!(rt.state.active, Some(file));
+    type_text(&mut rt, "x");
+    assert_eq!(rt.state.doc(file).unwrap().edit.text, "x# Title\n");
+
+    // It is a tab like others, so it can go to where the file is.
+    rt.update(|app, tx| app.move_tab(preview, tx));
+    rt.settle_all();
+    assert!(!rt.state.is_split());
+    assert_eq!(rt.state.active, Some(preview));
+    assert!(rt.find("markdown").is_some());
+    click(&mut rt, "preview-toggle-0");
+    assert!(rt.state.preview_of(file).is_none());
+    assert_eq!(rt.state.active, Some(file));
+
+    rt.settle_all();
+    let (x, y) = rt.find("preview-toggle-0").unwrap();
+    assert!(x > 950.0);
+    for _ in 0..2 {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.docs.iter().all(|doc| doc.name() != "Untitled"));
+
+    rt.state.open_file(code, None);
+    wait(&mut rt, "the code", |app| {
+        app.docs.iter().any(|doc| doc.name() == "a.rs")
+    });
+    rt.settle_all();
+    assert!(rt.find("preview-toggle-0").is_none());
+}
+
+#[test]
+fn a_preview_closes_with_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = dir.path().join("a.md");
+    fs::write(&page, "# Title\n").unwrap();
+    let mut rt = open(&[&page]);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    let file = rt.state.active.unwrap();
+    rt.update(|app, tx| app.toggle_preview(tx));
+    assert!(rt.state.is_split());
+    rt.update(|app, tx| app.close(file, tx));
+    wait(&mut rt, "the preview", |app| app.docs.is_empty());
+    assert!(!rt.state.is_split());
+}
+
+#[test]
+fn a_preview_comes_back_with_the_tabs() {
+    let config = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let page = folder.path().join("a.md");
+    fs::write(&page, "# Title\n").unwrap();
+    let mut rt = window(config.path(), &[folder.path(), &page]);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    rt.update(|app, tx| app.toggle_preview(tx));
+    rt.state.end_session();
+    drop(rt);
+    wait_for_end(config.path());
+    let mut rt = window(config.path(), &[folder.path()]);
+    wait(&mut rt, "the tabs", |app| app.docs.len() == 2);
+    assert!(rt.state.is_split());
+    let file = rt.state.active.unwrap();
+    assert_eq!(rt.state.preview_of(file).map(|doc| doc.pane), Some(1));
+}
+
+#[test]
+fn the_preview_draws_formulas_and_diagrams() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = dir.path().join("a.md");
+    let text = "# Top\n\n[go](#down)\n\n> [!NOTE]\n> Read\n\n$$\nx^2\n$$\n\n```mermaid\ngraph TD\nA-->B\n```\n\n<details><summary>More</summary>\n\ninside\n\n</details>\n\n";
+    let text = format!("{text}{}## Down\n", "line\n\n".repeat(80));
+    fs::write(&page, text).unwrap();
+    let mut rt = open(&[&page]);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    rt.update(|app, tx| app.toggle_preview(tx));
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.settle_all();
+    let has = |rt: &Runtime<App>, text: &str| {
+        let mut all = rt.elements().into_iter();
+        all.any(|own| {
+            own.key.as_deref() != Some("input")
+                && own.text.as_deref().is_some_and(|own| own.contains(text))
+        })
+    };
+    assert!(rt.find("alert-title").is_some());
+    assert!(!has(&rt, "graph TD"), "the source of the diagram is shown");
+    assert!(has(&rt, "More") && !has(&rt, "inside"));
+    for _ in 0..500 {
+        rt.frame(1.0 / 60.0);
+        if !has(&rt, "x^2") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!has(&rt, "x^2"), "the source of the formula is shown");
 }
 
 #[test]
@@ -1152,6 +1267,41 @@ fn formats_before_saving() {
     command(&mut rt, 's');
     wait(&mut rt, "the save", |app| !app.docs[0].dirty);
     assert_eq!(fs::read_to_string(&path).unwrap(), "xbad bad\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn hints_make_room_in_the_text() {
+    let content = "a hinted b\nx hinted\nplain b bad\n";
+    let (_dir, _path, mut rt) = open_with_server(content);
+    let style = rt.state.config.style;
+    let place = |rt: &Runtime<App>, byte| rt.state.docs[0].position(byte, style).unwrap();
+    let before = 9.0 * rune::text::advance("0", style);
+    wait(&mut rt, "the hints", |app| {
+        app.docs[0].position(9, style).unwrap()[0] > before
+    });
+    rt.settle_all();
+    assert!(rt.find("hint-8").is_some() && rt.find("hint-19").is_some());
+    let [left, top, ..] = rt.state.docs[0].text_rect().unwrap();
+    // The editor and kod agree about where things are.
+    for byte in [2, 9, 13, 22] {
+        let [x, y] = place(&rt, byte);
+        let at = [left + x + 2.0, top + y + 5.0];
+        assert_eq!(rt.state.docs[0].byte_at(at, style), Some((byte, true)));
+        rt.pointer_down(at[0], at[1]);
+        rt.pointer_up(at[0], at[1]);
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.docs[0].edit.focus, byte);
+    }
+    rt.update(|app, _| app.docs[0].edit.set_caret(0));
+    type_text(&mut rt, "z");
+    assert_eq!(rt.state.docs[0].edit.text, format!("z{content}"));
+    rt.state.config.settings.inlay_hints = false;
+    wait(&mut rt, "no hints", |app| {
+        app.docs[0].position(10, style).unwrap()[0] < before + 20.0
+    });
 }
 
 #[test]

@@ -23,7 +23,7 @@ const ABOUT: &str = "About";
 pub static ICON: Icon = Icon {
     name: "kod-settings",
     view: 16.0,
-    body: r#"<path d="M2 4.5H9M12 4.5H14M9.5 3H11.5V6H9.5ZM2 11.5H4M7 11.5H14M4.5 10H6.5V13H4.5Z" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,
+    body: r#"<path d="M2 4.5H8.5M11.5 4.5H14M8.5 2.5H11.5V6.5H8.5ZM2 11.5H4.5M7.5 11.5H14M4.5 9.5H7.5V13.5H4.5Z" fill="none" stroke="currentColor" stroke-linejoin="miter"/>"#,
 };
 /// What an empty font is called.
 pub const SAME_FONT: &str = "Same as the text";
@@ -156,6 +156,13 @@ pub const ENTRIES: &[Entry] = &[
         group: "Text",
         title: "Line author",
         help: "Show who last changed the line of the cursor, from git.",
+        control: Control::Switch,
+    },
+    Entry {
+        name: "inlay_hints",
+        group: "Text",
+        title: "Inlay hints",
+        help: "Show types and names of parameters in the text, but not while lines are wrapped.",
         control: Control::Switch,
     },
     Entry {

@@ -234,6 +234,7 @@ impl Doc {
         copy!(marks);
         copy!(changes);
         changed |= twin.words.copy_colors(&self.words);
+        changed |= twin.hints.copy(&self.hints);
         changed |= twin.runs.copy(&self.runs);
         changed |= twin.symbols.copy(&self.symbols);
         changed |= twin.conflicts.copy(&self.conflicts);
@@ -487,6 +488,30 @@ impl App {
         let panes = self.panes.layout.panes();
         let at = panes.iter().position(|own| *own == pane).unwrap_or(0);
         panes[(at + 1) % panes.len()]
+    }
+
+    /// Where a tab goes that is to be next to the active one.
+    pub fn pane_beside(&mut self) -> usize {
+        let pane = self.panes.active;
+        if self.is_split() {
+            self.next_pane(pane)
+        } else {
+            self.panes.split(pane, Side::Right)
+        }
+    }
+
+    /// Shows a tab, and stays in the active one if that is in another pane.
+    pub fn show_beside(&mut self, id: DocId, tx: &mut Tx) {
+        let (own, pane) = (self.active, self.panes.active);
+        let Some(to) = self.doc(id).map(|doc| doc.pane) else {
+            return;
+        };
+        self.activate_in(id, to);
+        self.select(id, tx);
+        if let Some(own) = own.filter(|_| to != pane) {
+            self.activate_in(own, pane);
+            self.select(own, tx);
+        }
     }
 
     fn go_to_pane(&mut self, pane: usize, tx: &mut Tx) {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use kod_core::command::Command;
 use kod_core::{files, wsl};
 use rune::{
-    ClipboardContent, Color, DragPayload, El, Icon, Key, KeyEvent, Mods, PayloadHover,
+    ClipboardContent, Color, Cursor, DragPayload, El, Icon, Key, KeyEvent, Mods, PayloadHover,
     PayloadHoverPhase, TrashError, Tx,
 };
 use rune_kit::{FileNode, Kit, TreeRow};
@@ -528,7 +528,8 @@ pub fn row(app: &App, node: &FileNode<()>, row: &TreeRow, item: El, k: &Kit) -> 
     } else {
         node.name.clone()
     };
-    drop_target(item.drag_preview_label(label), folder.to_owned())
+    let item = item.cursor(Cursor::Pointer).drag_preview_label(label);
+    drop_target(item, folder.to_owned())
 }
 
 fn inside(path: &str, folder: &str) -> bool {

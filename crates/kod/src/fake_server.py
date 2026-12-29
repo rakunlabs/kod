@@ -50,6 +50,7 @@ while True:
             "capabilities": {
                 "textDocumentSync": 2,
                 "documentHighlightProvider": True,
+                "inlayHintProvider": True,
                 "workspaceSymbolProvider": True,
                 "documentRangeFormattingProvider": True,
                 "semanticTokensProvider": {"legend": {"tokenTypes": ["keyword", "type"], "tokenModifiers": []}, "full": True},
@@ -156,6 +157,8 @@ while True:
             data += [down, at["character"] - (0 if down else last["character"]), len(m.group()), 1, 0]
             last = at
         result = {"data": data}
+    elif method == "textDocument/inlayHint":
+        result = [{"position": place(m.end()), "label": [{"value": ": Type"}]} for m in re.finditer("hinted", text)]
     elif method == "workspace/symbol":
         uri = "file://" + __import__("os").getcwd() + "/other.fake"
         result = [{"name": params["query"] + "Thing", "kind": 5, "location": {"uri": uri, "range": span(0, 1)}}]

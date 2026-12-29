@@ -1,6 +1,7 @@
 //! The terminals in the panel under the editor.
 
 mod boxes;
+mod images;
 mod pty;
 mod screen;
 
@@ -181,6 +182,7 @@ type DrawnRow = (Vec<Glyph>, bool, Option<usize>, Rc<GridRow>);
 #[derive(Default)]
 struct Picture {
     rows: Vec<DrawnRow>,
+    images: Vec<images::Placed>,
     caret: Option<Caret>,
 }
 
@@ -191,6 +193,8 @@ pub struct Terminal {
     pty: Pty,
     size: Size,
     picture: RefCell<Picture>,
+    /// When a look at the images that move is coming.
+    frame_due: Option<Instant>,
     /// A command to type once the shell is there.
     first: Option<String>,
 }
@@ -449,6 +453,7 @@ impl App {
             pty,
             size,
             picture: RefCell::default(),
+            frame_due: None,
             first,
         });
         Ok(id)
@@ -499,7 +504,23 @@ impl App {
             tx.copy(text);
         }
         let waits = screen.waits();
-        self.look_at_files_soon();
+        let now = Instant::now();
+        let frame = if terminal.frame_due.is_none_or(|due| due <= now) {
+            screen.move_images()
+        } else {
+            None
+        };
+        if let Some(wait) = frame {
+            terminal.frame_due = Some(now + wait);
+        }
+        // Images that move are not something that a command prints.
+        if frame.is_none() {
+            self.look_at_files_soon();
+        }
+        if let Some(wait) = frame {
+            let event = Event::Output;
+            self.spawn_after(wait, move || Message::Terminal { id, event });
+        }
         // The window draws in between.
         let again = if more {
             Some(Duration::from_millis(1))
@@ -704,7 +725,7 @@ fn header(terminals: &Terminals, k: &Kit) -> El {
         let close = IconButton::new(k.glyph.close)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(rune_kit::ControlSize::Mini)
-            .label("Close Terminal")
+            .help("Close Terminal")
             .on_press(move |app: &mut App, tx: &mut Tx| app.close_terminal(id, tx))
             .build(k);
         let title = text(terminal.title.clone())
@@ -733,7 +754,7 @@ fn header(terminals: &Terminals, k: &Kit) -> El {
         IconButton::new(glyph)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(rune_kit::ControlSize::Small)
-            .label(label)
+            .help(label)
             .on_press(move |app: &mut App, tx: &mut Tx| app.run(command, tx))
             .build(k)
             .key(key)
@@ -741,7 +762,7 @@ fn header(terminals: &Terminals, k: &Kit) -> El {
     let hide = IconButton::new(k.glyph.chevron_down)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(rune_kit::ControlSize::Small)
-        .label("Hide Panel")
+        .help("Hide Panel")
         .on_press(|app: &mut App, tx: &mut Tx| app.hide_terminals(tx))
         .build(k)
         .key("terminal-hide");
@@ -803,6 +824,7 @@ fn screen(app: &App, terminal: &Terminal, syntax: &SyntaxTheme, cx: &mut Cx<App>
             .caret
             .filter(|caret| focused && caret.shape == CaretShape::Block);
         picture.caret = drawn.caret;
+        picture.images = drawn.images;
         picture.rows.truncate(drawn.rows.len());
         for (line, row) in drawn.rows.into_iter().enumerate() {
             let under = block.filter(|caret| caret.line == line);
@@ -830,6 +852,15 @@ fn screen(app: &App, terminal: &Terminal, syntax: &SyntaxTheme, cx: &mut Cx<App>
     let rows: Vec<_> = picture.rows.iter().map(|row| Rc::clone(&row.3)).collect();
     let lines = rows.len();
     let place = picture.caret.filter(|caret| caret.line < lines);
+    let scale = terminal.size.scale();
+    let images = picture.images.iter().enumerate();
+    let (over, under): (Vec<_>, Vec<_>) = images.partition(|(_, image)| image.over_text);
+    let draw = |images: Vec<(usize, &images::Placed)>| {
+        let images = images.into_iter();
+        let images = images.map(|(index, image)| image.draw(index, scale, PADDING));
+        images.collect::<Vec<_>>()
+    };
+    let (over, under) = (draw(over), draw(under));
     drop(picture);
 
     let columns = terminal.size.columns as u16;
@@ -891,7 +922,9 @@ fn screen(app: &App, terminal: &Terminal, syntax: &SyntaxTheme, cx: &mut Cx<App>
                 terminal.dragged(drag, tx.mods());
             }
         })
-        .child(body)
+        .children(under)
+        .child(body.key("terminal-text"))
+        .children(over)
         .children(caret)
         .children(composing)
 }

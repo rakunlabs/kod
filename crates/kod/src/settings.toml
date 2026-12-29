@@ -55,6 +55,9 @@
 # Show who last changed the line of the cursor, from git.
 # line_author = false
 
+# Show types and names of parameters in the text, from the language server. Not while lines are wrapped.
+# inlay_hints = true
+
 # Show buttons that run and debug tests and programs next to them.
 # run_buttons = true
 

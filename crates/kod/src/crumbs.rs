@@ -79,12 +79,14 @@ pub fn bar(app: &App, doc: &Doc, k: &Kit) -> Option<El> {
     let mut bar = row().key("crumbs").h_full().gap(6.0).center_y();
     for (index, crumb) in crumbs.into_iter().enumerate() {
         if index > 0 {
-            bar = bar.child(icon(k.glyph.caret_right, 12.0).color(k.c.text_faint));
+            let arrow = icon(k.glyph.caret_right, 12.0).color(k.c.text_faint);
+            bar = bar.child(arrow.key(format!("arrow-{index}")));
         }
         bar = bar.child(crumb.shrink_by(0.0));
     }
     Some(
         col()
+            .key("crumb-bar")
             .w_full()
             .h(HEIGHT)
             .px(12.0)

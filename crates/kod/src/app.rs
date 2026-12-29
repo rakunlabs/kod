@@ -42,6 +42,7 @@ use crate::keys::Shortcuts;
 use crate::lines::Steps;
 use crate::lint::{Linters, Report};
 use crate::long::LongLines;
+use crate::lsp::hints::Hints;
 use crate::lsp::{
     ALL_ACTIONS, Lsp, Mark, REFACTORS, Reference, SOURCE_ACTIONS, ServerId, Show, Stops, Symbols,
     What, Words,
@@ -52,6 +53,7 @@ use crate::panes::{Panes, tabs_key};
 use crate::peek::Peek;
 use crate::picker::{Choice, Picker, PickerKind};
 use crate::places::Places;
+use crate::preview::{self, Preview};
 use crate::rebase::Rebase;
 use crate::rows::Layout;
 use crate::runs::{self, Job, Runnables};
@@ -64,7 +66,7 @@ use crate::tabs::ContextMenu;
 use crate::terminal::{TerminalId, Terminals};
 use crate::trust::Trust;
 use crate::updates::Updates;
-use crate::viewer::{self, Page, Pictures, Preview, Viewer};
+use crate::viewer::{self, Page, Pictures, Viewer};
 
 pub type DocId = u64;
 
@@ -148,6 +150,7 @@ pub struct Doc {
     pub shape: Layout,
     pub symbols: Symbols,
     pub words: Words,
+    pub hints: Hints,
     pub authors: Authors,
     /// The text for which a wait was started, and the last one that stayed the same during it.
     pub rest: (Option<u64>, Option<u64>),
@@ -211,6 +214,7 @@ impl Doc {
             shape: Layout::default(),
             symbols: Symbols::default(),
             words: Words::default(),
+            hints: Hints::default(),
             authors: Authors::default(),
             rest: (None, None),
             runs: Runnables::default(),
@@ -245,7 +249,9 @@ impl Doc {
     pub fn name(&self) -> String {
         match &self.viewer {
             Some(Viewer::Settings) => return "Settings".into(),
-            Some(Viewer::Changes { title, .. }) => return title.clone(),
+            Some(Viewer::Changes { title, .. } | Viewer::Preview { title, .. }) => {
+                return title.clone();
+            }
             Some(Viewer::Graph) => return "Git Graph".into(),
             Some(Viewer::Rebase) => return "Interactive Rebase".into(),
             _ => {}
@@ -601,6 +607,8 @@ pub struct App {
     pub scrolls: Scrolls,
     pub rebase: Option<Rebase>,
     pub pictures: Option<Rc<Pictures>>,
+    /// Tells when formulas in Markdown are drawn.
+    math: rune_kit::math::Client,
     /// Counts folder searches, so that an outdated one can tell and stop.
     pub search_generation: Arc<AtomicU64>,
     pub languages: Registry,
@@ -668,6 +676,7 @@ impl App {
             scrolls: Scrolls::default(),
             rebase: None,
             pictures: None,
+            math: rune_kit::math::Client::default(),
             search_generation: Arc::default(),
             languages,
             language_dir: language_dir.map(Path::to_owned),
@@ -683,6 +692,7 @@ impl App {
 
     pub fn start(&mut self, waker: Waker) {
         self.pictures = Some(Rc::new(Pictures::new(waker.clone())));
+        self.math.set_waker(waker.clone());
         self.waker = Some(waker);
         let paths = std::mem::take(&mut self.startup);
         let mut files = Vec::new();
@@ -877,6 +887,7 @@ impl App {
         self.sync_servers();
         self.sync_symbols();
         self.sync_words();
+        self.sync_hints();
         self.sync_link(tx);
         self.sync_graph(tx);
         self.sync_authors();
@@ -884,6 +895,8 @@ impl App {
         self.sync_terminals();
         self.sync_covered(tx);
         self.sync_tab_drag();
+        changed |= self.sync_previews(tx);
+        changed |= self.math.changed();
         changed |= self.sync_columns();
         changed |= self.sync_typing();
         changed |= self.sync_shown_find();
@@ -897,6 +910,7 @@ impl App {
         changed |= self.for_other_panes(|app| {
             app.sync_symbols();
             app.sync_words();
+            app.sync_hints();
             app.sync_rest();
             let columns = app.sync_columns();
             let runs = app.sync_runs();
@@ -1013,7 +1027,9 @@ impl App {
             CheckUpdates => self.updates.can_check(),
             Update => self.updates.can_update(),
             TrustFolder => self.restricted().is_some(),
-            TogglePreview => self.active_doc().is_some_and(viewer::has_preview),
+            TogglePreview => self
+                .active_doc()
+                .is_some_and(|doc| preview::has_preview(doc) || preview::source(doc).is_some()),
             Rename => self.server_can(|server| server.rename),
             Format => self.can_format(),
             FormatSelection => self.server_can(|server| server.range_formatting),
@@ -1249,7 +1265,7 @@ impl App {
             Command::NewTerminal => self.new_terminal(tx),
             Command::MaximizeTerminal => self.maximize_terminal(tx),
             Command::CloseTerminal => self.close_active_terminal(tx),
-            Command::TogglePreview => self.toggle_preview(),
+            Command::TogglePreview => self.toggle_preview(tx),
             Command::ZoomIn => self.step_zoom(1),
             Command::ZoomOut => self.step_zoom(-1),
             Command::ResetZoom => self.set_zoom(100),

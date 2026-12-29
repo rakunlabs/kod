@@ -92,6 +92,7 @@ pub struct Settings {
     pub indent_colors: bool,
     pub line_ends: bool,
     pub line_author: bool,
+    pub inlay_hints: bool,
     pub run_buttons: bool,
     pub merge_versions: bool,
     pub temporary_tabs: bool,
@@ -122,6 +123,7 @@ impl Default for Settings {
             indent_colors: true,
             line_ends: true,
             line_author: false,
+            inlay_hints: true,
             run_buttons: true,
             merge_versions: true,
             temporary_tabs: true,
@@ -477,7 +479,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 25);
+        assert_eq!(shown.len(), 26);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()

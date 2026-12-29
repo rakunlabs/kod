@@ -222,6 +222,7 @@ fn initialize(launch: &Launch, paths: &Paths) -> Value {
                 "applyEdit": true,
                 "workspaceEdit": { "documentChanges": true },
                 "semanticTokens": { "refreshSupport": true },
+                "inlayHint": { "refreshSupport": true },
                 "symbol": {},
             },
             "textDocument": {
@@ -239,6 +240,7 @@ fn initialize(launch: &Launch, paths: &Paths) -> Value {
                 "formatting": {},
                 "rangeFormatting": {},
                 "documentHighlight": {},
+                "inlayHint": {},
                 "semanticTokens": {
                     "requests": { "full": true },
                     "formats": ["relative"],
@@ -324,7 +326,7 @@ fn receive(
                     on_event(Event::Edit(message["params"]["edit"].clone()));
                     json!({ "result": { "applied": true } })
                 }
-                "workspace/semanticTokens/refresh" => {
+                "workspace/semanticTokens/refresh" | "workspace/inlayHint/refresh" => {
                     on_event(Event::Refresh);
                     json!({ "result": null })
                 }

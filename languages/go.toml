@@ -8,6 +8,7 @@ root = ["go.work", "go.mod"]
 [[lsp]]
 command = "gopls"
 settings.gopls.semanticTokens = true
+settings.gopls.hints = { assignVariableTypes = true, constantValues = true, parameterNames = true, rangeVariableTypes = true }
 
 [debugger]
 command = "dlv"

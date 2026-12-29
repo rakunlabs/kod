@@ -228,16 +228,26 @@ impl App {
             self.lay_out(layout, found.pane);
         }
         let panes = self.panes.layout.panes();
+        let mut previews = Vec::new();
         for mut own in found.tabs {
             if !own.whole || !panes.contains(&own.tab.pane) {
                 own.tab.pane = self.panes.active;
                 own.tab.others.clear();
+                own.tab.preview = None;
             }
+            let preview = own.tab.preview;
             let (is_active, shown) = (own.active, std::mem::take(&mut own.shown));
             let id = self.restore_tab(own, &shown);
             active = active.or(id.filter(|_| is_active));
             if let Some(id) = id {
                 shown.into_iter().for_each(|pane| self.show_in(pane, id));
+                previews.extend(preview.map(|pane| (id, pane)));
+            }
+        }
+        for (id, pane) in previews {
+            if panes.contains(&pane) && self.preview_of(id).is_none() {
+                let preview = self.add_preview(id, pane);
+                self.show_in(pane, preview);
             }
         }
         // The user may have opened something in the meantime.
@@ -404,6 +414,7 @@ impl App {
                 unsaved: None,
                 pane: number(doc.pane),
                 others: others.collect(),
+                preview: self.preview_of(doc.id).map(|own| number(own.pane)),
                 other: None,
             });
             docs.push(doc);

@@ -15,7 +15,7 @@ const MESSAGE: f32 = 170.0;
 static GRIP: Icon = Icon {
     name: "kod-grip",
     view: 16.0,
-    body: r#"<path d="M3 5.5H13M3 8H13M3 10.5H13" fill="none" stroke="currentColor"/>"#,
+    body: r#"<path d="M3 4.5H13M3 7.5H13M3 10.5H13" fill="none" stroke="currentColor"/>"#,
 };
 
 const ACTIONS: [(Action, &str); 5] = [
@@ -280,7 +280,7 @@ fn line_row(at: usize, line: &Line, active: bool, k: &Kit) -> El {
                 Phase::Up => {}
             }
         })
-        .child(rune::icon(&GRIP, 14.0).color(k.c.text_faint));
+        .child(rune::icon(&GRIP, 16.0).color(k.c.text_faint));
     let chosen = ACTIONS
         .iter()
         .position(|(action, _)| *action == line.action);

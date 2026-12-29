@@ -20,11 +20,17 @@ use libghostty_vt::{Error, Terminal, key, mouse, paste};
 use rune::{Key, KeyEvent, Mods};
 
 use super::Size;
+use super::images::{self, Images, Placed};
 
 /// How far one can scroll back.
 const HISTORY: usize = 10_000;
 /// Programs can ask to not show a screen that is half drawn, but not for longer than this.
 pub const HOLD: Duration = Duration::from_millis(150);
+
+/// In milliseconds.
+const SHORTEST_FRAME: u64 = 16;
+/// Stands for a part of an image that a program placed with text.
+const PLACEHOLDER: char = '\u{10EEEE}';
 
 type Result<T> = libghostty_vt::error::Result<T>;
 
@@ -174,6 +180,7 @@ pub struct Row {
 
 pub struct Drawn {
     pub rows: Vec<Row>,
+    pub images: Vec<Placed>,
     pub caret: Option<Caret>,
 }
 
@@ -199,6 +206,9 @@ pub struct Screen {
     keys: key::Encoder<'static>,
     mouse: mouse::Encoder<'static>,
     gesture: Gesture<'static>,
+    images: Images,
+    /// The clock of the images that move.
+    start: Instant,
     theme: Option<Theme>,
     size: Size,
     /// Since when something is not shown because the program asked for that.
@@ -207,11 +217,13 @@ pub struct Screen {
 
 impl Screen {
     pub fn new(size: Size, input: Sender<Vec<u8>>) -> Result<Self> {
+        images::decode_pngs();
         let mut terminal = Terminal::new(size.columns as u16, size.lines as u16)?;
         // The limit in bytes is much lower by default.
         terminal
             .set_scrollback_max_bytes(usize::MAX)?
             .set_scrollback_max_lines(HISTORY)?;
+        terminal.set_kitty_image_storage_limit(Some(images::MOST))?;
         // An emoji of several parts is one character.
         terminal.set_default_mode(Mode::GRAPHEME_CLUSTER, true)?;
         terminal.set_mode(Mode::GRAPHEME_CLUSTER, true)?;
@@ -240,6 +252,8 @@ impl Screen {
             keys: key::Encoder::new()?,
             mouse: mouse::Encoder::new()?,
             gesture: Gesture::new()?,
+            images: Images::new()?,
+            start: Instant::now(),
             theme: None,
             size,
             waits: None,
@@ -257,6 +271,14 @@ impl Screen {
         } else {
             None
         };
+    }
+
+    /// Moves images on that have several frames. Returns when the next one is due.
+    pub fn move_images(&mut self) -> Option<Duration> {
+        let now = self.start.elapsed().as_millis() as u64;
+        let next = self.terminal.kitty_graphics().ok()?.tick_animation(now);
+        let wait = next.ok()??.saturating_sub(now);
+        Some(Duration::from_millis(wait.max(SHORTEST_FRAME)))
     }
 
     fn asked(&mut self) -> Option<&mut Asked> {
@@ -561,15 +583,22 @@ impl Screen {
                         strike: style.strikethrough,
                     };
                 }
-                if own.text.is_control() {
+                if own.text.is_control() || own.text == PLACEHOLDER {
                     own.text = ' ';
+                    own.marks.clear();
                 }
                 line.push(own);
             }
             drawn.push(Row { cells: line, wraps });
         }
+        let graphics = self.terminal.kitty_graphics()?;
+        let images = self.images.placed(&snapshot, &graphics, self.size.pixels)?;
         snapshot.clean()?;
-        Ok(Drawn { rows: drawn, caret })
+        Ok(Drawn {
+            rows: drawn,
+            images,
+            caret,
+        })
     }
 }
 
@@ -740,6 +769,29 @@ mod tests {
         assert_eq!((caret.column, caret.line), (6, 0));
         screen.write(b"\x1b[?25l");
         assert!(screen.draw().unwrap().caret.is_none());
+    }
+
+    #[test]
+    fn shows_images() {
+        let (mut screen, input) = screen();
+        // Programs find out this way whether they can show some.
+        screen.write(b"\x1b_Gi=9,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+        assert_eq!(sent(&input), "\x1b_Gi=9;OK\x1b\\");
+        screen.write(b"\x1b[2;3H\x1b_Ga=T,f=32,s=1,v=1,i=1,c=4,r=2,q=2;/wAA/w==\x1b\\");
+        let images = screen.draw().unwrap().images;
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].rect(), [16.0, 16.0, 32.0, 32.0]);
+        assert!(images[0].over_text);
+        // A red PNG of one pixel, under the text.
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        screen.write(format!("\x1b[H\x1b_Ga=T,f=100,i=2,z=-1;{png}\x1b\\").as_bytes());
+        assert_eq!(sent(&input), "\x1b_Gi=2;OK\x1b\\");
+        let images = screen.draw().unwrap().images;
+        assert_eq!(images.len(), 2);
+        assert!(!images[0].over_text && images[1].over_text);
+        screen.write(b"\x1b_Ga=d\x1b\\");
+        assert!(screen.draw().unwrap().images.is_empty());
+        assert_eq!(screen.move_images(), None);
     }
 
     #[test]

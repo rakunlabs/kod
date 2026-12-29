@@ -13,6 +13,6 @@ pub use sync::change;
 pub use types::{
     Action, Capabilities, Completion, Completions, Diagnostic, Encoding, FileEdit, FoundSymbol,
     Location, Position, Range, Resolved, Severity, Signature, Symbol, TextEdit, Token, actions,
-    completions, found_symbols, hierarchy, highlights, hover_text, locations, resolved, signature,
-    symbols, text_edits, tokens, workspace_edit,
+    completions, found_symbols, hierarchy, highlights, hints, hover_text, locations, resolved,
+    signature, symbols, text_edits, tokens, workspace_edit,
 };

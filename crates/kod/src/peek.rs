@@ -226,7 +226,7 @@ pub fn panel(
     let close = IconButton::new(k.glyph.close)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .label("Close")
+        .help("Close")
         .on_press(|app: &mut App, tx: &mut Tx| app.close_peek(tx))
         .build(k)
         .key("peek-close");

@@ -101,6 +101,7 @@ impl App {
         let Some(doc) = self.doc_mut(id) else { return };
         match purpose {
             Purpose::Tokens { .. } => doc.words.tokens_asked = None,
+            Purpose::Hints { .. } => doc.hints.ask_again(),
             Purpose::SameName { .. } => doc.words.places_asked = None,
             Purpose::Symbols => doc.symbols.ask_again(),
             _ => {}

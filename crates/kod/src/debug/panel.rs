@@ -103,7 +103,7 @@ fn header(app: &App, k: &Kit) -> El {
         IconButton::new(glyph)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .label(label)
+            .help(label)
             .disabled(!app.can_debug(command))
             .on_press(move |app: &mut App, tx: &mut Tx| app.run(command, tx))
             .build(k)
@@ -133,7 +133,7 @@ fn header(app: &App, k: &Kit) -> El {
     let close = IconButton::new(k.glyph.chevron_down)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .label("Hide Panel")
+        .help("Hide Panel")
         .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::ToggleDebugPanel, tx))
         .build(k)
         .key("debug-hide");

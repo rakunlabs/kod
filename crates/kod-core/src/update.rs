@@ -5,11 +5,13 @@
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+
+use crate::web::{curl, run, tool};
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 const PROGRAM: &str = if cfg!(windows) { "kod.exe" } else { "kod" };
@@ -165,49 +167,6 @@ fn replace(dir: &Path, program: &Path, keep_old: bool) -> io::Result<()> {
         fs::rename(dir.join(WSL_COMMAND), command).ok();
     }
     Ok(())
-}
-
-fn curl() -> Command {
-    let mut command = tool("curl");
-    command.args(["--proto", "=https", "--fail", "--silent", "--show-error"]);
-    command.args(["--location", "--connect-timeout", "20"]);
-    command
-}
-
-/// On Windows, `PATH` may lead to another `tar`, which can't read zip files.
-fn tool(name: &str) -> Command {
-    let system = std::env::var_os("SystemRoot").filter(|_| cfg!(windows));
-    Command::new(match system {
-        Some(root) => PathBuf::from(root)
-            .join("System32")
-            .join(name)
-            .with_extension("exe"),
-        None => name.into(),
-    })
-}
-
-/// Returns what a command prints. An error is what it says about it.
-fn run(mut command: Command) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let name = Path::new(command.get_program()).file_stem();
-    let name = name.unwrap_or_default().to_string_lossy().into_owned();
-    let output = command
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("could not run {name}: {e}"))?;
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-    }
-    let errors = String::from_utf8_lossy(&output.stderr);
-    Err(match errors.trim() {
-        "" => format!("{name} failed: {}", output.status),
-        errors => errors.to_owned(),
-    })
 }
 
 #[cfg(test)]

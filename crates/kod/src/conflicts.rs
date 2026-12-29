@@ -325,13 +325,13 @@ pub fn panel(app: &App, doc: &Doc, room: f32, syntax: SyntaxTheme, k: &Kit) -> O
             .child(label("No conflicts are left in this file".into()).px(4.0))
             .child(el().grow(1.0))
             .child(button("Save and Stage", "resolve".into(), k, App::resolve));
-        return Some(col().w_full().child(bar).child(line()));
+        return Some(col().key("conflicts").w_full().child(bar).child(line()));
     }
     let step = |glyph, command: Command| {
         IconButton::new(glyph)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .label(keys::title(command))
+            .help(keys::title(command))
             .on_press(move |app: &mut App, tx: &mut Tx| app.run(command, tx))
             .build(k)
             .key(command.id())
@@ -365,11 +365,19 @@ pub fn panel(app: &App, doc: &Doc, room: f32, syntax: SyntaxTheme, k: &Kit) -> O
     let versions = shown.map(|shown| {
         let height = (room * 0.38).max(120.0);
         col()
+            .key("versions")
             .w_full()
             .child(line())
             .child(list(app, doc.id, shown, height, syntax, k))
     });
-    Some(col().w_full().child(bar).children(versions).child(line()))
+    Some(
+        col()
+            .key("conflicts")
+            .w_full()
+            .child(bar)
+            .children(versions)
+            .child(line().key("conflicts-line")),
+    )
 }
 
 /// Both versions, line by line.

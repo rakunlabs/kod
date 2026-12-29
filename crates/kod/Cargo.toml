@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+emojis = { workspace = true }
 hayro = { workspace = true }
 kod-core = { workspace = true }
 kod-dap = { workspace = true }
@@ -15,6 +16,7 @@ kod-lang = { workspace = true }
 kod-lsp = { workspace = true }
 kod-rpc = { workspace = true }
 portable-pty = { workspace = true }
+pulldown-cmark = { workspace = true }
 rune = { workspace = true }
 rune-kit = { workspace = true }
 serde = { workspace = true }

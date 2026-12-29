@@ -1,6 +1,6 @@
-//! Shows files that are not text, and previews of Markdown and SVG next to their text.
+//! Shows files that are not text.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
@@ -14,16 +14,14 @@ use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
-use rune::{
-    Color, El, Image, ImageCache, Pixels, ScrollPos, ScrollSpec, SurfaceFit, Tx, col, text,
-};
+use rune::{Color, El, Image, ImageCache, ImageError, Pixels, ScrollPos, ScrollSpec, Tx, col};
+use rune_kit::Kit;
 use rune_kit::syntax::SyntaxTheme;
-use rune_kit::{Kit, Markdown, TableState};
 
 use crate::app::{App, Doc, DocId, Message};
-use crate::columns;
 use crate::graph;
 use crate::history;
+use crate::preview;
 use crate::rebase;
 use crate::settings;
 
@@ -36,6 +34,7 @@ const PAGE_GAP: f32 = 16.0;
 const PAGES_AROUND: usize = 2;
 /// How large an SVG in a Markdown file is drawn, in points.
 const SVG_SIZE: f32 = 1024.0;
+const SVG_FONT: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
 
 /// A file that is not text.
 pub enum Viewer {
@@ -55,6 +54,11 @@ pub enum Viewer {
     Graph,
     /// The commits to change. [`crate::rebase::Rebase`] has them.
     Rebase,
+    /// What the text of another tab looks like.
+    Preview {
+        of: DocId,
+        title: String,
+    },
 }
 
 pub struct Pages {
@@ -69,19 +73,13 @@ pub struct Pages {
 /// A page that was drawn: its width, height and pixels.
 pub type Page = (u32, u32, Vec<u8>);
 
-/// What is behind the preview of a text file.
-#[derive(Default)]
-pub struct Preview {
-    pub open: bool,
-    /// Of a file with columns.
-    pub table: TableState,
-    svg: RefCell<Option<(u64, Image)>>,
-}
-
 /// The pictures in Markdown files.
 pub struct Pictures {
     cache: ImageCache,
     files: RefCell<HashMap<PathBuf, Image>>,
+    /// By their addresses.
+    web: RefCell<HashMap<String, Image>>,
+    downloads: Cell<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,27 +102,68 @@ pub fn kind(path: &Path) -> Option<Kind> {
     }
 }
 
-fn is_svg(doc: &Doc) -> bool {
+pub fn is_svg(doc: &Doc) -> bool {
     doc.path
         .as_deref()
         .is_some_and(|path| extension(path) == "svg")
 }
 
-fn is_markdown(doc: &Doc) -> bool {
+pub fn is_markdown(doc: &Doc) -> bool {
     let language = doc.language.as_ref();
     language.is_some_and(|language| language.highlight.as_deref() == Some("markdown"))
 }
 
-pub fn has_preview(doc: &Doc) -> bool {
-    doc.viewer.is_none() && (is_markdown(doc) || is_svg(doc) || doc.columns.is_some())
-}
-
 impl Pictures {
     pub fn new(waker: rune::Waker) -> Self {
+        // SVG files, such as badges, have no text without a font.
+        ImageCache::seed_default_svg_fonts_if_unset(&[SVG_FONT], settings::SANS);
         Self {
             cache: ImageCache::new(waker),
             files: RefCell::default(),
+            web: RefCell::default(),
+            downloads: Cell::default(),
         }
+    }
+
+    pub fn svg(&self, bytes: Vec<u8>) -> Image {
+        self.cache.svg(bytes, SVG_SIZE, 1.0)
+    }
+
+    /// The image that a link in the file `from` names.
+    pub fn get(&self, from: Option<&Path>, link: &str) -> Option<Image> {
+        if link.starts_with("https://") {
+            return Some(self.download(link.to_owned()));
+        }
+        if let Some(link) = link.strip_prefix("//") {
+            return Some(self.download(format!("https://{link}")));
+        }
+        if link.contains("://") || link.starts_with("data:") {
+            return None;
+        }
+        let link = link.split(['#', '?']).next().unwrap_or_default();
+        beside(from?, link).map(|path| self.file(path))
+    }
+
+    /// Lets images that could not be shown be tried again.
+    pub fn forget_failed(&self) {
+        let works = |image: &Image| image.error().is_none();
+        self.files.borrow_mut().retain(|_, image| works(image));
+        self.web.borrow_mut().retain(|_, image| works(image));
+    }
+
+    fn download(&self, url: String) -> Image {
+        let mut web = self.web.borrow_mut();
+        let load = |url: &String| {
+            let (number, url) = (self.downloads.get(), url.clone());
+            self.downloads.set(number + 1);
+            // `web` finds images again, so this only has to be different for each.
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&number.to_le_bytes());
+            self.cache.fetch_keyed(key, move |_| {
+                kod_core::web::get(&url).map(Arc::from).map_err(ImageError)
+            })
+        };
+        web.entry(url).or_insert_with_key(load).clone()
     }
 
     fn file(&self, path: PathBuf) -> Image {
@@ -211,15 +250,8 @@ impl App {
             | Viewer::Settings
             | Viewer::Changes { .. }
             | Viewer::Graph
-            | Viewer::Rebase => None,
-        }
-    }
-
-    pub fn toggle_preview(&mut self) {
-        let doc = self.active.and_then(|id| self.doc_mut(id));
-        match doc.filter(|doc| has_preview(doc)) {
-            Some(doc) => doc.preview.open = !doc.preview.open,
-            None => self.notice = Some("Only Markdown, SVG and CSV files have a preview".into()),
+            | Viewer::Rebase
+            | Viewer::Preview { .. } => None,
         }
     }
 
@@ -240,7 +272,7 @@ impl App {
 }
 
 /// The file that a link in `path` names.
-fn beside(path: &Path, link: &str) -> Option<PathBuf> {
+pub fn beside(path: &Path, link: &str) -> Option<PathBuf> {
     if link.is_empty() {
         return None;
     }
@@ -382,15 +414,27 @@ impl Viewer {
     pub fn details(&self) -> String {
         match self {
             Self::Image { size: [w, h], .. } => format!("{w} × {h}"),
-            Self::Settings | Self::Changes { .. } | Self::Graph | Self::Rebase => String::new(),
+            Self::Settings
+            | Self::Changes { .. }
+            | Self::Graph
+            | Self::Rebase
+            | Self::Preview { .. } => String::new(),
             Self::Pdf(pages) => format!("Page {} of {}", pages.current + 1, pages.sizes.len()),
         }
     }
 }
 
-pub fn view(app: &App, doc: &Doc, viewer: &Viewer, [width, height]: [f32; 2], k: &Kit) -> El {
+pub fn view(
+    app: &App,
+    doc: &Doc,
+    viewer: &Viewer,
+    [width, height]: [f32; 2],
+    theme: &SyntaxTheme,
+    k: &Kit,
+) -> El {
     let id = doc.id;
     match viewer {
+        Viewer::Preview { of, .. } => preview::view(app, doc, *of, [width, height], theme, k),
         Viewer::Settings => settings::page(app, id, height, k),
         Viewer::Graph => graph::view(app, id, [width, height], k),
         Viewer::Rebase => rebase::view(app, id, height, k),
@@ -432,56 +476,11 @@ pub fn view(app: &App, doc: &Doc, viewer: &Viewer, [width, height]: [f32; 2], k:
     }
 }
 
-fn scroll(key: String, height: f32, child: El) -> El {
+pub fn scroll(key: String, height: f32, child: El) -> El {
     let spec = ScrollSpec {
         stick_bottom: false,
     };
     col().key(key).w_full().h(height).scroll(spec).child(child)
-}
-
-/// The preview of a Markdown or SVG file.
-pub fn preview(app: &App, doc: &Doc, height: f32, theme: &SyntaxTheme, k: &Kit) -> El {
-    let id = doc.id;
-    if doc.columns.is_some() {
-        let table = columns::table(app, doc, theme, k);
-        return col().w_full().h(height).child(table);
-    }
-    if is_svg(doc) {
-        let Some(pictures) = &app.pictures else {
-            return col();
-        };
-        let revision = doc.edit.content_revision();
-        let mut drawn = doc.preview.svg.borrow_mut();
-        if drawn.as_ref().is_none_or(|(old, _)| *old != revision) {
-            let bytes = doc.edit.text.clone().into_bytes();
-            *drawn = Some((revision, pictures.cache.svg(bytes, SVG_SIZE, 1.0)));
-        }
-        let picture = drawn.as_ref().map(|(_, image)| {
-            let picture = rune::el().key("svg").w_full().h_full();
-            picture.pixels_fit(image.pixels(), SurfaceFit::Fit)
-        });
-        return col().w_full().h(height).padding(16.0).children(picture);
-    }
-    let mut markdown = Markdown::new(doc.edit.text.clone())
-        .on_link_tx(move |app: &mut App, link, tx| app.open_link(id, link, tx));
-    if let (Some(pictures), Some(path)) = (app.pictures.clone(), doc.path.clone()) {
-        markdown = markdown.images(move |link| {
-            let local = !link.contains("://") && !link.starts_with("data:");
-            let file = beside(&path, link).filter(|_| local)?;
-            Some(pictures.file(file))
-        });
-    }
-    let body = if doc.edit.text.trim().is_empty() {
-        text("Nothing to preview")
-            .font(k.ty.body)
-            .color(k.c.text_faint)
-    } else {
-        markdown.build(k)
-    };
-    let body = col().key("markdown").w_full().px(24.0).py(16.0).child(body);
-    let key = format!("preview-{}", doc.view);
-    let keep = app.scrolls.keep(id, key.clone());
-    k.scroll_bar(scroll(key, height, body).chain_scroll_offset(keep))
 }
 
 #[cfg(test)]

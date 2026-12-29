@@ -144,7 +144,8 @@ impl Doc {
         let y = row as f32 * style.line_height;
         let before = &self.edit.text[range.start..byte.clamp(range.start, range.end)];
         if before.len() <= MAX_WIDTH {
-            return Some([width(before, style), y]);
+            let hints = self.hint_space(range.start..byte, style);
+            return Some([width(before, style) + hints, y]);
         }
         // Measuring it takes too long, so all characters are taken to be as wide as this one.
         let width = rune::text::advance("0", style);

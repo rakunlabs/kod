@@ -52,6 +52,8 @@ pub struct Tab {
     pub pane: usize,
     /// For a file that is in other panes too.
     pub others: Vec<Beside>,
+    /// The pane with its preview.
+    pub preview: Option<usize>,
     /// What `others` was when there were only two sides. Only read.
     #[serde(skip_serializing)]
     pub other: Option<Beside>,
@@ -102,6 +104,7 @@ impl Session {
         fit(&mut self.pane);
         for tab in &mut self.tabs {
             fit(&mut tab.pane);
+            tab.preview.iter_mut().for_each(fit);
             tab.others.iter_mut().for_each(|own| fit(&mut own.pane));
             let mut used = HashSet::from([tab.pane]);
             tab.others.retain(|own| used.insert(own.pane));

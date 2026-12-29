@@ -15,6 +15,7 @@ use crate::app::{App, Doc, editor_key, scroll_key};
 use crate::colors;
 use crate::conflicts;
 use crate::long::{MAX_WIDTH, width};
+use crate::lsp::hints;
 use crate::rows::Rows;
 use crate::runs;
 
@@ -128,7 +129,8 @@ impl Doc {
             let found = text.char_indices().nth(column);
             return Some(found.map_or((end, false), |(at, _)| (range.start + at, true)));
         }
-        let starts = |at: usize| width(&text[..at], style);
+        let hints = |at: usize| self.hint_space(range.start..range.start + at, style);
+        let starts = |at: usize| width(&text[..at], style) + hints(at);
         if starts(text.len()) <= x {
             return Some((end, false));
         }
@@ -195,6 +197,7 @@ pub fn draw(editor: &mut El, app: &App, doc: &Doc, scroll: f32, height: f32, k: 
     if settings.line_author {
         layer = layer.children(author(app, doc, k));
     }
+    hints::draw(editor, app, doc, lines, k);
     let mut buttons = runs::buttons(app, doc, lines, k);
     buttons.extend(conflicts::buttons(app, doc, lines, k));
     if let Some(pane) = find(editor, "code-pane") {
@@ -263,7 +266,9 @@ fn after(app: &App, doc: &Doc, line: usize, label: String, gap: f32, k: &Kit) ->
     if length > MAX_LINE && !doc.shape.wraps.get() {
         return None;
     }
-    let [x, y] = doc.position(range.start + length, app.config.style)?;
+    let end = range.start + length;
+    let [x, y] = doc.position(end, app.config.style)?;
+    let x = x + doc.hint_space(end..end + 1, app.config.style);
     Some(
         text(label)
             .font(doc.style(app.config.style))

@@ -545,7 +545,7 @@ fn details(app: &App, id: DocId, node: &Node, room: [f32; 2], k: &Kit) -> El {
     let close = IconButton::new(k.glyph.close)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .label("Close")
+        .help("Close")
         .on_press(|app: &mut App, _: &mut Tx| app.graph.selected = None)
         .build(k)
         .key("commit-close");
@@ -689,7 +689,7 @@ fn changes(app: &App, id: DocId, node: &Node, k: &Kit) -> El {
         let open = IconButton::new(&scm::OPEN)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .label("Open Changes in a Tab")
+            .help("Open Changes in a Tab")
             .on_press(move |app: &mut App, tx: &mut Tx| app.open_shown(&path, tx))
             .build(&kit)
             .key(format!("commit-open-{at}"));

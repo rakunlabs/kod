@@ -219,9 +219,9 @@ fn cell(doc: &Doc, row: usize, column: &str) -> Option<String> {
     Some(value.chars().take(MAX_CELL_CHARS).collect())
 }
 
-/// The rows after the first one, under the names from that one.
-pub fn table(app: &App, doc: &Doc, theme: &SyntaxTheme, k: &Kit) -> El {
-    let (id, view) = (doc.id, doc.view);
+/// The rows of `doc` after the first one, under the names from that one. `preview` shows them.
+pub fn table(app: &App, preview: &Doc, doc: &Doc, theme: &SyntaxTheme, k: &Kit) -> El {
+    let (id, view) = (doc.id, preview.view);
     let Some(columns) = current(doc).filter(|columns| !columns.rows.is_empty()) else {
         let none = text("Nothing to show as a table").font(k.ty.body);
         return none.color(k.c.text_faint).padding(16.0);
@@ -237,7 +237,7 @@ pub fn table(app: &App, doc: &Doc, theme: &SyntaxTheme, k: &Kit) -> El {
         move |app: &App| app.by_view(view).map(|doc| &doc.preview.table),
         move |app: &mut App| app.by_view_mut(view).map(|doc| &mut doc.preview.table),
         move |app: &App| {
-            let columns = app.by_view(view).and_then(current);
+            let columns = app.doc(id).and_then(current);
             columns.map_or(0, |columns| columns.rows.len().saturating_sub(1))
         },
         |_, row| Cow::Owned((row + 1).to_string()),
@@ -256,7 +256,7 @@ pub fn table(app: &App, doc: &Doc, theme: &SyntaxTheme, k: &Kit) -> El {
     }
     table
         .cell(move |app: &App, row, column| {
-            let shown = app.by_view(view).and_then(|doc| cell(doc, row + 1, column));
+            let shown = app.doc(id).and_then(|doc| cell(doc, row + 1, column));
             let color = match column.parse::<usize>() {
                 Ok(column) => colors[column % colors.len()],
                 Err(_) => faint,
@@ -266,7 +266,7 @@ pub fn table(app: &App, doc: &Doc, theme: &SyntaxTheme, k: &Kit) -> El {
             Cell::el(text(shown).font(font).color(color).truncate()).label(label)
         })
         .on_select(move |app: &mut App, row, tx| {
-            app.activate_view(view);
+            app.activate(id);
             app.go_to_row(id, row, tx);
         })
         .build(app, k)

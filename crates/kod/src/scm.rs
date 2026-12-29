@@ -38,19 +38,20 @@ macro_rules! icons {
     };
 }
 
+// Lines are sharp at 16 points when they run through the middle of pixels.
 icons! {
     FILES, "kod-files", "M5.5 4.5V2.5H10L13.5 6V11.5H10.5M2.5 4.5H7.5L10.5 7.5V13.5H2.5Z";
-    BRANCH, "kod-branch", "M4.5 5.5V10.5M3 2.5H6V5.5H3ZM3 10.5H6V13.5H3ZM10 2.5H13V5.5H10ZM11.5 5.5V8H4.5";
-    GRAPH, "kod-graph", "M4.5 2V14M3 4H6V7H3ZM10 9H13V12H10ZM4.5 7L10 10.5";
-    STAGE, "kod-stage", "M8 3V13M3 8H13";
-    UNSTAGE, "kod-unstage", "M3 8H13";
-    DISCARD, "kod-discard", "M6 3L3 6L6 9M3 6H12.5V12.5H6";
+    BRANCH, "kod-branch", "M4.5 5.5V10.5M2.5 1.5H6.5V5.5H2.5ZM2.5 10.5H6.5V14.5H2.5ZM9.5 1.5H13.5V5.5H9.5ZM11.5 5.5V8.5H4.5";
+    GRAPH, "kod-graph", "M4.5 1V3.5M4.5 7.5V15M2.5 3.5H6.5V7.5H2.5ZM9.5 8.5H13.5V12.5H9.5ZM4.5 10.5H9.5";
+    STAGE, "kod-stage", "M7.5 3V12M3 7.5H12";
+    UNSTAGE, "kod-unstage", "M3 7.5H12";
+    DISCARD, "kod-discard", "M6 2.5L3 5.5L6 8.5M3 5.5H12.5V12.5H6";
     OPEN, "kod-open", "M9.5 13.5H3.5V2.5H9.5L12.5 5.5V8";
-    FETCH, "kod-fetch", "M13 5A5.5 5.5 0 0 0 3 6M3 2.5V6H6.5M3 11A5.5 5.5 0 0 0 13 10M13 13.5V10H9.5";
-    PULL, "kod-pull", "M8 2V12M4 8L8 12L12 8M3 14H13";
-    STASH, "kod-stash", "M2.5 9V13.5H13.5V9M8 2V9.5M5 6.5L8 9.5L11 6.5";
-    UNSTASH, "kod-unstash", "M2.5 9V13.5H13.5V9M8 10V2.5M5 5.5L8 2.5L11 5.5";
-    PUSH, "kod-push", "M8 14V4M4 8L8 4L12 8M3 2H13";
+    FETCH, "kod-fetch", "M13 5.5A6 6 0 0 0 2.5 6.5M2.5 2.5V6.5H6.5M3 10.5A6 6 0 0 0 13.5 9.5M13.5 13.5V9.5H9.5";
+    PULL, "kod-pull", "M7.5 2V11.5M3.5 7.5L7.5 11.5L11.5 7.5M3 13.5H12";
+    STASH, "kod-stash", "M2.5 9V13.5H12.5V9M7.5 2V9.5M4.5 6.5L7.5 9.5L10.5 6.5";
+    UNSTASH, "kod-unstash", "M2.5 9V13.5H12.5V9M7.5 10V2.5M4.5 5.5L7.5 2.5L10.5 5.5";
+    PUSH, "kod-push", "M7.5 14V4.5M3.5 8.5L7.5 4.5L11.5 8.5M3 2.5H12";
 }
 
 /// What the side of the window shows.
@@ -715,7 +716,7 @@ fn small_button(glyph: &'static Icon, label: &str) -> IconButton {
     IconButton::new(glyph)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .label(label)
+        .help(label)
 }
 
 /// The buttons at the top that choose what the side shows.
@@ -827,7 +828,7 @@ pub fn panel(app: &App, k: &Kit) -> El {
         .center_y()
         .hover(k.c.hover)
         .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::SwitchBranch, tx))
-        .child(rune::icon(&BRANCH, 14.0).color(k.c.text_muted))
+        .child(rune::icon(&BRANCH, 16.0).color(k.c.text_muted))
         .child(small(head).color(k.c.text_base).truncate().min_w(0.0))
         .children(count("↓", repo.behind))
         .children(count("↑", repo.ahead));
@@ -1061,8 +1062,9 @@ fn stash_row(stash: &Stash, k: &Kit) -> El {
         .center_y()
         .hover(k.c.hover)
         .hover_group()
+        .cursor(rune::Cursor::Pointer)
         .on_press(move |app: &mut App, _: &mut Tx| app.toggle_stash(own.clone()))
-        .child(rune::icon(&STASH, 14.0).color(k.c.text_muted))
+        .child(rune::icon(&STASH, 16.0).color(k.c.text_muted))
         .child(
             text(stash.title.clone())
                 .font(k.ty.small)
@@ -1089,10 +1091,11 @@ fn stashed_row(stash: &Stash, id: &str, file: &Touched, k: &Kit) -> El {
         .gap(6.0)
         .center_y()
         .hover(k.c.hover)
+        .cursor(rune::Cursor::Pointer)
         .on_press(move |app: &mut App, tx: &mut Tx| {
             app.open_stashed(&own, commit.clone(), &touched, tx);
         })
-        .child(rune::icon(file_icon(name), 14.0))
+        .child(rune::icon(file_icon(name), 16.0))
         .child(
             text(file.path.clone())
                 .font(k.ty.small)
@@ -1175,8 +1178,9 @@ fn file_row(group: Group, entry: &Entry, k: &Kit) -> El {
         .center_y()
         .hover(k.c.hover)
         .hover_group()
+        .cursor(rune::Cursor::Pointer)
         .on_press(move |app: &mut App, tx: &mut Tx| app.open_entry_changes(group, &own, tx))
-        .child(rune::icon(file_icon(name), 14.0))
+        .child(rune::icon(file_icon(name), 16.0))
         .child(
             text(name.to_owned())
                 .font(k.ty.small)

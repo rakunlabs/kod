@@ -492,7 +492,7 @@ pub fn view(app: &App, id: DocId, height: f32, k: &Kit) -> El {
         IconButton::new(glyph)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .label(keys::title(command))
+            .help(keys::title(command))
             .disabled(!app.can_step_change(older))
             .on_press(move |app: &mut App, _: &mut Tx| app.step_change(older))
             .build(k)
@@ -546,7 +546,7 @@ pub fn view(app: &App, id: DocId, height: f32, k: &Kit) -> El {
     let open = IconButton::new(&scm::OPEN)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .label("Open File")
+        .help("Open File")
         .on_press(move |app: &mut App, _: &mut Tx| app.open_file(path.clone(), None))
         .build(k)
         .key("change-open");

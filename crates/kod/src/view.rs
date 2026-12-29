@@ -41,6 +41,7 @@ use crate::modes;
 use crate::panes;
 use crate::peek;
 use crate::picker::{self, Choice, Picker, PickerKind, Source};
+use crate::preview;
 use crate::scm;
 use crate::settings::{self, Appearance};
 use crate::status;
@@ -321,7 +322,7 @@ fn sidebar(app: &App, k: &Kit) -> El {
         IconButton::new(glyph)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .label(command.title())
+            .help(command.title())
             .on_press(move |app: &mut App, tx: &mut Tx| app.run(command, tx))
             .build(k)
             .key(format!("sidebar-{}", command.id()))
@@ -391,6 +392,8 @@ fn tab_bar(app: &App, pane: usize, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El
                 &settings::ICON
             } else if matches!(doc.viewer, Some(Viewer::Graph | Viewer::Rebase)) {
                 &scm::GRAPH
+            } else if preview::source(doc).is_some() {
+                &preview::ICON
             } else {
                 file_icon(&doc.name())
             })
@@ -494,7 +497,52 @@ fn tab_bar(app: &App, pane: usize, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El
         .h(TAB_BAR_HEIGHT)
         .fill(k.c.bg_deep)
         .child(bottom.h(1.0).fill(line).key("tab-line"))
-        .child(strip)
+        .child(
+            row()
+                .key("tab-strip")
+                .h_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(strip),
+        )
+        .children(preview_button(app, pane, k))
+}
+
+/// Shows or hides the preview of the file that the pane shows, if it can have one. A preview has it
+/// too, to go back to the file.
+fn preview_button(app: &App, pane: usize, k: &Kit) -> Option<El> {
+    let doc = app.shown_in(pane)?;
+    let is_preview = preview::source(doc).is_some();
+    if !is_preview && !preview::has_preview(doc) {
+        return None;
+    }
+    let shown = app.preview_of(doc.id).map(|doc| doc.id);
+    let open = is_preview || app.all_shown().any(|doc| Some(doc.id) == shown);
+    let button = IconButton::new(&preview::ICON)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help(keys::title(Command::TogglePreview))
+        .on_press(move |app: &mut App, tx: &mut Tx| {
+            app.activate_pane(pane);
+            app.run(Command::TogglePreview, tx);
+            app.focus_editor(tx);
+        })
+        .build(k)
+        .key(format!("preview-toggle-{pane}"))
+        .checked(open);
+    let button = if open {
+        button.fill(k.c.pressed)
+    } else {
+        button
+    };
+    let place = row()
+        .key("tab-buttons")
+        .h_full()
+        .px(6.0)
+        .center_y()
+        .child(button);
+    // Two quick clicks must not open a new file, as they do beside the tabs.
+    Some(place.on_double_press(|_: &mut App, _: &mut Tx| {}))
 }
 
 fn editor(
@@ -512,7 +560,7 @@ fn editor(
     let [width, height] = cx.layout_size(&area_key).unwrap_or([0.0, 600.0]);
     if let Some(viewer) = &doc.viewer {
         let area = col().key(area_key).w_full().grow(1.0).min_h(0.0);
-        return area.child(viewer::view(app, doc, viewer, [width, height], k));
+        return area.child(viewer::view(app, doc, viewer, [width, height], &syntax, k));
     }
     if active {
         app.modes.height.set(height);
@@ -678,6 +726,7 @@ fn editor(
         hover_card(app, doc, syntax, k, layer);
     }
     let mut code = col()
+        .key("code")
         .h_full()
         .grow(1.0)
         .min_w(0.0)
@@ -705,12 +754,7 @@ fn editor(
         .grow(1.0)
         .min_h(0.0)
         .child(code);
-    if doc.preview.open && viewer::has_preview(doc) {
-        let preview = col().key("preview").h_full().w(width / 2.0);
-        let line = el().w(1.0).h_full().fill(k.c.border_base);
-        area.child(line)
-            .child(preview.child(viewer::preview(app, doc, height, &syntax, k)))
-    } else if app.config.settings.minimap && width >= MINIMAP_FROM {
+    if app.config.settings.minimap && width >= MINIMAP_FROM {
         area.child(minimap::view(app, doc, scroll, height, syntax, k))
     } else {
         area
@@ -1350,7 +1394,7 @@ fn welcome(k: &Kit) -> El {
 fn notice_bar(notice: &str, k: &Kit) -> El {
     let close = IconButton::new(k.glyph.close)
         .variant(IconButtonVariant::GhostMuted)
-        .label("Dismiss")
+        .help("Dismiss")
         .on_press(|app: &mut App| app.notice = None)
         .build(k);
     row()

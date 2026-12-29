@@ -28,6 +28,7 @@ mod panes;
 mod peek;
 mod picker;
 mod places;
+mod preview;
 mod rebase;
 mod rows;
 mod runs;

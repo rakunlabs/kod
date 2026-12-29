@@ -284,7 +284,9 @@ pub fn buttons(app: &App, doc: &Doc, lines: &[usize], k: &Kit) -> Vec<El> {
         let line = found.line;
         let range = doc.line(line);
         let end = doc.edit.text[range.clone()].trim_end().len();
-        let [x, y] = doc.position(range.start + end, style)?;
+        let end = range.start + end;
+        let [x, y] = doc.position(end, style)?;
+        let x = x + doc.hint_space(end..end + 1, style);
         let button = |debug: bool, label: &'static str, glyph| {
             row()
                 .key(format!("{}-{line}", if debug { "debug" } else { "run" }))

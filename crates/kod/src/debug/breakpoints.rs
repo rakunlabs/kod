@@ -411,7 +411,7 @@ fn small_button(glyph: &'static Icon, label: &str) -> IconButton {
     IconButton::new(glyph)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .label(label)
+        .help(label)
 }
 
 fn point_row(path: &Path, file: &File, point: &Breakpoint, name: &str, shown: &str, k: &Kit) -> El {

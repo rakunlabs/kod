@@ -21,7 +21,12 @@ echo "$sum  $temp/ghostty.zip" | sha256sum -c - >/dev/null || {
     echo "kod: the download of Ghostty is damaged" >&2
     exit 1
 }
-unzip -q "$temp/ghostty.zip" -d "$temp"
+if command -v unzip >/dev/null; then
+    unzip -q "$temp/ghostty.zip" -d "$temp"
+else
+    # Git Bash can lack unzip, and its own tar can't read zip files. The one of Windows can.
+    "$SYSTEMROOT/System32/tar.exe" -xf "$temp/ghostty.zip" -C "$temp"
+fi
 # Only the static library, so that nothing can link the DLL.
 rm -f "$temp/$name/lib/ghostty-vt.lib" "$temp/$name/bin/ghostty-vt.dll"
 echo "$sum" >"$temp/$name/sum"

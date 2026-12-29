@@ -6,8 +6,8 @@ use kod_core::wsl;
 use kod_lang::{IndentStyle, Language};
 use kod_lsp::Severity;
 use rune::{
-    Align, CloseResponse, Color, Cx, El, Keybind, LineFill, MultiCaretClick, PointerButton,
-    ScrollSpec, Side, Span, TextDecoration, TextHighlight, TextStyle, Tx, col, el, icon, row, text,
+    Align, CloseResponse, Color, Cx, El, LineFill, MultiCaretClick, PointerButton, ScrollSpec,
+    Side, Span, TextDecoration, TextHighlight, TextStyle, Tx, col, el, icon, row, text,
 };
 use rune_kit::code_editor::IndentStyle as EditorIndent;
 use rune_kit::code_editor::{GutterEvent, GutterLineFill, GutterPhase};
@@ -30,6 +30,7 @@ use crate::find;
 use crate::folds;
 use crate::git;
 use crate::guides;
+use crate::keys;
 use crate::lint;
 use crate::long;
 use crate::lsp::{Origin, Show, What};
@@ -1208,10 +1209,7 @@ fn picker_row(
 }
 
 pub fn shortcut(command: Command) -> String {
-    command
-        .shown_key()
-        .map(|key| Keybind::new(key).label())
-        .unwrap_or_default()
+    keys::label(command)
 }
 
 fn welcome(k: &Kit) -> El {

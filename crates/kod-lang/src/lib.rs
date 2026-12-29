@@ -385,7 +385,13 @@ pub fn with_key(text: &str, key: &str, value: &toml::Value) -> Result<String, St
     let error = |e: toml_edit::TomlError| e.to_string();
     let mut all: toml_edit::DocumentMut = text.parse().map_err(error)?;
     let new: toml_edit::DocumentMut = format!("value = {value}").parse().map_err(error)?;
+    let only_comments = all.is_empty() && !text.trim().is_empty();
     all[key] = new["value"].clone();
+    if only_comments {
+        // It would go above the comments.
+        all.set_trailing("");
+        return Ok(format!("{}\n\n{all}", text.trim_end()));
+    }
     Ok(all.to_string())
 }
 

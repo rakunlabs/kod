@@ -15,6 +15,10 @@ macro_rules! commands {
                 match self { $(Command::$variant => $id,)* }
             }
 
+            pub fn from_id(id: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|command| command.id() == id)
+            }
+
             pub fn title(self) -> &'static str {
                 match self { $(Command::$variant => $title,)* }
             }
@@ -273,6 +277,7 @@ commands! {
     ZoomOut, "view.zoom_out", "Zoom Out", ["mod+-"];
     ResetZoom, "view.reset_zoom", "Reset Zoom", ["mod+0"];
     OpenSettings, "app.settings", "Settings", ["mod+,"];
+    OpenShortcuts, "app.shortcuts", "Keyboard Shortcuts", [];
     About, "app.about", "About kod", [];
     OpenSettingsFile, "app.settings_file", "Open Settings File", [];
     Quit, "app.quit", "Exit", [];

@@ -13,7 +13,7 @@ use crate::app::{App, Doc, DocId};
 use crate::colors;
 use crate::guides::{PAD_X, PAD_Y};
 use crate::history::{NEWER, OLDER};
-use crate::view::shortcut;
+use crate::keys;
 
 /// Larger texts are not shown side by side.
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -324,7 +324,7 @@ pub fn panel(app: &App, doc: &Doc, room: f32, syntax: SyntaxTheme, k: &Kit) -> O
         IconButton::new(glyph)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .label(format!("{} ({})", command.title(), shortcut(command)))
+            .label(keys::title(command))
             .on_press(move |app: &mut App, tx: &mut Tx| app.run(command, tx))
             .build(k)
             .key(command.id())

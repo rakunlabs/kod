@@ -13,9 +13,9 @@ use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl};
 
 use crate::app::{App, DocId, Message};
+use crate::keys;
 use crate::picker::{PickerKind, Source};
 use crate::scm;
-use crate::view::shortcut;
 use crate::viewer::Viewer;
 
 /// Larger files are not compared, and git is not asked who wrote them.
@@ -492,7 +492,7 @@ pub fn view(app: &App, id: DocId, height: f32, k: &Kit) -> El {
         IconButton::new(glyph)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .label(format!("{} ({})", command.title(), shortcut(command)))
+            .label(keys::title(command))
             .disabled(!app.can_step_change(older))
             .on_press(move |app: &mut App, _: &mut Tx| app.step_change(older))
             .build(k)

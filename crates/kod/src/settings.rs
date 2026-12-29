@@ -2,6 +2,7 @@
 
 mod about;
 mod languages;
+mod shortcuts;
 mod window;
 
 use std::collections::HashSet;
@@ -252,6 +253,7 @@ impl App {
     pub fn load_settings(&mut self, dir: PathBuf) {
         self.config.dir = Some(dir);
         self.reload_settings();
+        self.reload_shortcuts();
     }
 
     /// Reads the settings again. Settings with a mistake leave the ones in use alone.

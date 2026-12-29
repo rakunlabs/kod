@@ -16,6 +16,7 @@ mod git;
 mod graph;
 mod guides;
 mod history;
+mod keys;
 mod lines;
 mod lint;
 mod long;

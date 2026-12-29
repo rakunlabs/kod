@@ -11,7 +11,7 @@ use rune_kit::{
 };
 use toml::{Table, Value};
 
-use super::{Settings, about, languages};
+use super::{Settings, about, languages, shortcuts};
 use crate::app::{App, DocId};
 use crate::viewer::Viewer;
 
@@ -239,6 +239,8 @@ pub struct SettingsPage {
     /// What is being typed in the number fields, by the setting's name.
     numbers: HashMap<&'static str, NumberFieldState>,
     section: &'static str,
+    /// The command that waits for its new shortcut.
+    pub recording: Option<Command>,
     pub languages: languages::LanguagesPage,
 }
 
@@ -252,6 +254,7 @@ impl Default for SettingsPage {
                 .map(|entry| (entry.name, NumberFieldState::empty()))
                 .collect(),
             section: ENTRIES[0].group,
+            recording: None,
             languages: languages::LanguagesPage::default(),
         }
     }
@@ -261,6 +264,7 @@ impl Default for SettingsPage {
 fn sections() -> Vec<&'static str> {
     let mut all: Vec<_> = ENTRIES.iter().map(|entry| entry.group).collect();
     all.dedup();
+    all.push(shortcuts::SECTION);
     all.push(languages::SECTION);
     all.push(ABOUT);
     all
@@ -284,7 +288,13 @@ impl App {
         self.show_section(ABOUT);
     }
 
+    pub fn open_shortcuts(&mut self, tx: &mut Tx) {
+        self.open_settings(tx);
+        self.show_section(shortcuts::SECTION);
+    }
+
     fn show_section(&mut self, section: &'static str) {
+        self.settings_page.recording = None;
         self.settings_page.section = section;
         self.settings_page.query = TextEdit::new("");
     }
@@ -376,6 +386,15 @@ pub fn page(app: &App, id: DocId, height: f32, k: &Kit) -> El {
             group = languages::SECTION;
             let title = text(group).font(k.ty.body_medium).color(k.c.text_base);
             list = list.child(title.pt(18.0).pb(4.0).key("group-languages"));
+            list = list.children(found);
+        }
+    }
+    if !query.is_empty() || page.section == shortcuts::SECTION {
+        let found = shortcuts::view(app, &query, k);
+        if !found.is_empty() {
+            group = shortcuts::SECTION;
+            let title = text(group).font(k.ty.body_medium).color(k.c.text_base);
+            list = list.child(title.pt(18.0).pb(4.0).key("group-shortcuts"));
             list = list.children(found);
         }
     }

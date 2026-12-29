@@ -112,6 +112,20 @@ Click the zoom, the indentation or the line endings in the status bar to change 
 
 The tree and the searches leave out what `.gitignore` excludes. Searches ignore case unless `Aa` is on.
 
+### Your own shortcuts
+
+`Keyboard Shortcuts` in the File menu lists all commands. Click a shortcut there and press the new keys. Backspace removes it, and `Reset` puts the default back. If another command had these keys, it loses them, and kod tells you.
+
+The changes go to `shortcuts.toml` next to the settings file. There, a command can also have several shortcuts:
+
+```toml
+"view.toggle_wrap" = "alt+w"
+"file.save" = ["mod+s", "f12"]
+"app.quit" = []
+```
+
+`mod` is `Cmd` on macOS and `Ctrl` elsewhere. Your own shortcuts come before the defaults. Keys that type or move the cursor need `mod`, `ctrl`, `alt` or `super`. In the modes of Vim and Helix, the keys of the mode come first, and most shortcuts stay with the program in a terminal.
+
 ### Images, PDF and Markdown
 
 kod shows images (PNG, JPEG, GIF, WebP, BMP, ICO) and PDF files in a tab. `Ctrl+Shift+V` opens a preview next to a Markdown or SVG file, which follows what you type. The Markdown preview shows images from your disk but doesn't download any from the web.

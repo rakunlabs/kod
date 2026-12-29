@@ -8,7 +8,7 @@ use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
 
 use super::{Kind, MAX_ELEMENTS, Session, State, breakpoints, short_name};
 use crate::app::App;
-use crate::view::shortcut;
+use crate::keys;
 
 const HEADER_HEIGHT: f32 = 30.0;
 const ROW_HEIGHT: f32 = 22.0;
@@ -99,10 +99,7 @@ pub fn panel(app: &App, room: f32, cx: &mut Cx<App>, k: &Kit) -> Option<El> {
 fn header(app: &App, k: &Kit) -> El {
     let session = app.debug.session.as_ref();
     let button = |key: &'static str, glyph, command: Command| {
-        let label = match shortcut(command) {
-            keys if keys.is_empty() => command.title().to_owned(),
-            keys => format!("{} ({keys})", command.title()),
-        };
+        let label = keys::title(command);
         IconButton::new(glyph)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)

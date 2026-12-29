@@ -13,8 +13,8 @@ use rune_kit::{
 };
 
 use crate::app::{App, Doc, DocId, Message, Prompt, START_KEY, editor_key};
+use crate::keys;
 use crate::modes::Search;
-use crate::view::shortcut;
 
 /// The key of what holds the find bar.
 pub const PLACE: &str = "find-place";
@@ -315,10 +315,6 @@ impl App {
     }
 }
 
-fn with_shortcut(command: Command) -> String {
-    format!("{} ({})", command.title(), shortcut(command))
-}
-
 /// The buttons for how to search.
 pub fn option_buttons(options: Options, k: &Kit) -> [El; 3] {
     let button = |label: &'static str, on: bool, command: Command| {
@@ -331,7 +327,7 @@ pub fn option_buttons(options: Options, k: &Kit) -> [El; 3] {
             .key(command.id())
             .role("button")
             .label(command.title())
-            .help(with_shortcut(command))
+            .help(keys::title(command))
             .checked(on)
             .size(24.0, 22.0)
             .center()
@@ -373,7 +369,7 @@ pub fn folder_replace(app: &App, any: bool, k: &Kit) -> El {
         .on_edit(|app: &mut App| &mut app.find.replacement)
         .build(k)
         .key(FOLDER_REPLACE_KEY);
-    let all = icon(&REPLACE_ALL, with_shortcut(Command::ReplaceAll))
+    let all = icon(&REPLACE_ALL, keys::title(Command::ReplaceAll))
         .disabled(!any)
         .on_press(|app: &mut App, _: &mut Tx| app.plan_replace())
         .build(k)
@@ -441,7 +437,7 @@ pub fn bar(app: &App, k: &Kit) -> El {
             .on_press(|app: &mut App, tx: &mut Tx| app.replace_one(tx))
             .build(k)
             .key("replace-one");
-        let all = icon(&REPLACE_ALL, with_shortcut(Command::ReplaceAll))
+        let all = icon(&REPLACE_ALL, keys::title(Command::ReplaceAll))
             .disabled(none)
             .on_press(|app: &mut App, _: &mut Tx| app.replace_all())
             .build(k)

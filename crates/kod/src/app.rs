@@ -20,7 +20,7 @@ use kod_core::workspace::{self, Listing};
 use kod_lang::{Indent, Language, Registry};
 use kod_lsp::{Encoding, Position};
 use rune::{
-    Chord, CloseResponse, FileDialogOptions, Key, KeyEvent, Mods, QuitResponse, TextEdit, Tx, Waker,
+    CloseResponse, FileDialogOptions, Key, KeyEvent, Mods, QuitResponse, TextEdit, Tx, Waker,
 };
 use rune_kit::code_editor::CodeLayoutHandle;
 use rune_kit::diff::FileDiff;
@@ -37,6 +37,7 @@ use crate::git::{Base, Git};
 use crate::graph::Graph;
 use crate::guides::Outline;
 use crate::history::{Authors, Compared, Diffs};
+use crate::keys::Shortcuts;
 use crate::lines::Steps;
 use crate::lint::{Linters, Report};
 use crate::long::LongLines;
@@ -522,7 +523,7 @@ pub struct App {
     pub languages: Registry,
     /// Where the user's own language packs are.
     pub language_dir: Option<PathBuf>,
-    keys: Vec<(Chord, Command)>,
+    pub shortcuts: Shortcuts,
     next_id: DocId,
     /// Quit once every document is saved.
     quitting: bool,
@@ -539,15 +540,6 @@ impl App {
         let errors = language_dir
             .map(|dir| languages.load_dir(dir))
             .unwrap_or_default();
-        let keys = Command::ALL.iter().flat_map(|&command| {
-            command
-                .keys()
-                .iter()
-                .map(move |key| match Chord::parse(key) {
-                    Ok(chord) => (chord, command),
-                    Err(e) => panic!("shortcut {key} of {}: {e:?}", command.id()),
-                })
-        });
         let (sender, messages) = channel();
         Self {
             root: None,
@@ -595,7 +587,7 @@ impl App {
             search_generation: Arc::default(),
             languages,
             language_dir: language_dir.map(Path::to_owned),
-            keys: keys.collect(),
+            shortcuts: Shortcuts::default(),
             next_id: 1,
             quitting: false,
             startup: paths,
@@ -818,16 +810,15 @@ impl App {
     }
 
     pub fn on_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if !self.has_dialog() && self.record_key(event, tx) {
+            return true;
+        }
         if self.prompt.is_some() {
             // This one can come while the user types, and a space would press its button.
             let types = matches!(&event.key, Key::Text(text) if text == " ");
             return types && !tx.text_focused() && self.prompt == Some(Prompt::Trust);
         }
-        let found = self
-            .keys
-            .iter()
-            .find(|(chord, _)| chord.matches_tx(event, tx));
-        let command = found.map(|&(_, command)| command);
+        let command = self.shortcuts.find(event, tx);
         if self.picker.is_some() {
             use Command::{GoToFile, GoToLine, ReplaceInFolder, SearchFolder, ShowCommands};
             let searching = self.is_searching_folder();
@@ -1157,6 +1148,7 @@ impl App {
             Command::ZoomOut => self.step_zoom(-1),
             Command::ResetZoom => self.set_zoom(100),
             Command::OpenSettings => self.open_settings(tx),
+            Command::OpenShortcuts => self.open_shortcuts(tx),
             Command::About => self.open_about(tx),
             Command::OpenSettingsFile => {
                 self.open_settings_file(tx);
@@ -1826,9 +1818,12 @@ impl App {
         self.tell_saved(id);
         self.sync_breakpoints(true);
         self.keep_breakpoints();
-        let path = self.doc(id).and_then(|doc| doc.path.as_ref());
-        if path.is_some() && path == self.config.file().as_ref() {
+        let path = self.doc(id).and_then(|doc| doc.path.clone());
+        if path.is_some() && path == self.config.file() {
             self.reload_settings();
+        }
+        if path.is_some() && path == self.shortcuts_file() {
+            self.reload_shortcuts();
         }
         let folder = self.doc(id).and_then(|doc| doc.path.as_ref()?.parent());
         if folder.is_some() && folder == self.language_dir.as_deref() {
@@ -1865,7 +1860,8 @@ impl App {
 
     fn can_auto_save(&self, doc: &Doc) -> bool {
         // Half a setting would only give errors.
-        doc.dirty && doc.path.is_some() && doc.path != self.config.file()
+        let own = [self.config.file(), self.shortcuts_file()];
+        doc.dirty && doc.path.is_some() && !own.contains(&doc.path)
     }
 
     fn write_again(&mut self, id: DocId) {

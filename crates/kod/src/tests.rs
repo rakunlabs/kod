@@ -2847,6 +2847,18 @@ fn window(config: &Path, paths: &[&Path]) -> Runtime<App> {
     start(app)
 }
 
+/// Waits for the lock of a window that was closed. Programs that other tests start have it for a
+/// moment too.
+fn wait_for_end(config: &Path) {
+    for _ in 0..500 {
+        if !kod_core::session::others(&config.join("sessions")).running {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the window is still open");
+}
+
 /// How many unsaved texts are on disk.
 fn kept_texts(config: &Path) -> usize {
     let files = fs::read_dir(config.join("sessions")).into_iter().flatten();
@@ -2882,6 +2894,7 @@ fn unsaved_text_comes_back_after_a_crash() {
     std::thread::sleep(Duration::from_millis(100));
     // As in a crash, nothing asks or saves.
     drop(rt);
+    wait_for_end(config.path());
     fs::write(&paths[0], "from elsewhere\n").unwrap();
 
     let mut rt = window(config.path(), &[]);
@@ -2926,6 +2939,7 @@ fn closing_a_window_keeps_its_tabs_but_not_what_was_discarded() {
     rt.frame(0.0);
     click(&mut rt, "prompt-discard");
     drop(rt);
+    wait_for_end(config.path());
     assert_eq!(kept_texts(config.path()), 0);
 
     let mut rt = window(config.path(), &[]);
@@ -3381,6 +3395,7 @@ fn what_is_folded_and_wrapped_is_kept() {
     rt.settle_all();
     assert_eq!(rt.request_close(), rune::CloseResponse::Close);
     drop(rt);
+    wait_for_end(config.path());
     // Without the lines that were folded, nothing is.
     for (text, folds) in [(NESTED, &[0][..]), ("a\n", &[])] {
         fs::write(&path, text).unwrap();
@@ -3389,5 +3404,103 @@ fn what_is_folded_and_wrapped_is_kept() {
         rt.settle_all();
         assert_eq!(rt.state.docs[0].folds.lines(), folds);
         assert_eq!(rt.request_close(), rune::CloseResponse::Close);
+        drop(rt);
+        wait_for_end(config.path());
     }
+}
+
+#[test]
+fn changes_shortcuts_in_the_settings() {
+    use kod_core::command::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let (_dir, _path, mut rt) = open_file("a\n");
+    rt.state.load_settings(dir.path().into());
+    let file = dir.path().join("shortcuts.toml");
+    let run = |rt: &mut Runtime<App>, command| {
+        rt.update(|app, tx| app.run(command, tx));
+        rt.settle_all();
+    };
+    let find = |rt: &mut Runtime<App>, id: &str| {
+        run(rt, Command::OpenShortcuts);
+        click(rt, "settings-query");
+        rt.key(KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods::CMD,
+        });
+        type_text(rt, id);
+        rt.settle_all();
+        click(rt, &format!("shortcut-{id}"));
+    };
+    // Letters alone don't end the recording, and the shortcut of another command moves.
+    find(&mut rt, "file.new");
+    press(&mut rt, Key::Text("q".into()), Mods::NONE);
+    assert_eq!(rt.state.settings_page.recording, Some(Command::NewFile));
+    press(&mut rt, Key::Command('s'), Mods::CMD);
+    assert_eq!(rt.state.settings_page.recording, None);
+    assert!(
+        rt.state
+            .notice
+            .take()
+            .is_some_and(|notice| notice.contains("Save"))
+    );
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains("\"file.new\" = \"mod+s\"") && text.starts_with("# "),
+        "{text}"
+    );
+    let count = rt.state.docs.len();
+    command(&mut rt, 's');
+    assert_eq!(rt.state.docs.len(), count + 1);
+    command(&mut rt, 'n');
+    assert_eq!(rt.state.docs.len(), count + 1);
+
+    // Taking it away again leaves the other command its own shortcut.
+    find(&mut rt, "file.new");
+    press(&mut rt, Key::Function(7), Mods::SHIFT);
+    assert_eq!(
+        crate::keys::label(Command::NewFile),
+        rune::Keybind::new("shift+f7").label()
+    );
+    assert_ne!(crate::keys::label(Command::Save), "");
+    find(&mut rt, "file.new");
+    press(&mut rt, Key::Backspace, Mods::NONE);
+    assert_eq!(crate::keys::label(Command::NewFile), "");
+    rt.settle_all();
+    click(&mut rt, "reset-shortcut-file.new");
+    assert_eq!(
+        crate::keys::label(Command::NewFile),
+        rune::Keybind::new("mod+n").label()
+    );
+    assert!(!fs::read_to_string(&file).unwrap().contains("file.new"));
+    find(&mut rt, "file.new");
+    press(&mut rt, Key::Escape, Mods::NONE);
+    assert_eq!(rt.state.notice, None);
+
+    // Two shortcuts that the user has given stay apart.
+    fs::write(&file, "\"file.new\" = [\"f7\", \"alt+n\"]\n").unwrap();
+    rt.state.reload_shortcuts();
+    find(&mut rt, "file.save");
+    press(&mut rt, Key::Function(7), Mods::NONE);
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("\"file.new\" = [\"alt+n\"]"), "{text}");
+    assert!(text.contains("\"file.save\" = \"f7\""), "{text}");
+
+    // Saving the file applies it.
+    rt.update(|app, tx| app.open_shortcuts_file(tx));
+    wait(&mut rt, "the file", |app| {
+        app.active_doc()
+            .is_some_and(|doc| doc.name() == "shortcuts.toml")
+    });
+    let id = rt.state.active.unwrap();
+    rt.update(|app, tx| {
+        app.docs
+            .iter_mut()
+            .find(|doc| doc.id == id)
+            .unwrap()
+            .set_text("\"file.new\" = \"f6\"\n", 0);
+        app.save(id, tx);
+    });
+    wait(&mut rt, "the save", |app| {
+        crate::keys::label(Command::NewFile) == "F6" && !app.doc(id).unwrap().dirty
+    });
 }

@@ -11,7 +11,7 @@ use rune_kit::{
 };
 use toml::{Table, Value};
 
-use super::{Settings, about, languages, shortcuts};
+use super::{Settings, about, agents, languages, shortcuts};
 use crate::app::{App, DocId};
 use crate::viewer::Viewer;
 
@@ -400,6 +400,9 @@ pub fn page(app: &App, id: DocId, height: f32, k: &Kit) -> El {
             list = list.child(title.pt(18.0).pb(4.0).key(format!("group-{group}")));
         }
         list = list.child(setting(entry, page, &used, &defaults, k));
+        if entry.name == "agents" && app.config.settings.agents {
+            list = list.child(agents::view(app, k));
+        }
     }
     if !query.is_empty() || page.section == languages::SECTION {
         let found = languages::view(app, &query, k);

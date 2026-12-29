@@ -4389,3 +4389,20 @@ fn an_agent_asks_language_servers() {
     let problems = ask_agent(&mut rt, "problems", json!({})).unwrap();
     assert_eq!(problems, "No problems\n");
 }
+
+#[test]
+fn the_settings_have_a_prompt_for_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(vec![], None);
+    app.load_settings(dir.path().into());
+    let mut rt = start(app);
+    rt.update(|app, tx| app.open_settings(tx));
+    rt.settle_all();
+    click(&mut rt, "section-Agents");
+    rt.settle_all();
+    assert!(rt.find("agents-copy").is_none());
+    click(&mut rt, "setting-agents");
+    wait(&mut rt, "the setting", |app| app.config.settings.agents);
+    rt.settle_all();
+    assert!(rt.find("agents-copy").is_some());
+}

@@ -1,6 +1,7 @@
 //! The user's settings, from `settings.toml` in kod's configuration folder.
 
 mod about;
+mod agents;
 mod languages;
 mod shortcuts;
 mod window;

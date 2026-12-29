@@ -351,16 +351,13 @@ This replaces the built-in linters of that language. `linter = []` turns them of
 
 kod has no chat. You can connect your own agent instead, such as Claude Code or OpenCode. It then works in the open window: it reads text that you have not saved yet, uses the language servers that already run, and makes its changes in the editor, where you see them and can undo them.
 
-Turn on `Let AI agents in` in the settings (`agents = true`), open the folder in kod, and tell the agent to start `kod mcp` as an [MCP](https://modelcontextprotocol.io) server in that folder. For Claude Code:
+Turn on `Let AI agents in` in the settings (`agents = true`) and open the folder in kod. Under the setting is a prompt: copy it, paste it to your agent, and it connects itself.
+
+To do it yourself, add `kod mcp` as a local [MCP](https://modelcontextprotocol.io) server:
 
 ```sh
-claude mcp add kod -- kod mcp
-```
-
-For OpenCode, in `opencode.json`:
-
-```json
-{ "mcp": { "kod": { "type": "local", "command": ["kod", "mcp"] } } }
+claude mcp add --scope user kod -- kod mcp   # Claude Code
+opencode mcp add kod --global -- kod mcp     # OpenCode
 ```
 
 `kod mcp FOLDER` connects to the window of another folder. Several agents can be connected at once. The status bar shows the one that did something last.

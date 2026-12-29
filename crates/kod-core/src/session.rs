@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::file::{Format, Stamp};
+use crate::layout::{Layout, Side};
 
 /// How many ended sessions to keep. Those with unsaved text don't count.
 const KEPT: usize = 50;
@@ -24,9 +25,11 @@ pub struct Session {
     pub tabs: Vec<Tab>,
     /// An index in `tabs`.
     pub active: Option<usize>,
-    /// The tabs that the left and the right side show, as indices in `tabs`.
-    pub shown: [Option<usize>; 2],
-    /// The side that was used last.
+    /// How the panes are laid out, counted from 0. `None` for a single one.
+    pub layout: Option<Layout>,
+    /// The tabs that the panes show, as indices in `tabs`.
+    pub shown: Vec<Option<usize>>,
+    /// The pane that was used last.
     pub pane: usize,
     /// In milliseconds since 1970.
     pub saved: u64,
@@ -46,16 +49,19 @@ pub struct Tab {
     /// The language chosen in place of the one for the file.
     pub language: Option<String>,
     pub unsaved: Option<Unsaved>,
-    /// The side it is on.
     pub pane: usize,
-    /// Set for a file that is on both sides.
+    /// For a file that is in other panes too.
+    pub others: Vec<Beside>,
+    /// What `others` was when there were only two sides. Only read.
+    #[serde(skip_serializing)]
     pub other: Option<Beside>,
 }
 
-/// The place in a file on the other side.
+/// The place in a file in another pane.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Beside {
+    pub pane: usize,
     pub anchor: usize,
     pub caret: usize,
     pub scroll: [f32; 2],
@@ -74,6 +80,32 @@ pub struct Unsaved {
 impl Session {
     pub fn has_unsaved(&self) -> bool {
         self.tabs.iter().any(|tab| tab.unsaved.is_some())
+    }
+
+    /// Makes one from an older version, or a damaged one, fit for use.
+    fn repair(&mut self) {
+        for tab in &mut self.tabs {
+            if let Some(mut other) = tab.other.take() {
+                other.pane = 1 - tab.pane.min(1);
+                tab.others.push(other);
+            }
+        }
+        let has_right = |tab: &Tab| tab.pane == 1 || tab.others.iter().any(|own| own.pane == 1);
+        if self.layout.is_none() && self.tabs.iter().any(has_right) {
+            let mut layout = Layout::Pane(0);
+            layout.split(0, 1, Side::Right);
+            self.layout = Some(layout);
+        }
+        self.layout.take_if(|layout| !layout.is_valid());
+        let count = self.layout.as_ref().map_or(1, |own| own.panes().len());
+        let fit = |pane: &mut usize| *pane = (*pane).min(count - 1);
+        fit(&mut self.pane);
+        for tab in &mut self.tabs {
+            fit(&mut tab.pane);
+            tab.others.iter_mut().for_each(|own| fit(&mut own.pane));
+            let mut used = HashSet::from([tab.pane]);
+            tab.others.retain(|own| used.insert(own.pane));
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -162,8 +194,10 @@ pub fn others(dir: &Path) -> Others {
         // One that can't be read stays, as its texts may still be of use.
         if let Some(session) = list
             .ok()
-            .and_then(|list| serde_json::from_slice(&list).ok())
+            .and_then(|list| serde_json::from_slice::<Session>(&list).ok())
         {
+            let mut session = session;
+            session.repair();
             others.ended.push(Ended {
                 session,
                 dir: dir.to_owned(),
@@ -373,6 +407,23 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
         next.write(2, Session::default(), vec![], vec![]).unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn reads_sessions_with_two_sides() {
+        let old = r#"{"shown":[0,1],"pane":1,"tabs":[
+            {"pane":1,"other":{"caret":3}},{"pane":1},{"pane":7}]}"#;
+        let mut session: Session = serde_json::from_str(old).unwrap();
+        session.repair();
+        assert_eq!(session.layout.as_ref().unwrap().panes(), [0, 1]);
+        let [other] = &session.tabs[0].others[..] else {
+            panic!()
+        };
+        assert_eq!((other.pane, other.caret), (0, 3));
+        assert_eq!((session.pane, session.tabs[2].pane), (1, 1));
+        let mut single: Session = serde_json::from_str(r#"{"tabs":[{}],"pane":4}"#).unwrap();
+        single.repair();
+        assert_eq!((single.layout, single.pane), (None, 0));
     }
 
     #[test]

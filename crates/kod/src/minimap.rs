@@ -104,7 +104,7 @@ impl Geometry {
 pub fn scrolled(doc: &Doc, cx: &mut Cx<App>) -> f32 {
     let editor = editor_key(doc.view);
     let text = cx.window_layout_in_with(&editor, "body", |rect| rect[1].round());
-    let top = cx.window_layout_with(area_key(doc.pane), |rect| rect[1].round());
+    let top = cx.window_layout_with(&area_key(doc.pane), |rect| rect[1].round());
     match (text, top) {
         (Some(text), Some(top)) => (top - text).max(0.0),
         _ => doc.layout.scroll_offset()[1],

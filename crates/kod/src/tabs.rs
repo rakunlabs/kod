@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use kod_core::command::Command;
+use kod_core::layout::Side;
 use rune::{El, PointerPress, Span, Tx};
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem};
 
@@ -110,7 +111,8 @@ const TAB_MENU: &[Option<Command>] = &[
     Some(Command::CloseAllTabs),
     None,
     Some(Command::KeepTab),
-    Some(Command::OpenBeside),
+    Some(Command::SplitRight),
+    Some(Command::SplitDown),
     Some(Command::MoveTab),
     None,
     Some(Command::CopyPath),
@@ -196,7 +198,7 @@ impl App {
         match command {
             Command::KeepTab => doc.temporary,
             Command::MoveTab => self.can_move_tab(id),
-            Command::OpenBeside => doc.viewer.is_none(),
+            Command::SplitRight | Command::SplitDown => self.can_split(id),
             Command::CopyPath => doc.path.is_some(),
             Command::CopyRelativePath => self.relative_path(id).is_some(),
             _ => !self.tabs_to_close(command, id).is_empty(),
@@ -214,7 +216,8 @@ impl App {
             Command::CloseTab => self.close(id, tx),
             Command::KeepTab => self.keep_tab(id),
             Command::MoveTab => self.move_tab(id, tx),
-            Command::OpenBeside => self.open_beside(id, tx),
+            Command::SplitRight => self.split(id, Side::Right, tx),
+            Command::SplitDown => self.split(id, Side::Down, tx),
             Command::CopyPath => {
                 if let Some(path) = self.doc(id).and_then(|doc| doc.path.as_ref()) {
                     tx.copy(path.display().to_string());

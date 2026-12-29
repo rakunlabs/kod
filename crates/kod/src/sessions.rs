@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use kod_core::file::{self, Format, LoadError, Loaded};
+use kod_core::layout::Layout;
 use kod_core::session::{self, Beside, Ended, Session, Store, Tab, Text};
 use rune::Tx;
 
@@ -35,11 +36,24 @@ pub struct Sessions {
     number: u64,
     /// Whether a write is running or about to.
     busy: bool,
-    /// Files that are opened without going to their tabs, and the side they were on.
-    pub behind: HashMap<PathBuf, usize>,
+    /// Files that are opened in the background, and where they go.
+    pub awaited: HashMap<PathBuf, Awaited>,
+}
+
+/// The place of a tab that is not there yet.
+pub struct Awaited {
+    pane: usize,
+    /// Whether the pane showed it.
+    shown: bool,
+    pub active: bool,
 }
 
 impl Sessions {
+    /// Whether something is still to come in a pane.
+    pub fn waits_for(&self, pane: usize) -> bool {
+        self.awaited.values().any(|own| own.pane == pane)
+    }
+
     pub fn keep_in(&mut self, dir: PathBuf) {
         self.store = Some(Arc::new(Mutex::new(Store::new(dir.clone()))));
         self.dir = Some(dir);
@@ -51,7 +65,8 @@ pub struct Restored {
     continues: Vec<Ended>,
     /// Texts that could not be read.
     errors: Vec<String>,
-    /// The side that was used last.
+    layout: Option<Layout>,
+    /// The pane that was used last.
     pane: usize,
 }
 
@@ -61,8 +76,10 @@ struct RestoredTab {
     loaded: Result<Loaded, LoadError>,
     text: Option<String>,
     active: bool,
-    /// The sides that showed it.
-    shown: [bool; 2],
+    /// Whether the layout is the one it was in.
+    whole: bool,
+    /// The panes that showed it.
+    shown: Vec<usize>,
 }
 
 impl App {
@@ -133,19 +150,21 @@ impl App {
         let mut wanted = Vec::new();
         let root = self.root.clone();
         let mut all = all;
-        let mut pane = 0;
+        let (mut layout, mut pane) = (None, 0);
         for (at, own) in sessions.iter().enumerate() {
             let whole = all && own.session.root == root;
             all &= !whole;
             if whole {
-                pane = own.session.pane;
+                (layout, pane) = (own.session.layout.clone(), own.session.pane);
             }
             for (index, tab) in own.session.tabs.iter().enumerate() {
                 if whole || tab.unsaved.is_some() {
                     let active = select && whole && own.session.active == Some(index);
                     let project = tab.path.as_deref().map(|path| self.find_project(path));
-                    let shown = own.session.shown.map(|at| whole && at == Some(index));
-                    wanted.push((at, tab.clone(), project, active, shown));
+                    let shown = own.session.shown.iter().enumerate();
+                    let shown = shown.filter(|(_, at)| whole && **at == Some(index));
+                    let shown = shown.map(|(pane, _)| pane).collect();
+                    wanted.push((at, tab.clone(), project, active, whole, shown));
                 }
             }
         }
@@ -157,7 +176,7 @@ impl App {
             let mut failed = HashSet::new();
             let mut errors = Vec::new();
             let mut tabs = Vec::new();
-            for (at, tab, project, active, shown) in wanted {
+            for (at, tab, project, active, whole, shown) in wanted {
                 let text = match tab.unsaved.as_ref().map(|own| sessions[at].text(own)) {
                     Some(Ok(text)) => Some(text),
                     Some(Err(e)) => {
@@ -181,6 +200,7 @@ impl App {
                     loaded,
                     text,
                     active,
+                    whole,
                     shown,
                 });
             }
@@ -191,6 +211,7 @@ impl App {
                 tabs,
                 continues: continues.map(|(_, own)| own).collect(),
                 errors,
+                layout,
                 pane,
             })
         });
@@ -203,26 +224,45 @@ impl App {
             self.notice = Some(e);
         }
         let mut active = None;
-        let mut shown = self.shown_tabs();
-        for own in found.tabs {
-            let (is_active, is_shown) = (own.active, own.shown);
-            let id = self.restore_tab(own);
+        if let Some(layout) = found.layout.filter(|_| !self.is_split()) {
+            self.lay_out(layout, found.pane);
+        }
+        let panes = self.panes.layout.panes();
+        for mut own in found.tabs {
+            if !own.whole || !panes.contains(&own.tab.pane) {
+                own.tab.pane = self.panes.active;
+                own.tab.others.clear();
+            }
+            let (is_active, shown) = (own.active, std::mem::take(&mut own.shown));
+            let id = self.restore_tab(own, &shown);
             active = active.or(id.filter(|_| is_active));
-            for (shown, is_shown) in shown.iter_mut().zip(is_shown) {
-                *shown = shown.or(id.filter(|_| is_shown));
+            if let Some(id) = id {
+                shown.into_iter().for_each(|pane| self.show_in(pane, id));
             }
         }
         // The user may have opened something in the meantime.
         if self.active.is_none()
             && let Some(id) = active.or(self.docs.first().map(|doc| doc.id))
         {
-            self.show_tabs(shown, found.pane);
             self.select(id, tx);
         }
         self.settle_panes(0, tx);
     }
 
-    fn restore_tab(&mut self, own: RestoredTab) -> Option<DocId> {
+    /// Puts a file where it was, now that it is there.
+    pub fn put_awaited(&mut self, id: DocId, place: Awaited) {
+        if !self.panes.layout.panes().contains(&place.pane) {
+            return;
+        }
+        if let Some(doc) = self.doc_mut(id) {
+            doc.pane = place.pane;
+        }
+        if place.shown {
+            self.show_in(place.pane, id);
+        }
+    }
+
+    fn restore_tab(&mut self, own: RestoredTab, shown: &[usize]) -> Option<DocId> {
         let RestoredTab {
             tab,
             project,
@@ -238,9 +278,12 @@ impl App {
             && let Some(kind) = viewer::kind(path)
         {
             if open.is_none() && path.exists() {
-                if !active {
-                    self.sessions.behind.insert(path.clone(), tab.pane.min(1));
-                }
+                let place = Awaited {
+                    pane: tab.pane,
+                    shown: shown.contains(&tab.pane),
+                    active,
+                };
+                self.sessions.awaited.insert(path.clone(), place);
                 self.open_viewer(path.clone(), kind);
             }
             return None;
@@ -274,7 +317,8 @@ impl App {
             }
         };
         let is_new = open.is_none();
-        let view = self.take_id();
+        let others = tab.others.into_iter().filter(|_| is_new);
+        let others: Vec<_> = others.map(|own| (self.take_id(), own)).collect();
         if let Some(doc) = self.doc_mut(id) {
             if let (Some(text), Some(unsaved)) = (text, &tab.unsaved) {
                 doc.format = unsaved.format;
@@ -294,17 +338,17 @@ impl App {
             doc.temporary = tab.temporary && !doc.dirty;
             doc.chosen_language = tab.language;
             if is_new {
-                doc.pane = tab.pane.min(1);
+                doc.pane = tab.pane;
             }
-            if let Some(other) = tab.other.filter(|_| is_new) {
-                doc.add_twin(view, 1 - doc.pane);
-                if let Some(twin) = &mut doc.twin {
-                    let byte = |at: usize| twin.edit.text.floor_char_boundary(at);
-                    let (anchor, caret) = (byte(other.anchor), byte(other.caret));
-                    twin.edit.set_selection(anchor, caret);
-                    twin.set_folds(other.folds);
-                    twin.layout.set_scroll_offset(other.scroll);
-                }
+            for (view, other) in others {
+                let twin = doc.add_twin(view, other.pane);
+                let byte = |at: usize| twin.edit.text.floor_char_boundary(at);
+                let (anchor, caret) = (byte(other.anchor), byte(other.caret));
+                twin.show_long_lines();
+                twin.edit.set_selection(anchor, caret);
+                twin.hide_long_lines();
+                twin.set_folds(other.folds);
+                twin.layout.set_scroll_offset(other.scroll);
             }
         }
         self.update_language(id);
@@ -313,12 +357,16 @@ impl App {
 
     /// What is open now, and the documents of the tabs.
     fn session(&self) -> (Session, Vec<&Doc>) {
+        // They are counted from 0 on disk.
+        let panes = self.panes.layout.panes();
+        let number = |pane| panes.iter().position(|own| *own == pane).unwrap_or(0);
         let mut session = Session {
             root: self.root.clone(),
-            pane: self.panes.active,
+            layout: self.is_split().then(|| self.panes.layout.numbered()),
+            shown: vec![None; panes.len()],
+            pane: number(self.panes.active),
             ..Session::default()
         };
-        let shown = self.shown_tabs();
         let only_unsaved = self.sessions.only_files && self.root.is_none();
         let mut docs = Vec::new();
         for doc in &self.docs {
@@ -333,11 +381,18 @@ impl App {
             if self.active == Some(doc.id) {
                 session.active = Some(docs.len());
             }
-            for (side, own) in session.shown.iter_mut().enumerate() {
-                if shown[side] == Some(doc.id) {
+            for (pane, own) in panes.iter().zip(&mut session.shown) {
+                if self.shown_in(*pane).is_some_and(|own| own.id == doc.id) {
                     *own = Some(docs.len());
                 }
             }
+            let others = doc.twins.iter().map(|twin| Beside {
+                pane: number(twin.pane),
+                anchor: twin.edit.anchor,
+                caret: twin.edit.focus,
+                scroll: twin.layout.scroll_offset(),
+                folds: twin.folds.lines().to_vec(),
+            });
             session.tabs.push(Tab {
                 path: doc.path.clone(),
                 anchor: doc.edit.anchor,
@@ -347,13 +402,9 @@ impl App {
                 folds: doc.folds.lines().to_vec(),
                 language: doc.chosen_language.clone(),
                 unsaved: None,
-                pane: doc.pane,
-                other: doc.twin.as_ref().map(|twin| Beside {
-                    anchor: twin.edit.anchor,
-                    caret: twin.edit.focus,
-                    scroll: twin.layout.scroll_offset(),
-                    folds: twin.folds.lines().to_vec(),
-                }),
+                pane: number(doc.pane),
+                others: others.collect(),
+                other: None,
             });
             docs.push(doc);
         }
@@ -438,7 +489,9 @@ impl App {
         let kept = |at: usize| named[at] && !only_files;
         let place = |at: usize| kept(at).then(|| (0..at).filter(|&at| kept(at)).count());
         session.active = session.active.and_then(place);
-        session.shown = session.shown.map(|at| at.and_then(place));
+        for shown in &mut session.shown {
+            *shown = shown.and_then(place);
+        }
         let mut at = 0..;
         session.tabs.retain(|_| at.next().is_some_and(kept));
         self.sessions.number += 1;

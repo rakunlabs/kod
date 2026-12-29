@@ -174,16 +174,16 @@ impl App {
             .docs
             .iter()
             .find(|doc| doc.path.as_ref() == Some(&path));
-        let side = self.sessions.behind.remove(&path);
-        let behind = side.is_some() && self.active.is_some();
+        let place = self.sessions.awaited.remove(&path);
+        let behind = place.as_ref().is_some_and(|own| !own.active) && self.active.is_some();
         match result {
             Err(e) => self.notice = Some(format!("Could not show {}: {e}", path.display())),
             Ok(viewer) => {
                 let shown = open.map(|doc| doc.id);
                 if shown.is_none() {
                     self.add_viewer(id, path, viewer);
-                    if let (Some(side), Some(doc)) = (side, self.doc_mut(id)) {
-                        doc.pane = side;
+                    if let Some(place) = place {
+                        self.put_awaited(id, place);
                     }
                 }
                 if !behind {
@@ -191,6 +191,8 @@ impl App {
                 }
             }
         }
+        // Its pane may have waited for it.
+        self.settle_panes(0, tx);
     }
 
     pub fn page_drawn(&mut self, id: DocId, index: usize, (width, height, rgba): Page) {

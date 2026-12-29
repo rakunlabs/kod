@@ -97,12 +97,12 @@ impl Place {
 
 pub struct Doc {
     pub id: DocId,
-    /// Its editor in the window. A twin has another one.
+    /// Its editor in the window. Each twin has another one.
     pub view: DocId,
-    /// Where it is, 0 for the left side.
+    /// Where it is.
     pub pane: usize,
-    /// The same document on the other side.
-    pub twin: Option<Box<Doc>>,
+    /// The same document in other panes.
+    pub twins: Vec<Doc>,
     /// `None` until a new file is first saved.
     pub path: Option<PathBuf>,
     pub edit: TextEdit,
@@ -179,7 +179,7 @@ impl Doc {
             id,
             view,
             pane,
-            twin: None,
+            twins: Vec::new(),
             language: None,
             chosen_language: None,
             path: None,
@@ -310,7 +310,7 @@ impl Doc {
         self.hide_long_lines();
         self.move_marks(grown);
         self.move_folds();
-        self.update_twin();
+        self.update_twins();
         let caret = self.edit.focus;
         self.stops.take_if(|stops| !stops.typed(grown, caret));
         grown
@@ -866,6 +866,7 @@ impl App {
         self.sync_linters();
         self.sync_terminals();
         self.sync_covered(tx);
+        self.sync_tab_drag();
         changed |= self.sync_columns();
         changed |= self.sync_typing();
         changed |= self.sync_shown_find();
@@ -876,7 +877,7 @@ impl App {
         changed |= self.sync_runs();
         changed |= self.sync_job(tx);
         changed |= self.sync_changes();
-        changed |= self.for_other_pane(|app| {
+        changed |= self.for_other_panes(|app| {
             app.sync_symbols();
             app.sync_words();
             app.sync_rest();
@@ -885,7 +886,7 @@ impl App {
             app.sync_changes() | runs | columns
         });
         for doc in &mut self.docs {
-            changed |= doc.update_twin();
+            changed |= doc.update_twins();
         }
         self.schedule_auto_save();
         self.sync_session();
@@ -1580,7 +1581,7 @@ impl App {
         if !covered || covers {
             return;
         }
-        for doc in [0, 1].into_iter().filter_map(|pane| self.shown_in(pane)) {
+        for doc in self.all_shown() {
             if doc.viewer.is_none() {
                 let [x, y] = doc.layout.scroll_offset();
                 tx.scroll_to_instant(scroll_key(doc.view), x, y);
@@ -1749,7 +1750,7 @@ impl App {
         if !doc.dirty {
             return self.close(id, tx);
         }
-        if doc.twin.is_some() {
+        if !doc.twins.is_empty() {
             self.save(id, tx);
             self.close_twin(id, tx);
             return;

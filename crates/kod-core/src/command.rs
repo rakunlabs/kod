@@ -61,9 +61,15 @@ macro_rules! commands {
                 self.id().starts_with("fold.")
             }
 
-            /// Whether it is about the two editors side by side.
+            /// Whether it is about the panes with editors.
             pub fn is_for_panes(self) -> bool {
                 self.id().starts_with("pane.")
+            }
+
+            /// The pane that it goes to, counted from 0.
+            pub fn pane(self) -> Option<usize> {
+                let number: usize = self.id().strip_prefix("pane.go_")?.parse().ok()?;
+                number.checked_sub(1)
             }
 
             /// Whether it is about running a program in a debugger.
@@ -122,11 +128,20 @@ commands! {
     KeepTab, "tab.keep", "Keep Tab Open", [];
     CopyPath, "file.copy_path", "Copy Path", [];
     CopyRelativePath, "file.copy_relative_path", "Copy Relative Path", [];
-    OpenBeside, "pane.open", "Open to the Side", ["mod+\\"];
-    MoveTab, "pane.move", "Move to the Other Side", [];
-    LeftPane, "pane.left", "Go to the Left Side", ["mod+1"];
-    RightPane, "pane.right", "Go to the Right Side", ["mod+2"];
-    JoinPanes, "pane.join", "Join Both Sides", [];
+    SplitRight, "pane.split_right", "Split Right", ["mod+\\"];
+    SplitDown, "pane.split_down", "Split Down", ["mod+shift+j"];
+    MoveTab, "pane.move", "Move to Next Split", [];
+    NextPane, "pane.next", "Go to Next Split", [];
+    GoToPane1, "pane.go_1", "Go to Split 1", ["mod+1"];
+    GoToPane2, "pane.go_2", "Go to Split 2", ["mod+2"];
+    GoToPane3, "pane.go_3", "Go to Split 3", ["mod+3"];
+    GoToPane4, "pane.go_4", "Go to Split 4", ["mod+4"];
+    GoToPane5, "pane.go_5", "Go to Split 5", ["mod+5"];
+    GoToPane6, "pane.go_6", "Go to Split 6", ["mod+6"];
+    GoToPane7, "pane.go_7", "Go to Split 7", ["mod+7"];
+    GoToPane8, "pane.go_8", "Go to Split 8", ["mod+8"];
+    GoToPane9, "pane.go_9", "Go to Split 9", ["mod+9"];
+    JoinPanes, "pane.join", "Join All Splits", [];
     NextTab, "tab.next", "Next Tab", ["ctrl+tab", "ctrl+pagedown"];
     PreviousTab, "tab.previous", "Previous Tab", ["ctrl+shift+tab", "ctrl+pageup"];
     Undo, "edit.undo", "Undo", [];

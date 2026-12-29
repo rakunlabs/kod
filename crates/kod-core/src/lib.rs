@@ -6,6 +6,7 @@ pub mod csv;
 pub mod file;
 pub mod files;
 pub mod git;
+pub mod layout;
 pub mod lines;
 pub mod lint;
 pub mod modal;

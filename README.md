@@ -48,8 +48,9 @@ The terminal stays free while kod is open. To have a command wait until you clos
 | `Ctrl+S` `Ctrl+Shift+S` | Save, save as |
 | `Ctrl+W` | Close the tab |
 | `Ctrl+Tab` `Ctrl+Shift+Tab` | Next tab, previous tab |
-| `Ctrl+\` | Open the file on the other side too |
-| `Ctrl+1` `Ctrl+2` | Go to the left side, the right side |
+| `Ctrl+\` | Split the editor to the right |
+| `Ctrl+Shift+J` | Split it down |
+| `Ctrl+1` … `Ctrl+9` | Go to that split |
 | `Ctrl+P` | Go to a file by name |
 | `Ctrl+R` `Ctrl+T` | Go to a function, type or the like in the file, in the folder |
 | `Ctrl+Shift+P` `F1` | Show all commands |
@@ -209,11 +210,13 @@ When you close kod, it keeps the tabs of the folder, with their carets and where
 
 Text that is not saved is kept too, about a second after you type it, or up to ten for large files. If kod or the system stops, the text is there again the next time you open the folder. If the file has changed since, kod asks before it saves over it. Text that you choose not to save when you close kod is not kept. These copies are in the `sessions` folder next to the settings file, and only your user can read them.
 
-### Two sides
+### Split editors
 
-`Open to the Side` shows the file in a second editor next to the first one. Each side has its own tabs, and new files open on the side you used last. Drag the line between them to change their widths.
+`Split Right` and `Split Down` show the file in a second editor next to the first one or under it, and each of them can be split again. Every split has its own tabs, and new files open in the one you used last. Drag the line between two of them to change their sizes, or double-click it to make them equal.
 
-A file can be on both sides. What you type on one side is also on the other, and undoing works on either. The cursor, the folds and where it is scrolled to are apart. Closing one of the two tabs loses nothing, so kod doesn't ask. `Move to the Other Side` in the menu of a tab moves it, and `Join Both Sides` in the View menu goes back to one editor. The sides come back with the tabs.
+Drag a tab onto another split to move it there, or to the edge of one to make a new split. `Move to Next Split` in the menu of a tab does it without the mouse. A split closes with its last tab, and `Join All Splits` in the View menu goes back to one editor.
+
+A file can be in several splits. What you type in one is also in the others, and undoing works in each. The cursor, the folds and where it is scrolled to are apart. Closing one of these tabs loses nothing, so kod doesn't ask. The splits come back with the tabs.
 
 ### Around the text
 

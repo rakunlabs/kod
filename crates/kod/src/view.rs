@@ -12,7 +12,7 @@ use rune::{
 };
 use rune_kit::code_editor::IndentStyle as EditorIndent;
 use rune_kit::code_editor::{GutterEvent, GutterLineFill, GutterPhase};
-use rune_kit::shell::{SplitView, TabItem, TabOrientation, TabOverflow, TabStrip};
+use rune_kit::shell::{SplitView, TabItem, TabOrientation, TabOverflow, TabStrip, TearOutSpec};
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, ControlSize, Dialog, FileNode, HoverCard, IconButton,
@@ -53,7 +53,7 @@ pub const TITLE_BAR_HEIGHT: f32 = 36.0;
 /// The buttons that Rune draws on Linux are round. On Windows, its buttons show the layouts that
 /// windows can snap to.
 pub const OWN_WINDOW_BUTTONS: bool = cfg!(not(any(windows, target_os = "macos")));
-const TAB_BAR_HEIGHT: f32 = 32.0;
+pub const TAB_BAR_HEIGHT: f32 = 32.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
 /// The minimap needs an editor at least this wide.
 const MINIMAP_FROM: f32 = 400.0;
@@ -92,12 +92,13 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let room = cx.layout_size("main").map_or(600.0, |size| size[1]);
     main = match app.active_doc() {
         _ if app.terminals.covers_editor() => main,
-        Some(_) if app.is_split() => {
-            let width = cx.layout_size("main").map_or(0.0, |size| size[0]);
-            let sides = [0, 1].map(|side| pane(app, side, room, syntax, cx, &k, &mut layer));
-            main.child(panes::both(app, sides, width, &k))
+        Some(_) => {
+            let area = cx.window_layout("panes").or(cx.window_layout("main"));
+            let area = area.unwrap_or([0.0, 0.0, 0.0, 600.0]);
+            main.child(panes::view(app, area, &k, |index, height| {
+                pane(app, index, height, syntax, cx, &k, &mut layer)
+            }))
         }
-        Some(_) => main.child(pane(app, 0, room, syntax, cx, &k, &mut layer)),
         None => main.child(welcome(&k)),
     };
     main = main.children(debug::panel(app, room, cx, &k));
@@ -147,10 +148,10 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     window
 }
 
-/// The tabs of one side, and what they show.
+/// The tabs of a pane, and what they show. `room` is its height.
 fn pane(
     app: &App,
-    side: usize,
+    index: usize,
     room: f32,
     syntax: SyntaxTheme,
     cx: &mut Cx<App>,
@@ -158,8 +159,8 @@ fn pane(
     layer: &mut Vec<El>,
 ) -> El {
     let pane = col().w_full().h_full().min_h(0.0).grow(1.0);
-    let pane = pane.child(tab_bar(app, side, cx, k, layer));
-    let Some(doc) = app.shown_in(side) else {
+    let pane = pane.child(tab_bar(app, index, cx, k, layer));
+    let Some(doc) = app.shown_in(index) else {
         return pane;
     };
     let conflicts = app.is_main(doc);
@@ -393,6 +394,7 @@ fn tab_bar(app: &App, pane: usize, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El
             })
             .description(if doc.dirty { "Not saved" } else { "" })
             .on_secondary_press(move |app: &mut App, at, _| {
+                app.activate_pane(pane);
                 app.context = Some(ContextMenu::new(at, Target::Tab(id)));
             })
             .marked(
@@ -422,12 +424,32 @@ fn tab_bar(app: &App, pane: usize, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El
     look.c.pressed = k.c.page;
     look.c.layer_02 = Color::TRANSPARENT;
     look.ty.ui_medium.weight = k.ty.small.weight;
-    let strip = TabStrip::new(panes::tabs_key(pane), TabOrientation::Horizontal)
+    let key = panes::tabs_key(pane);
+    let width = cx.layout_size(&key).map(|size| size[0]);
+    let area = cx.window_layout("panes").unwrap_or_default();
+    let beyond = app.panes.beyond == Some(pane);
+    let tear = TearOutSpec {
+        detach_distance: if beyond { 0.0 } else { 14.0 },
+        reattach_distance: if beyond { -1.0 } else { 12.0 },
+        lone: app.is_split(),
+    };
+    let strip = TabStrip::new(key, TabOrientation::Horizontal)
         .tabs(items)
         .active(active.as_deref())
-        .viewport_width(cx.layout_size(panes::tabs_key(pane)).map(|size| size[0]))
-        .drag_state(&app.panes.drags[pane], move |app: &mut App| {
-            &mut app.panes.drags[pane]
+        .viewport_width(width)
+        .drag_state(&app.panes.drag(pane), move |app: &mut App| {
+            app.panes.drag_mut(pane)
+        })
+        .tear_out(Some(tear))
+        .on_tear_move(move |app: &mut App, drag, _| {
+            if let Ok(id) = drag.id.parse() {
+                app.drag_tab(id, pane, area, drag.torn.then_some(drag.window_point));
+            }
+        })
+        .on_tear_out(move |app: &mut App, drag, tx| {
+            if let Ok(id) = drag.id.parse() {
+                app.drop_tab(id, pane, area, drag.window_point, tx);
+            }
         })
         .overflow(TabOverflow::Scroll { fade_width: 16.0 })
         .overflow_chevrons(false)
@@ -485,7 +507,7 @@ fn editor(
     let main = app.is_main(doc);
     let active = app.active_view() == Some(view);
     let area_key = panes::area_key(doc.pane);
-    let [width, height] = cx.layout_size(area_key).unwrap_or([0.0, 600.0]);
+    let [width, height] = cx.layout_size(&area_key).unwrap_or([0.0, 600.0]);
     if let Some(viewer) = &doc.viewer {
         let area = col().key(area_key).w_full().grow(1.0).min_h(0.0);
         return area.child(viewer::view(app, doc, viewer, [width, height], k));

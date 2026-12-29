@@ -52,4 +52,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - if: runner.os == 'Windows'
         run: scripts/get-ghostty
-      - run: cargo test --package kod --locked terminal::
+      - run: "cargo test --package kod --locked terminal::"

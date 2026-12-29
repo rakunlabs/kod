@@ -110,5 +110,5 @@ pub fn view(app: &App, k: &Kit) -> El {
                 .font(k.ty.small)
                 .color(k.c.text_base),
         ))
-        .child(actions)
+        .child(actions.pb(16.0))
 }

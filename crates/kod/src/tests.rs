@@ -4406,3 +4406,14 @@ fn the_settings_have_a_prompt_for_agents() {
     rt.settle_all();
     assert!(rt.find("agents-copy").is_some());
 }
+
+#[test]
+fn the_setting_for_updates_is_on_the_about_page() {
+    let mut rt = start(App::new(vec![], None));
+    rt.update(|app, tx| app.open_about(tx));
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    assert!(rt.find("about-update").is_some());
+    assert!(rt.find("setting-check_updates").is_some());
+    assert!(rt.find("section-Updates").is_none());
+}

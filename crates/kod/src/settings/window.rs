@@ -240,17 +240,17 @@ pub const ENTRIES: &[Entry] = &[
         control: Control::Switch,
     },
     Entry {
-        name: "check_updates",
-        group: "Updates",
-        title: "Look for updates",
-        help: "Look for new versions on GitHub, and show a button in the title bar that installs them.",
-        control: Control::Switch,
-    },
-    Entry {
         name: "agents",
         group: "Agents",
         title: "Let AI agents in",
         help: "Agents that you start can use the open files and the language servers, through \"kod mcp\".",
+        control: Control::Switch,
+    },
+    Entry {
+        name: "check_updates",
+        group: ABOUT,
+        title: "Look for updates",
+        help: "Look for new versions on GitHub, and show a button in the title bar that installs them.",
         control: Control::Switch,
     },
 ];
@@ -283,7 +283,8 @@ impl Default for SettingsPage {
 
 /// The names of the sections, in order.
 fn sections() -> Vec<&'static str> {
-    let mut all: Vec<_> = ENTRIES.iter().map(|entry| entry.group).collect();
+    let groups = ENTRIES.iter().map(|entry| entry.group);
+    let mut all: Vec<_> = groups.filter(|group| *group != ABOUT).collect();
     all.dedup();
     all.push(shortcuts::SECTION);
     all.push(languages::SECTION);
@@ -393,6 +394,11 @@ pub fn page(app: &App, id: DocId, height: f32, k: &Kit) -> El {
             entry.matches(&query)
         }
     };
+    let on_about = query.is_empty() && page.section == ABOUT;
+    if on_about {
+        group = ABOUT;
+        list = list.child(about::view(app, k));
+    }
     for entry in ENTRIES.iter().filter(shown) {
         if entry.group != group {
             group = entry.group;
@@ -422,9 +428,7 @@ pub fn page(app: &App, id: DocId, height: f32, k: &Kit) -> El {
             list = list.children(found);
         }
     }
-    if query.is_empty() && page.section == ABOUT {
-        list = list.child(about::view(app, k));
-    } else if group.is_empty() {
+    if group.is_empty() {
         let none = text("No settings match").font(k.ty.small);
         list = list.child(none.color(k.c.text_faint).pt(18.0));
     }

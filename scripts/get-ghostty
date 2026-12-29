@@ -1,0 +1,29 @@
+#!/bin/sh
+# Downloads Ghostty's terminal library for Windows, which becomes a part of kod.exe. It is what
+# Ghostty itself publishes. For other systems, cargo builds the library with Zig.
+set -eu
+
+version=1.1.0
+sum=60682358c929102311e06f73581359bbf2f14deeb6aa146ceb56d013755a2d7c
+name="ghostty-vt-$version-x86_64-windows-gnu"
+
+cd "$(dirname "$0")/.."
+# .cargo/config.toml names this folder.
+folder=target/ghostty-windows
+[ "$(cat "$folder/sum" 2>/dev/null || true)" != "$sum" ] || exit 0
+
+mkdir -p target
+temp="$(mktemp -d target/ghostty.XXXXXX)"
+trap 'rm -rf "$temp"' EXIT
+curl -fsSL --retry 3 -o "$temp/ghostty.zip" \
+    "https://release.files.ghostty.org/libghostty-vt/$version/$name.zip"
+echo "$sum  $temp/ghostty.zip" | sha256sum -c - >/dev/null || {
+    echo "kod: the download of Ghostty is damaged" >&2
+    exit 1
+}
+unzip -q "$temp/ghostty.zip" -d "$temp"
+# Only the static library, so that nothing can link the DLL.
+rm -f "$temp/$name/lib/ghostty-vt.lib" "$temp/$name/bin/ghostty-vt.dll"
+echo "$sum" >"$temp/$name/sum"
+rm -rf "$folder"
+mv "$temp/$name" "$folder"

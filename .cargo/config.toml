@@ -2,3 +2,9 @@
 # 4099 is a warning for each file of that runtime about its missing debug info.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/ignore:4099"]
+
+[env]
+# From scripts/get-ghostty. Only builds for Windows use it.
+GHOSTTY_DIR = { value = "target/ghostty-windows", relative = true }
+# Terminals are too slow otherwise, also in development builds.
+LIBGHOSTTY_VT_SYS_OPTIMIZE = "ReleaseFast"

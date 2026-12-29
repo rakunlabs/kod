@@ -1,28 +1,21 @@
 //! The terminals in the panel under the editor.
 
 mod boxes;
+mod pty;
+mod screen;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::env;
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
-use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point, Side};
-use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{self, ClipboardType, Term, TermMode, viewport_to_point};
-use alacritty_terminal::tty::{self, Shell};
-use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Rgb};
 use kod_core::command::Command;
-use kod_core::wsl;
+use libghostty_vt::color::Rgb;
+use libghostty_vt::mode::Mode;
+use portable_pty::PtySize;
 use rune::{
     Color, Cx, Drag, El, FontSmoothing, GridRow, Ime, Key, KeyEvent, Mods, Phase, Shape, Span,
     TextDecoration, TextStyle, Tx, WheelEvent, col, el, grid, row, text,
@@ -34,6 +27,10 @@ use crate::app::{App, Message};
 use crate::minimap::bytes;
 use crate::settings::TerminalColors;
 use crate::theme;
+
+pub use self::pty::Event;
+use self::pty::Pty;
+use self::screen::{Caret, CaretShape, Cell as Glyph, Pointer, Screen, Scroll, Theme, report};
 
 pub type TerminalId = u64;
 
@@ -48,43 +45,33 @@ const WHEEL_LINES: f32 = 3.0;
 /// How long a command gets before the files and git are looked at again.
 const COMMAND_TIME: Duration = Duration::from_millis(700);
 
-struct Listener(Box<dyn Fn(Event) + Send>);
-
-impl EventListener for Listener {
-    fn send_event(&self, event: Event) {
-        (self.0)(event);
-    }
-}
+/// How long the window reads output before it draws again.
+const READ_TIME: Duration = Duration::from_millis(6);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Size {
     columns: usize,
     lines: usize,
     cell: [f32; 2],
-}
-
-impl Dimensions for Size {
-    fn total_lines(&self) -> usize {
-        self.lines
-    }
-
-    fn screen_lines(&self) -> usize {
-        self.lines
-    }
-
-    fn columns(&self) -> usize {
-        self.columns
-    }
+    /// The same in pixels.
+    pixels: [u32; 2],
 }
 
 impl Size {
-    fn window(self) -> WindowSize {
-        WindowSize {
-            num_lines: self.lines as u16,
-            num_cols: self.columns as u16,
-            cell_width: self.cell[0].round() as u16,
-            cell_height: self.cell[1].round() as u16,
+    fn window(self) -> PtySize {
+        let (rows, cols) = (self.lines as u16, self.columns as u16);
+        let [width, height] = self.pixels.map(|length| length as u16);
+        PtySize {
+            rows,
+            cols,
+            pixel_width: cols.saturating_mul(width),
+            pixel_height: rows.saturating_mul(height),
         }
+    }
+
+    /// The pixels in a point.
+    fn scale(self) -> f32 {
+        self.pixels[1] as f32 / self.cell[1]
     }
 }
 
@@ -162,181 +149,139 @@ impl Palette {
                 let gray = (index - 232) as u8 * 10 + 8;
                 Color::srgb_u8(gray, gray, gray)
             }
-            _ if index == NamedColor::Background as usize => self.page,
             _ => self.text,
         }
     }
 
-    fn color(&self, color: AnsiColor, changed: &term::color::Colors) -> Color {
-        let index = match color {
-            AnsiColor::Spec(Rgb { r, g, b }) => return Color::srgb_u8(r, g, b),
-            AnsiColor::Indexed(index) => index.into(),
-            AnsiColor::Named(name) => {
-                let dim = NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize;
-                let index = name as usize;
-                if dim.contains(&index) {
-                    index - dim.start()
-                } else {
-                    index
-                }
-            }
-        };
-        match changed[index] {
-            Some(Rgb { r, g, b }) => Color::srgb_u8(r, g, b),
-            None => self.index(index),
+    fn theme(&self, dark: bool) -> Theme {
+        Theme {
+            all: std::array::from_fn(|index| rgb(self.index(index))),
+            text: rgb(self.text),
+            page: rgb(self.page),
+            dark,
         }
     }
 }
 
-/// A cell as it is drawn.
-#[derive(Clone, Debug, PartialEq)]
-struct Glyph {
-    text: char,
-    marks: Vec<char>,
-    color: Color,
-    ground: Option<Color>,
-    flags: Flags,
-    selected: bool,
+fn rgb(color: Color) -> Rgb {
+    let [r, g, b, _] = bytes(color, 1.0);
+    Rgb { r, g, b }
 }
 
-type DrawnRow = (Vec<Glyph>, Rc<GridRow>);
+fn color(Rgb { r, g, b }: Rgb) -> Color {
+    Color::srgb_u8(r, g, b)
+}
+
+/// The caret can hide what is under it, which changes the row.
+type DrawnRow = (Vec<Glyph>, bool, Option<usize>, Rc<GridRow>);
+
+/// What was last drawn.
+#[derive(Default)]
+struct Picture {
+    rows: Vec<DrawnRow>,
+    caret: Option<Caret>,
+}
 
 pub struct Terminal {
     id: TerminalId,
     title: String,
-    term: Arc<FairMutex<Term<Listener>>>,
-    sender: EventLoopSender,
+    screen: RefCell<Screen>,
+    pty: Pty,
     size: Size,
-    rows: RefCell<Vec<DrawnRow>>,
+    picture: RefCell<Picture>,
     /// A command to type once the shell is there.
     first: Option<String>,
 }
 
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        // The thread hangs up on the shell when it ends.
-        self.sender.send(Msg::Shutdown).ok();
-    }
-}
-
 impl Terminal {
-    fn write(&self, bytes: impl Into<Vec<u8>>) {
-        let bytes = bytes.into();
-        if !bytes.is_empty() {
-            self.sender.send(Msg::Input(bytes.into())).ok();
-        }
-    }
-
     /// Sends what the user typed.
     fn input(&self, bytes: impl Into<Vec<u8>>) {
-        let mut term = self.term.lock();
-        term.scroll_display(Scroll::Bottom);
-        term.selection = None;
-        drop(term);
-        self.write(bytes);
+        self.go_to_end();
+        self.pty.write(bytes);
+    }
+
+    fn go_to_end(&self) {
+        let mut screen = self.screen.borrow_mut();
+        screen.scroll(Scroll::Bottom);
+        screen.clear_selection();
     }
 
     fn paste(&self, text: &str) {
-        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        self.input(pasted(text, bracketed));
+        self.go_to_end();
+        self.screen.borrow_mut().paste(text);
+    }
+
+    /// Reads what programs printed. Returns whether there may be more.
+    fn read(&mut self) -> bool {
+        self.pty.listen();
+        let start = Instant::now();
+        let screen = self.screen.get_mut();
+        while let Some(bytes) = self.pty.read() {
+            screen.write(&bytes);
+            if start.elapsed() > READ_TIME {
+                return true;
+            }
+        }
+        false
     }
 
     fn resize(&mut self, size: Size) {
         if self.size != size {
             self.size = size;
-            self.term.lock().resize(size);
-            self.sender.send(Msg::Resize(size.window())).ok();
+            report(self.screen.get_mut().resize(size));
+            self.pty.resize(size.window());
         }
     }
 
-    /// The cell at a position in the terminal, and which half of it.
-    fn cell_at(&self, x: f32, y: f32) -> (Point<usize>, Side) {
-        let [width, height] = self.size.cell;
-        let column = (x / width).max(0.0);
-        let line = ((y / height).max(0.0) as usize).min(self.size.lines - 1);
-        let side = if column.fract() < 0.5 {
-            Side::Left
-        } else {
-            Side::Right
+    /// A position in the panel, in pixels of the text.
+    fn place(&self, x: f32, y: f32) -> [f32; 2] {
+        [x - PADDING, y].map(|at| at * self.size.scale())
+    }
+
+    fn dragged(&self, drag: &Drag, mods: Mods) {
+        let pointer = match drag.phase {
+            Phase::Down => Pointer::Down,
+            Phase::Move => Pointer::Move,
+            Phase::Up => Pointer::Up,
         };
-        let column = (column as usize).min(self.size.columns - 1);
-        (Point::new(line, Column(column)), side)
-    }
-
-    fn report_mouse(&self, button: u8, pressed: bool, at: Point<usize>, mode: TermMode) {
-        let (x, y) = (at.column.0 + 1, at.line + 1);
-        if mode.contains(TermMode::SGR_MOUSE) {
-            let end = if pressed { 'M' } else { 'm' };
-            self.write(format!("\x1b[<{button};{x};{y}{end}"));
-        } else if x.max(y) <= 223 {
-            let button = if pressed { button } else { 3 };
-            let at = [x as u8 + 32, y as u8 + 32];
-            self.write([b"\x1b[M".as_slice(), &[button + 32], &at].concat());
-        }
-    }
-
-    fn dragged(&self, drag: &Drag, shift: bool) {
-        let (at, side) = self.cell_at(drag.x - PADDING, drag.y);
-        let mut term = self.term.lock();
-        let mode = *term.mode();
-        if mode.intersects(TermMode::MOUSE_MODE) && !shift {
-            drop(term);
-            let moves = TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION;
-            match drag.phase {
-                Phase::Down => self.report_mouse(0, true, at, mode),
-                Phase::Move if mode.intersects(moves) => self.report_mouse(32, true, at, mode),
-                Phase::Move => {}
-                Phase::Up => self.report_mouse(0, false, at, mode),
-            }
-            return;
-        }
-        let at = viewport_to_point(term.grid().display_offset(), at);
-        match drag.phase {
-            Phase::Down => {
-                let kind = match drag.clicks {
-                    0 | 1 => SelectionType::Simple,
-                    2 => SelectionType::Semantic,
-                    _ => SelectionType::Lines,
-                };
-                term.selection = Some(Selection::new(kind, at, side));
-            }
-            Phase::Move => {
-                if let Some(selection) = &mut term.selection {
-                    selection.update(at, side);
-                }
-            }
-            Phase::Up => {}
-        }
-    }
-
-    fn scrolled(&self, lines: i32, x: f32, y: f32) {
-        let mut term = self.term.lock();
-        let mode = *term.mode();
-        let count = lines.unsigned_abs() as usize;
-        if mode.intersects(TermMode::MOUSE_MODE) {
-            drop(term);
-            let button = if lines > 0 { 64 } else { 65 };
-            let (at, _) = self.cell_at(x - PADDING, y);
-            for _ in 0..count {
-                self.report_mouse(button, true, at, mode);
-            }
-        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
-            drop(term);
-            let key = if lines > 0 { Key::Up } else { Key::Down };
-            let bytes = encode(&key, Mods::NONE, mode).unwrap_or_default();
-            self.write(bytes.repeat(count));
+        let at = self.place(drag.x, drag.y);
+        let mut screen = self.screen.borrow_mut();
+        if screen.uses_mouse() && !mods.shift {
+            self.pty.write(screen.encode_mouse(pointer, at, mods));
         } else {
-            term.scroll_display(Scroll::Delta(lines));
+            report(screen.select(pointer, at, drag.clicks));
         }
     }
 
-    /// The text on the screen.
+    fn scrolled(&self, lines: i32, wheel: &WheelEvent) {
+        let count = lines.unsigned_abs() as usize;
+        let mut screen = self.screen.borrow_mut();
+        if screen.uses_mouse() {
+            let pointer = if lines > 0 {
+                Pointer::WheelUp
+            } else {
+                Pointer::WheelDown
+            };
+            let at = self.place(wheel.x, wheel.y);
+            let bytes = screen.encode_mouse(pointer, at, wheel.mods);
+            self.pty.write(bytes.repeat(count));
+        } else if screen.wheel_is_keys() {
+            let key = if lines > 0 { Key::Up } else { Key::Down };
+            let event = KeyEvent {
+                key,
+                mods: Mods::NONE,
+            };
+            self.pty
+                .write(screen.encode(&event, None, false).repeat(count));
+        } else {
+            screen.scroll(Scroll::Lines(-(lines as isize)));
+        }
+    }
+
+    /// The text in it.
     #[cfg(all(test, unix))]
     pub fn screen(&self) -> String {
-        let term = self.term.lock();
-        let (first, last) = (Line(0), Line(self.size.lines as i32 - 1));
-        let end = Point::new(last, Column(self.size.columns - 1));
-        term.bounds_to_string(Point::new(first, Column(0)), end)
+        self.screen.borrow().text()
     }
 }
 
@@ -387,16 +332,15 @@ impl Terminals {
 /// `scale` is the number of pixels in a point.
 fn size(area: [f32; 2], style: TextStyle, scale: f32) -> Size {
     // Text is only sharp if every cell starts at a whole pixel.
-    let whole = |length: f32| (length * scale).round().max(1.0) / scale;
-    let cell = [
-        whole(rune::text::advance("0", style)),
-        whole(style.line_height),
-    ];
+    let lengths = [rune::text::advance("0", style), style.line_height];
+    let pixels = lengths.map(|length| (length * scale).round().max(1.0));
+    let cell = pixels.map(|length| length / scale);
     let fit = |space: f32, cell: f32| (space / cell).floor().clamp(1.0, 1000.0) as usize;
     Size {
         columns: fit(area[0] - 2.0 * PADDING, cell[0]).max(2),
         lines: fit(area[1], cell[1]),
         cell,
+        pixels: pixels.map(|length| length as u32),
     }
 }
 
@@ -480,27 +424,24 @@ impl App {
         first: Option<String>,
     ) -> io::Result<TerminalId> {
         let id = self.terminals.next_id;
-        let listener = || {
-            let deliver = self.deliver();
-            let send = move |event| deliver(Message::Terminal { id, event });
-            Listener(Box::new(send))
+        let deliver = Arc::new(Mutex::new(self.deliver()));
+        let tell = move |event| {
+            let deliver = deliver.lock().unwrap_or_else(PoisonError::into_inner);
+            deliver(Message::Terminal { id, event });
         };
         let area = self.terminals.area.unwrap_or([800.0, 240.0]);
         let size = self.terminals.size(area, self.config.terminal);
-        let term = Term::new(term::Config::default(), &size, listener());
-        let term = Arc::new(FairMutex::new(term));
-        let pty = tty::new(&options(folder), size.window(), 0)?;
-        let events = EventLoop::new(Arc::clone(&term), listener(), pty, false, false)?;
-        let sender = events.channel();
-        events.spawn();
+        let pty = Pty::start(folder, size.window(), tell)?;
+        let screen =
+            Screen::new(size, pty.sender()).map_err(|e| io::Error::other(e.to_string()))?;
         self.terminals.next_id += 1;
         self.terminals.all.push(Terminal {
             id,
             title: format!("Terminal {}", id + 1),
-            term,
-            sender,
+            screen: RefCell::new(screen),
+            pty,
             size,
-            rows: RefCell::default(),
+            picture: RefCell::default(),
             first,
         });
         Ok(id)
@@ -526,33 +467,39 @@ impl App {
     }
 
     pub fn on_terminal(&mut self, id: TerminalId, event: Event, tx: &mut Tx) {
-        let palette = self.terminals.palette.get();
         let all = &mut self.terminals.all;
         let Some(terminal) = all.iter_mut().find(|terminal| terminal.id == id) else {
             return;
         };
-        match event {
-            // The shell has printed something, so it reads what is typed.
-            Event::Wakeup => {
-                if let Some(line) = terminal.first.take() {
-                    terminal.write(format!("{line}\r"));
-                }
-            }
-            Event::Exit => self.close_terminal(id, tx),
-            Event::Title(title) if !title.trim().is_empty() => terminal.title = title,
-            Event::Title(_) | Event::ResetTitle => {
-                terminal.title = format!("Terminal {}", id + 1);
-            }
-            Event::PtyWrite(text) => terminal.write(text),
-            Event::ClipboardStore(ClipboardType::Clipboard, text) => tx.copy(text),
-            Event::TextAreaSizeRequest(answer) => terminal.write(answer(terminal.size.window())),
-            Event::ColorRequest(index, answer) => {
-                if let Some(palette) = palette {
-                    let [r, g, b, _] = bytes(palette.index(index), 1.0);
-                    terminal.write(answer(Rgb { r, g, b }));
-                }
-            }
-            _ => {}
+        if matches!(event, Event::Ended) {
+            terminal.pty.ended = true;
+            return self.close_terminal(id, tx);
+        }
+        // The shell has printed something, so it reads what is typed.
+        if let Some(line) = terminal.first.take() {
+            terminal.pty.write(format!("{line}\r"));
+        }
+        let more = terminal.read();
+        let screen = terminal.screen.get_mut();
+        if let Some(title) = screen.new_title() {
+            terminal.title = if title.is_empty() {
+                format!("Terminal {}", id + 1)
+            } else {
+                title
+            };
+        }
+        if let Some(text) = screen.copied() {
+            tx.copy(text);
+        }
+        // The window draws in between.
+        let again = if more {
+            Some(Duration::from_millis(1))
+        } else {
+            screen.waits().then_some(screen::HOLD)
+        };
+        if let Some(delay) = again {
+            let event = Event::Output;
+            self.spawn_after(delay, move || Message::Terminal { id, event });
         }
     }
 
@@ -585,7 +532,7 @@ impl App {
             mods.ctrl && mods.shift && !mods.alt
         };
         if own && event.is_command('c') {
-            if let Some(text) = terminal.term.lock().selection_to_string() {
+            if let Some(text) = terminal.screen.borrow().selected() {
                 tx.copy(text);
             }
             return true;
@@ -610,15 +557,20 @@ impl App {
             }
         }
         if mods.shift && matches!(event.key, Key::PageUp | Key::PageDown) {
-            let up = event.key == Key::PageUp;
-            let scroll = if up { Scroll::PageUp } else { Scroll::PageDown };
-            terminal.term.lock().scroll_display(scroll);
+            let page = terminal.size.lines as isize;
+            let lines = if event.key == Key::PageUp {
+                -page
+            } else {
+                page
+            };
+            terminal.screen.borrow_mut().scroll(Scroll::Lines(lines));
             return true;
         }
-        let mode = *terminal.term.lock().mode();
-        let Some(bytes) = encode(&event.key, mods, mode) else {
+        let (base, repeats) = (tx.key_base(), tx.key_repeat());
+        let bytes = terminal.screen.borrow_mut().encode(event, base, repeats);
+        if bytes.is_empty() {
             return false;
-        };
+        }
         terminal.input(bytes);
         if event.key == Key::Enter {
             self.spawn_after(COMMAND_TIME, || Message::CommandRan);
@@ -646,11 +598,12 @@ impl App {
     fn terminal_focused(&mut self, focused: bool) {
         self.terminals.focused = focused;
         self.terminals.composing.clear();
-        if let Some(terminal) = self.terminals.active() {
-            let mode = *terminal.term.lock().mode();
-            if mode.contains(TermMode::FOCUS_IN_OUT) {
-                terminal.write(if focused { "\x1b[I" } else { "\x1b[O" });
-            }
+        if let Some(terminal) = self.terminals.active()
+            && terminal.screen.borrow().has(Mode::FOCUS_EVENT)
+        {
+            terminal
+                .pty
+                .write(if focused { "\x1b[I" } else { "\x1b[O" });
         }
         if !focused {
             self.refresh_files();
@@ -671,130 +624,10 @@ impl App {
         let lines = self.terminals.wheel.trunc();
         self.terminals.wheel -= lines;
         if let Some(terminal) = self.terminals.active().filter(|_| lines != 0.0) {
-            terminal.scrolled(lines as i32, wheel.x, wheel.y);
+            terminal.scrolled(lines as i32, &wheel);
         }
         true
     }
-}
-
-/// The shell to run, and where.
-fn options(root: Option<PathBuf>) -> tty::Options {
-    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    let mut env = HashMap::from(
-        [
-            ("TERM", "xterm-256color"),
-            ("COLORTERM", "truecolor"),
-            ("TERM_PROGRAM", "kod"),
-        ]
-        .map(|(name, value)| (name.to_owned(), value.to_owned())),
-    );
-    let inside = root.as_deref().and_then(wsl::linux_path);
-    let shell = inside.map(|(distro, path)| {
-        // Names the variables that go on into WSL.
-        let passed = env::var("WSLENV").unwrap_or_default();
-        env.insert("WSLENV".into(), format!("COLORTERM:TERM_PROGRAM:{passed}"));
-        let args = ["--distribution", distro, "--cd", &path];
-        Shell::new("wsl.exe".into(), args.map(str::to_owned).to_vec())
-    });
-    let folder = root.or_else(|| env::var_os(home).map(PathBuf::from));
-    tty::Options {
-        working_directory: folder.filter(|_| shell.is_none()),
-        shell,
-        drain_on_exit: false,
-        env,
-        #[cfg(windows)]
-        escape_args: true,
-    }
-}
-
-fn pasted(text: &str, bracketed: bool) -> String {
-    // An escape could end the paste early and run the rest.
-    let text = text.replace('\x1b', "").replace("\r\n", "\n");
-    let text = text.replace('\n', "\r");
-    if bracketed {
-        format!("\x1b[200~{text}\x1b[201~")
-    } else {
-        text
-    }
-}
-
-/// What a terminal sends for a key. `None` when the key means nothing to it.
-fn encode(key: &Key, mods: Mods, mode: TermMode) -> Option<Vec<u8>> {
-    let ctrl = mods.ctrl;
-    let code = 1 + u8::from(mods.shift) + 2 * u8::from(mods.alt) + 4 * u8::from(ctrl);
-    let letter = |end: char| {
-        if code > 1 {
-            format!("\x1b[1;{code}{end}")
-        } else if mode.contains(TermMode::APP_CURSOR) {
-            format!("\x1bO{end}")
-        } else {
-            format!("\x1b[{end}")
-        }
-    };
-    let number = |number: u8| {
-        if code > 1 {
-            format!("\x1b[{number};{code}~")
-        } else {
-            format!("\x1b[{number}~")
-        }
-    };
-    let alt = |text: &str| {
-        if mods.alt {
-            format!("\x1b{text}")
-        } else {
-            text.to_owned()
-        }
-    };
-    let text = match key {
-        Key::Up => letter('A'),
-        Key::Down => letter('B'),
-        Key::Right => letter('C'),
-        Key::Left => letter('D'),
-        Key::End => letter('F'),
-        Key::Home => letter('H'),
-        Key::Insert => number(2),
-        Key::Delete => number(3),
-        Key::PageUp => number(5),
-        Key::PageDown => number(6),
-        Key::Function(n @ 1..=4) => {
-            let end = char::from(b'O' + n);
-            if code > 1 {
-                format!("\x1b[1;{code}{end}")
-            } else {
-                format!("\x1bO{end}")
-            }
-        }
-        Key::Function(n @ 5..=12) => number([15, 17, 18, 19, 20, 21, 23, 24][usize::from(n - 5)]),
-        Key::Enter => alt("\r"),
-        Key::Escape => alt("\x1b"),
-        Key::Tab if mods.shift => "\x1b[Z".into(),
-        Key::Tab => alt("\t"),
-        Key::Backspace if ctrl => alt("\x08"),
-        Key::Backspace => alt("\x7f"),
-        Key::Command(char) if ctrl => alt(&control(*char)?),
-        // On Windows, AltGr is Ctrl and Alt.
-        Key::Text(text) if ctrl && !mods.alt => alt(&control(text.chars().next()?)?),
-        Key::Text(text) if ctrl => text.clone(),
-        Key::Text(text) => alt(text),
-        _ => return None,
-    };
-    Some(text.into_bytes())
-}
-
-/// The character that Ctrl makes of `char`.
-fn control(char: char) -> Option<String> {
-    let byte = match char.to_ascii_lowercase() {
-        char @ 'a'..='z' => char as u8 - b'a' + 1,
-        ' ' | '@' | '2' => 0,
-        '[' | '3' => 27,
-        '\\' | '4' => 28,
-        ']' | '5' => 29,
-        '^' | '6' => 30,
-        '_' | '-' | '/' | '7' => 31,
-        '?' | '8' => 127,
-        _ => return None,
-    };
-    Some(char::from(byte).to_string())
 }
 
 /// The panel. `room` is the height that it shares with the editor.
@@ -929,119 +762,74 @@ fn screen(app: &App, terminal: &Terminal, syntax: &SyntaxTheme, cx: &mut Cx<App>
     if terminals.style.replace(Some(style)) != Some(style) {
         terminals.fitting.borrow_mut().clear();
         for terminal in &terminals.all {
-            terminal.rows.borrow_mut().clear();
+            terminal.picture.borrow_mut().rows.clear();
         }
     }
     terminals.palette.set(Some(palette));
     let focused = terminals.focused && cx.window_focused();
 
-    let term = terminal.term.lock();
-    let content = term.renderable_content();
-    let (offset, colors, cursor) = (content.display_offset, content.colors, content.cursor);
-    let place = term::point_to_viewport(offset, cursor.point)
-        .filter(|at| at.line < terminal.size.lines && cursor.shape != CursorShape::Hidden);
-    let block = place.filter(|_| focused && cursor.shape == CursorShape::Block);
-
-    let mut drawn = terminal.rows.borrow_mut();
-    drawn.truncate(terminal.size.lines);
-    let mut rows = Vec::with_capacity(terminal.size.lines);
-    for line in 0..terminal.size.lines.min(term.screen_lines()) {
-        let grid_line = Line(line as i32 - offset as i32);
-        let cells = (0..term.columns()).map(|column| {
-            let at = Point::new(grid_line, Column(column));
-            let cell = &term.grid()[at];
-            let flags = cell.flags;
-            // Terminals show bold text in the bright version of the first eight colors.
-            let fg = match cell.fg {
-                AnsiColor::Named(name) if flags.contains(Flags::BOLD) => {
-                    AnsiColor::Named(name.to_bright())
-                }
-                AnsiColor::Indexed(index @ 0..=7) if flags.contains(Flags::BOLD) => {
-                    AnsiColor::Indexed(index + 8)
-                }
-                fg => fg,
-            };
-            let mut color = palette.color(fg, colors);
-            let mut ground = match cell.bg {
-                AnsiColor::Named(NamedColor::Background) => None,
-                bg => Some(palette.color(bg, colors)),
-            };
-            if flags.contains(Flags::INVERSE) {
-                let old = std::mem::replace(&mut color, ground.unwrap_or(palette.page));
-                ground = Some(old);
+    let mut picture = terminal.picture.borrow_mut();
+    let mut own = terminal.screen.borrow_mut();
+    report(own.set_theme(palette.theme(k.dark)));
+    if (picture.rows.is_empty() || !own.waits())
+        && let Some(drawn) = report(own.draw())
+    {
+        let block = drawn
+            .caret
+            .filter(|caret| focused && caret.shape == CaretShape::Block);
+        picture.caret = drawn.caret;
+        picture.rows.truncate(drawn.rows.len());
+        for (line, row) in drawn.rows.into_iter().enumerate() {
+            let under = block.filter(|caret| caret.line == line);
+            let under = under.map(|caret| caret.column);
+            let old = picture.rows.get(line);
+            if old.is_some_and(|(cells, wraps, at, _)| {
+                (cells, *wraps, *at) == (&row.cells, row.wraps, under)
+            }) {
+                continue;
             }
-            if flags.contains(Flags::DIM) {
-                color = color.alpha(color.a * 0.66);
+            let mut cells = row.cells.clone();
+            if let Some(cell) = under.and_then(|column| cells.get_mut(column)) {
+                (cell.color, cell.ground) = (rgb(palette.page), Some(rgb(palette.text)));
             }
-            if block == Some(Point::new(line, Column(column))) {
-                (color, ground) = (palette.page, Some(palette.text));
-            }
-            let selection = content.selection.as_ref();
-            Glyph {
-                text: if flags.contains(Flags::HIDDEN) || cell.c.is_control() {
-                    ' '
-                } else {
-                    cell.c
-                },
-                marks: cell.zerowidth().unwrap_or_default().to_vec(),
-                color,
-                ground,
-                flags: flags
-                    & (Flags::BOLD_ITALIC
-                        | Flags::ALL_UNDERLINES
-                        | Flags::STRIKEOUT
-                        | Flags::WIDE_CHAR
-                        | Flags::WIDE_CHAR_SPACER
-                        | Flags::WRAPLINE),
-                selected: selection.is_some_and(|selection| selection.contains(at)),
-            }
-        });
-        let cells: Vec<Glyph> = cells.collect();
-        match drawn.get(line) {
-            Some((old, row)) if *old == cells => rows.push(Rc::clone(row)),
-            old => {
-                let new = old.is_none();
-                let row = Rc::new(draw_row(
-                    &cells,
-                    style,
-                    [width, height],
-                    &palette,
-                    terminals,
-                ));
-                rows.push(Rc::clone(&row));
-                if new {
-                    drawn.push((cells, row));
-                } else {
-                    drawn[line] = (cells, row);
-                }
+            let size = [width, height];
+            let new = draw_row(&cells, row.wraps, style, size, &palette, terminals);
+            let new = (row.cells, row.wraps, under, Rc::new(new));
+            match picture.rows.get_mut(line) {
+                Some(old) => *old = new,
+                None => picture.rows.push(new),
             }
         }
     }
-    drop(drawn);
-    drop(term);
+    drop(own);
+    let rows: Vec<_> = picture.rows.iter().map(|row| Rc::clone(&row.3)).collect();
+    let lines = rows.len();
+    let place = picture.caret.filter(|caret| caret.line < lines);
+    drop(picture);
 
     let columns = terminal.size.columns as u16;
     let mut body = grid(columns, width, height, rows).color(palette.text);
     if let Some(at) = place {
-        body = body.grid_caret(at.column.0 as u16, at.line as u16);
+        body = body.grid_caret(at.column as u16, at.line as u16);
     }
     let caret = place.map(|at| {
-        let (x, y) = (at.column.0 as f32 * width, at.line as f32 * height);
+        let (x, y) = (at.column as f32 * width, at.line as f32 * height);
         let caret = el().key("terminal-caret").absolute(PADDING + x, y);
-        let caret = match cursor.shape {
-            CursorShape::Block if focused => caret.size(width, height),
-            CursorShape::Beam if focused => caret.size(2.0, height).fill(palette.text),
-            CursorShape::Underline if focused => {
+        let ink = at.color.map_or(palette.text, color);
+        let caret = match at.shape {
+            CaretShape::Block if focused => caret.size(width, height),
+            CaretShape::Bar if focused => caret.size(2.0, height).fill(ink),
+            CaretShape::Underline if focused => {
                 let caret = el().key("terminal-caret");
                 let caret = caret.absolute(PADDING + x, y + height - 2.0);
-                caret.size(width, 2.0).fill(palette.text)
+                caret.size(width, 2.0).fill(ink)
             }
-            _ => caret.size(width, height).border(1.0, palette.text),
+            _ => caret.size(width, height).border(1.0, ink),
         };
         if focused { caret.ime_cursor() } else { caret }
     });
     let composing = place.filter(|_| !terminals.composing.is_empty()).map(|at| {
-        let (x, y) = (at.column.0 as f32 * width, at.line as f32 * height);
+        let (x, y) = (at.column as f32 * width, at.line as f32 * height);
         text(terminals.composing.clone())
             .key("terminal-composing")
             .font(style)
@@ -1075,7 +863,7 @@ fn screen(app: &App, terminal: &Terminal, syntax: &SyntaxTheme, cx: &mut Cx<App>
         .on_wheel(|app: &mut App, wheel, _| app.terminal_wheel(wheel))
         .on_drag(|app: &mut App, drag: &mut Drag, tx: &mut Tx| {
             if let Some(terminal) = app.terminals.active() {
-                terminal.dragged(drag, tx.mods().shift);
+                terminal.dragged(drag, tx.mods());
             }
         })
         .child(body)
@@ -1085,6 +873,7 @@ fn screen(app: &App, terminal: &Terminal, syntax: &SyntaxTheme, cx: &mut Cx<App>
 
 fn draw_row(
     cells: &[Glyph],
+    wraps: bool,
     style: TextStyle,
     [width, height]: [f32; 2],
     palette: &Palette,
@@ -1098,7 +887,15 @@ fn draw_row(
                 (advance - width).abs() < 0.01
             })
     };
-    let look = |cell: &Glyph| (cell.color, cell.flags & Flags::BOLD_ITALIC);
+    let ink = |cell: &Glyph| {
+        let color = color(cell.color);
+        if cell.look.faint {
+            color.alpha(color.a * 0.66)
+        } else {
+            color
+        }
+    };
+    let look = |cell: &Glyph| (cell.color, cell.look);
     let mut line = String::with_capacity(cells.len());
     let mut spans: Vec<Span> = Vec::new();
     let mut last = None;
@@ -1107,11 +904,11 @@ fn draw_row(
     let mut shape = Shape::new();
     for (column, cell) in cells.iter().enumerate() {
         let start = line.len();
-        let wide = cell.flags.contains(Flags::WIDE_CHAR);
+        let wide = cell.wide;
         let single = !wide && cell.marks.is_empty();
         let at = column as f32 * width;
-        let mut draws = || boxes::draw(&mut shape, cell.text, at, [width, height], cell.color);
-        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) || (single && draws().is_some()) {
+        let mut draws = || boxes::draw(&mut shape, cell.text, at, [width, height], ink(cell));
+        if cell.tail || (single && draws().is_some()) {
             line.push(' ');
         } else if wide || !cell.marks.is_empty() || !fits(cell.text) {
             alone.push((column as u16, if wide { 2 } else { 1 }, cell));
@@ -1124,32 +921,25 @@ fn draw_row(
             Some(span) => span.end = end as u32,
             None => {
                 let mut span = Span::new(start, end);
-                span.color = Some(cell.color);
-                if cell.flags.contains(Flags::BOLD) {
+                span.color = Some(ink(cell));
+                if cell.look.bold {
                     span.weight = Some(700.0);
                 }
-                if cell.flags.contains(Flags::ITALIC) {
+                if cell.look.italic {
                     span = span.italic();
                 }
                 spans.push(span);
                 last = Some(look(cell));
             }
         }
-        if cell.flags.intersects(Flags::ALL_UNDERLINES) {
-            let under = TextDecoration::underline(start..end).color(cell.color);
-            lines.push(if cell.flags.contains(Flags::UNDERCURL) {
-                under.wavy()
-            } else {
-                under
-            });
+        if cell.look.underline {
+            let under = TextDecoration::underline(start..end).color(ink(cell));
+            lines.push(if cell.look.wavy { under.wavy() } else { under });
         }
-        if cell.flags.contains(Flags::STRIKEOUT) {
-            lines.push(TextDecoration::strikethrough(start..end).color(cell.color));
+        if cell.look.strike {
+            lines.push(TextDecoration::strikethrough(start..end).color(ink(cell)));
         }
     }
-    let wraps = cells
-        .last()
-        .is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE));
     let mut row = GridRow::new(line, spans, style)
         .byte_order(true)
         .wraps(wraps)
@@ -1165,7 +955,7 @@ fn draw_row(
             size: style.size * share.min(1.0),
             ..style
         };
-        row = row.cell(column, count, text, style, cell.color);
+        row = row.cell(column, count, text, style, ink(cell));
     }
     for run in cells
         .iter()
@@ -1173,8 +963,12 @@ fn draw_row(
         .collect::<Vec<_>>()
         .chunk_by(|a, b| a.1.ground == b.1.ground)
     {
-        if let Some(color) = run[0].1.ground {
-            row = row.fill(run[0].0 as u16, (run[0].0 + run.len()) as u16, color);
+        if let Some(ground) = run[0].1.ground {
+            row = row.fill(
+                run[0].0 as u16,
+                (run[0].0 + run.len()) as u16,
+                color(ground),
+            );
         }
     }
     for run in cells
@@ -1196,32 +990,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encodes_keys() {
-        let of = |key, mods| {
-            let bytes = encode(&key, mods, TermMode::empty());
-            bytes.map(|bytes| String::from_utf8(bytes).unwrap())
-        };
-        let text = |text: &str| Key::Text(text.into());
-        let ctrl = Mods {
-            ctrl: true,
-            ..Mods::CMD
-        };
-        assert_eq!(of(text("ğ"), Mods::NONE).unwrap(), "ğ");
-        assert_eq!(of(Key::Command('c'), ctrl).unwrap(), "\x03");
-        assert_eq!(of(text(" "), ctrl).unwrap(), "\0");
-        assert_eq!(of(text("f"), Mods::ALT).unwrap(), "\x1bf");
-        let alt_gr = Mods { alt: true, ..ctrl };
-        assert_eq!(of(text("@"), alt_gr).unwrap(), "@");
-        assert_eq!(of(Key::Up, Mods::NONE).unwrap(), "\x1b[A");
-        assert_eq!(of(Key::Right, ctrl).unwrap(), "\x1b[1;5C");
-        assert_eq!(of(Key::Function(5), Mods::NONE).unwrap(), "\x1b[15~");
-        assert_eq!(of(Key::Function(12), Mods::SHIFT).unwrap(), "\x1b[24;2~");
-        assert_eq!(of(Key::CapsLock, Mods::NONE), None);
-        let up = encode(&Key::Up, Mods::NONE, TermMode::APP_CURSOR);
-        assert_eq!(up.unwrap(), b"\x1bOA");
-    }
-
-    #[test]
     fn cells_are_whole_pixels() {
         let style = TextStyle::new(13.0, 400.0).mono().lh(16.0);
         for scale in [1.0, 1.1, 1.25, 1.5, 2.0] {
@@ -1230,12 +998,5 @@ mod tests {
                 assert!((pixels - pixels.round()).abs() < 0.001, "{pixels}");
             }
         }
-    }
-
-    #[test]
-    fn a_paste_cannot_end_itself() {
-        assert_eq!(pasted("a\r\nb\n", false), "a\rb\r");
-        let sneaky = pasted("a\x1b[201~b", true);
-        assert_eq!(sneaky, "\x1b[200~a[201~b\x1b[201~");
     }
 }

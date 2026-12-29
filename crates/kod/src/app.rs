@@ -484,7 +484,7 @@ pub enum Message {
     },
     Terminal {
         id: TerminalId,
-        event: alacritty_terminal::event::Event,
+        event: crate::terminal::Event,
     },
     /// A command in a terminal had some time to run.
     CommandRan,

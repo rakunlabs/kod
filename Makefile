@@ -20,6 +20,7 @@ build: ## Build dist/kod for this system
 build-windows: ## Build dist/kod.exe for Windows, from Linux or WSL
 	@cargo xwin --version >/dev/null 2>&1 || { echo "cargo-xwin is missing. Run: cargo install --locked cargo-xwin"; exit 1; }
 	rustup target add $(WINDOWS_TARGET)
+	scripts/get-ghostty
 	cargo xwin build --release --locked --package kod --target $(WINDOWS_TARGET)
 	mkdir -p dist
 	cp target/$(WINDOWS_TARGET)/release/kod.exe dist/kod.exe

@@ -8,18 +8,30 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-alacritty_terminal = { workspace = true }
 hayro = { workspace = true }
 kod-core = { workspace = true }
 kod-dap = { workspace = true }
 kod-lang = { workspace = true }
 kod-lsp = { workspace = true }
 kod-rpc = { workspace = true }
+portable-pty = { workspace = true }
 rune = { workspace = true }
 rune-kit = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+
+# Ghostty is built from its source with Zig. For Windows, its own build is used, see
+# scripts/get-ghostty.
+[target.'cfg(windows)'.dependencies]
+libghostty-vt = { workspace = true }
+
+[target.'cfg(not(windows))'.dependencies]
+libghostty-vt = { workspace = true, features = ["vendored"] }
+
+[target.'cfg(unix)'.dependencies]
+filedescriptor = { workspace = true }
+rustix = { workspace = true }
 
 [dev-dependencies]
 rune-highlights = { workspace = true }

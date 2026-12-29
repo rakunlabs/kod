@@ -137,6 +137,8 @@ kod shows images (PNG, JPEG, GIF, WebP, BMP, ICO) and PDF files in a tab. `Ctrl+
 
 The terminal opens under the editor, in the open folder. It runs your shell, or PowerShell on Windows. For a folder in WSL, it runs your shell inside WSL.
 
+The terminal is that of [Ghostty](https://ghostty.org): kod uses its library, which is a part of the program. Programs that know the newer keyboard protocol can tell keys such as `Shift+Enter` and `Enter` apart. You can scroll back about 10,000 lines.
+
 The terminal has its own font, size and colors in the settings. Symbols that its font does not have come from OpenMono Nerd, which has those of the [Nerd Fonts](https://www.nerdfonts.com) and comes with kod.
 
 The square at the right of the panel gives the terminal the space of the editor, and gives it back. Opening a file does that too.
@@ -367,7 +369,9 @@ make build-windows # build dist/kod.exe for Windows, from Linux or WSL
 make install-windows # build and install it, with the command kod for WSL
 ```
 
-`make build-windows` needs `cargo-xwin` (`cargo install --locked cargo-xwin`), LLVM and LLD. The first build downloads the Windows SDK.
+Building needs [Zig](https://ziglang.org/download/) 0.17, for the library of the terminal. The first build downloads the source of that library.
+
+`make build-windows` needs `cargo-xwin` (`cargo install --locked cargo-xwin`), LLVM and LLD. The first build downloads the Windows SDK. It doesn't need Zig: `scripts/get-ghostty` downloads the library that Ghostty publishes for Windows. To build on Windows itself, run that script in Git Bash first.
 
 | Crate | Contains |
 |---|---|
@@ -386,4 +390,4 @@ To release, set the version in `Cargo.toml`, commit it with `Cargo.lock`, and pu
 
 [MIT](LICENSE)
 
-The default theme, `Kod`, is the `OpenCode` theme with a lighter dark background. The themes are from [OpenCode](https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode. The icon in `assets/icon` is made by `scripts/icons.sh`. The font [OpenMono](https://github.com/anomalyco/openmono) is under the [SIL Open Font License](assets/fonts/OpenMono-OFL.txt).
+The default theme, `Kod`, is the `OpenCode` theme with a lighter dark background. The themes are from [OpenCode](https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode. The icon in `assets/icon` is made by `scripts/icons.sh`. The terminal library is from [Ghostty](https://github.com/ghostty-org/ghostty), MIT License, Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors. The font [OpenMono](https://github.com/anomalyco/openmono) is under the [SIL Open Font License](assets/fonts/OpenMono-OFL.txt).

@@ -16,6 +16,7 @@ use kod_core::git::{Author, Change, Commit, Status};
 use kod_core::runnable::Found;
 use kod_core::search::{Matches, Replacement};
 use kod_core::text::toggle_comment;
+use kod_core::update::Version;
 use kod_core::workspace::{self, Listing};
 use kod_lang::{Indent, Language, Registry};
 use kod_lsp::{Encoding, Position};
@@ -62,6 +63,7 @@ use crate::status::{StatusMenus, Zoom};
 use crate::tabs::ContextMenu;
 use crate::terminal::{TerminalId, Terminals};
 use crate::trust::Trust;
+use crate::updates::Updates;
 use crate::viewer::{self, Page, Pictures, Preview, Viewer};
 
 pub type DocId = u64;
@@ -541,6 +543,14 @@ pub enum Message {
     /// It is time to write the session.
     SessionDue,
     SessionWritten(Result<(), String>),
+    /// It is time to look for a new version.
+    UpdateDue,
+    /// The version that is newer than this one.
+    UpdateChecked(Result<Option<Version>, String>),
+    UpdateInstalled {
+        version: Version,
+        result: Result<(), String>,
+    },
 }
 
 pub struct App {
@@ -567,6 +577,7 @@ pub struct App {
     pub state_file: Option<PathBuf>,
     pub sessions: Sessions,
     pub trust: Trust,
+    pub updates: Updates,
     pub terminals: Terminals,
     pub debug: Debug,
     pub config: Config,
@@ -632,6 +643,7 @@ impl App {
             state_file: None,
             sessions: Sessions::default(),
             trust: Trust::default(),
+            updates: Updates::default(),
             terminals: Terminals::default(),
             debug: Debug::default(),
             config: Config::default(),
@@ -842,6 +854,11 @@ impl App {
                 Message::Restored(found) => self.restored(found, tx),
                 Message::SessionDue => self.write_session(),
                 Message::SessionWritten(result) => self.session_written(result),
+                Message::UpdateDue => self.updates.due = true,
+                Message::UpdateChecked(found) => self.update_checked(found),
+                Message::UpdateInstalled { version, result } => {
+                    self.update_installed(version, result);
+                }
                 Message::FormatTimedOut { id, formatting } => {
                     let doc = self.doc(id);
                     if doc.is_some_and(|doc| doc.formatting == Some(formatting)) {
@@ -890,6 +907,7 @@ impl App {
         }
         self.schedule_auto_save();
         self.sync_session();
+        self.sync_updates();
         changed
     }
 
@@ -992,6 +1010,8 @@ impl App {
             AlignColumns | ShrinkColumns => {
                 self.active_doc().is_some_and(|doc| doc.columns.is_some())
             }
+            CheckUpdates => self.updates.can_check(),
+            Update => self.updates.can_update(),
             TrustFolder => self.restricted().is_some(),
             TogglePreview => self.active_doc().is_some_and(viewer::has_preview),
             Rename => self.server_can(|server| server.rename),
@@ -1236,6 +1256,11 @@ impl App {
             Command::OpenSettings => self.open_settings(tx),
             Command::OpenShortcuts => self.open_shortcuts(tx),
             Command::About => self.open_about(tx),
+            Command::CheckUpdates => {
+                self.open_about(tx);
+                self.check_updates();
+            }
+            Command::Update => self.update(tx),
             Command::OpenSettingsFile => {
                 self.open_settings_file(tx);
             }
@@ -1819,6 +1844,7 @@ impl App {
 
     fn save_failed(&mut self, id: DocId) {
         self.quitting = false;
+        self.updates.restarting = false;
         self.closing.clear();
         if let Some(doc) = self.doc_mut(id) {
             doc.saving = false;
@@ -2007,7 +2033,7 @@ impl App {
         }
         self.quitting = self.docs.iter().any(|doc| doc.saving);
         if !self.quitting {
-            self.end_session();
+            self.leave();
         }
         !self.quitting
     }
@@ -2039,7 +2065,7 @@ impl App {
                 self.save(id, tx);
             }
             None => {
-                self.end_session();
+                self.leave();
                 tx.quit();
             }
         }
@@ -2047,7 +2073,10 @@ impl App {
 
     pub fn dismiss_prompt(&mut self, tx: &mut Tx) {
         match self.prompt.take() {
-            Some(Prompt::Quit) => tx.cancel_quit(),
+            Some(Prompt::Quit) => {
+                self.updates.restarting = false;
+                tx.cancel_quit();
+            }
             Some(Prompt::CloseTabs) => self.closing.clear(),
             Some(Prompt::Replace) => self.find.plan.clear(),
             Some(Prompt::Discard) => self.scm.asked.clear(),
@@ -2098,7 +2127,7 @@ impl App {
                 }
             }
             Some(Prompt::Quit) => {
-                self.end_session();
+                self.leave();
                 tx.quit();
             }
             Some(

@@ -174,11 +174,18 @@ restore_tabs = false
 auto_save = "delay"    # or "focus", "off"
 format_on_save = true
 lint = false
+check_updates = false
 ```
 
 `Choose Theme` in the View menu lists the themes and shows each one as you go through the list. With `auto_save`, kod saves a file a second after you stop typing (`"delay"`) or when you go to another window (`"focus"`). It never saves the settings file or a new file without a name by itself. `format_on_save` formats a file when you save it, but not when kod saves it by itself.
 
 The font can be one that is installed on the system. Or put its `.ttf` or `.otf` files in the `fonts` folder next to the settings file, then save the settings. The default is [OpenMono](https://openmono.com), which comes with kod.
+
+### Updates
+
+kod looks for a new version on GitHub when it starts and every six hours. If there is one, `Update` appears at the right of the title bar. It downloads the release, checks its SHA-256 checksum and replaces the program. `Restart to Update` then starts the new version with the same folder, and asks about unsaved files first. You can also go on working: the new version runs the next time you start kod.
+
+`check_updates` turns this off. `Check for Updates` in the File menu still works then. Updating needs `curl` and `tar`, and a program file that your user can replace. Builds for development don't update themselves.
 
 ### CSV
 

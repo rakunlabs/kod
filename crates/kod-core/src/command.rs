@@ -304,6 +304,8 @@ commands! {
     OpenSettings, "app.settings", "Settings", ["mod+,"];
     OpenShortcuts, "app.shortcuts", "Keyboard Shortcuts", [];
     About, "app.about", "About kod", [];
+    CheckUpdates, "app.check_updates", "Check for Updates", [];
+    Update, "app.update", "Install Update", [];
     OpenSettingsFile, "app.settings_file", "Open Settings File", [];
     Quit, "app.quit", "Exit", [];
 }

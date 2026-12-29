@@ -79,3 +79,6 @@
 
 # Check files with the linters of their language when you open and save them.
 # lint = true
+
+# Look for new versions of kod on GitHub, and show a button in the title bar that installs them.
+# check_updates = true

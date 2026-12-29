@@ -42,6 +42,7 @@ mod terminal;
 mod tests;
 mod theme;
 mod trust;
+mod updates;
 mod view;
 mod viewer;
 
@@ -90,6 +91,12 @@ fn main() {
                 app.load_state(dir.join("state.json"));
                 app.sessions.keep_in(dir.join("sessions"));
                 app.load_settings(dir);
+            }
+            // A build for development is not a release to replace.
+            if !cfg!(debug_assertions)
+                && let Ok(program) = env::current_exe()
+            {
+                app.update_program(absolute(&program));
             }
             build(app).run();
         }

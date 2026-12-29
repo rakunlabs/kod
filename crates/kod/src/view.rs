@@ -47,6 +47,7 @@ use crate::status;
 use crate::tabs::{self, ContextMenu, Target};
 use crate::terminal;
 use crate::theme;
+use crate::updates;
 use crate::viewer::{self, Viewer};
 
 pub const TITLE_BAR_HEIGHT: f32 = 36.0;
@@ -215,7 +216,7 @@ fn title_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .window_drag();
     let space = el().grow(1.0);
     if cfg!(target_os = "macos") {
-        return bar.child(space);
+        return bar.child(space).children(updates::button(app, k));
     }
     let items = menu::items(|command| app.can_run(command));
     let menus = Menubar::from_menu_items("menu", &items, &app.menu, |app: &mut App| &mut app.menu)
@@ -233,6 +234,7 @@ fn title_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::About, tx))
         .child(icon(&theme::LOGO, 18.0).color(k.c.text_base));
     let bar = bar.child(logo).child(menus).child(space);
+    let bar = bar.children(updates::button(app, k));
     // Without a height, the system draws a title bar of its own.
     if OWN_WINDOW_BUTTONS && insets.height > 0.0 {
         bar.pr(0.0).child(window_buttons(cx.is_maximized(), k))

@@ -99,6 +99,7 @@ pub struct Settings {
     pub auto_save: AutoSave,
     pub format_on_save: bool,
     pub lint: bool,
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -128,6 +129,7 @@ impl Default for Settings {
             auto_save: AutoSave::Off,
             format_on_save: false,
             lint: true,
+            check_updates: true,
         }
     }
 }
@@ -475,7 +477,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 24);
+        assert_eq!(shown.len(), 25);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()

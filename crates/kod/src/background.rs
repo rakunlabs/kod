@@ -1,21 +1,25 @@
 //! Gives the terminal back by going on in a new process.
 
 use std::env;
+use std::ffi::OsStr;
 use std::io;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub const FOREGROUND: &str = "--foreground";
 
 /// Starts kod again on its own, if a terminal waits for this process. Returns whether it did.
 pub fn detach() -> bool {
-    terminal_waits() && start().is_ok()
+    let again = || start(&env::current_exe()?, env::args_os().skip(1));
+    terminal_waits() && again().is_ok()
 }
 
-fn start() -> io::Result<()> {
-    let mut command = Command::new(env::current_exe()?);
+/// Starts `program`, which is a kod, apart from this process.
+pub fn start(program: &Path, args: impl IntoIterator<Item: AsRef<OsStr>>) -> io::Result<()> {
+    let mut command = Command::new(program);
     command
         .arg(FOREGROUND)
-        .args(env::args_os().skip(1))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

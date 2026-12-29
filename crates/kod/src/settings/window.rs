@@ -232,6 +232,13 @@ pub const ENTRIES: &[Entry] = &[
         help: "Check files with the linters of their language when you open and save them.",
         control: Control::Switch,
     },
+    Entry {
+        name: "check_updates",
+        group: "Updates",
+        title: "Look for updates",
+        help: "Look for new versions on GitHub, and show a button in the title bar that installs them.",
+        control: Control::Switch,
+    },
 ];
 
 pub struct SettingsPage {
@@ -399,7 +406,7 @@ pub fn page(app: &App, id: DocId, height: f32, k: &Kit) -> El {
         }
     }
     if query.is_empty() && page.section == ABOUT {
-        list = list.child(about::view(k));
+        list = list.child(about::view(app, k));
     } else if group.is_empty() {
         let none = text("No settings match").font(k.ty.small);
         list = list.child(none.color(k.c.text_faint).pt(18.0));

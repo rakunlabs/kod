@@ -1429,6 +1429,47 @@ fn the_settings_tab_writes_the_file() {
 }
 
 #[test]
+fn an_update_shows_a_button() {
+    use crate::updates::State;
+    use kod_core::update::Version;
+
+    let mut rt = open(&[]);
+    let shown = |rt: &mut Runtime<App>| {
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.find("update").is_some()
+    };
+    assert!(!shown(&mut rt));
+    let version = Version::current();
+    rt.state.update_checked(Err("offline".into()));
+    assert!(!shown(&mut rt));
+    assert_eq!(rt.state.notice, None);
+
+    // Without a file to replace, nothing is downloaded.
+    rt.state.update_program("/nowhere/kod".into());
+    rt.state.updates.due = false;
+    rt.state.update_checked(Ok(Some(version)));
+    assert!(shown(&mut rt));
+    rt.state.config.settings.check_updates = false;
+    assert!(!shown(&mut rt));
+    rt.state.config.settings.check_updates = true;
+    click(&mut rt, "update");
+    wait(&mut rt, "the failure", |app| app.notice.is_some());
+    assert_eq!(rt.state.updates.state, State::Available(version));
+
+    // Staying in kod means that it doesn't start again later.
+    rt.state.update_installed(version, Ok(()));
+    command(&mut rt, 'n');
+    press(&mut rt, Key::Text("a".into()), Mods::NONE);
+    rt.state.updates.restarting = true;
+    assert_eq!(rt.request_close(), rune::CloseResponse::Defer);
+    rt.frame(0.0);
+    click(&mut rt, "prompt-cancel");
+    assert!(!rt.state.updates.restarting);
+    assert!(shown(&mut rt));
+}
+
+#[test]
 fn a_temporary_tab_is_replaced_until_it_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {

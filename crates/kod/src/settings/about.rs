@@ -2,10 +2,12 @@
 
 use std::env::consts::{ARCH, OS};
 
+use kod_core::command::Command;
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
 use crate::app::App;
+use crate::updates::State;
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
@@ -21,7 +23,7 @@ fn details() -> [(&'static str, String); 5] {
     ]
 }
 
-pub fn view(k: &Kit) -> El {
+pub fn view(app: &App, k: &Kit) -> El {
     let line = |name: &'static str, value: El| {
         row()
             .key(format!("about-{name}"))
@@ -50,6 +52,13 @@ pub fn view(k: &Kit) -> El {
         let value = text(value).font(k.ty.small).color(k.c.text_base);
         page = page.child(line(name, value));
     }
+    let status = text(app.updates.status())
+        .font(k.ty.small)
+        .color(k.c.text_base)
+        .wrap()
+        .grow(1.0)
+        .min_w(0.0);
+    page = page.child(line("Updates", status));
     let open = |app: &mut App, url: &str, tx: &mut Tx| {
         if tx.open_url(url).is_err() {
             app.notice = Some(format!("Could not open {url}"));
@@ -62,9 +71,21 @@ pub fn view(k: &Kit) -> El {
         .role("link")
         .on_press(move |app: &mut App, tx: &mut Tx| open(app, REPOSITORY, tx));
     let button = |label: &'static str| Button::new(label).variant(ButtonVariant::Neutral);
+    let (update, command) = match app.updates.state {
+        State::Installed(_) => ("Restart to Update", Command::Update),
+        State::Available(_) | State::Installing(_) => ("Install Update", Command::Update),
+        _ => ("Check for Updates", Command::CheckUpdates),
+    };
     let actions = row()
         .gap(8.0)
         .pt(16.0)
+        .child(
+            button(update)
+                .disabled(!app.can_run(command))
+                .on_press(move |app: &mut App, tx: &mut Tx| app.run(command, tx))
+                .build(k)
+                .key("about-update"),
+        )
         .child(
             button("Copy Details")
                 .on_press(|_: &mut App, tx: &mut Tx| {

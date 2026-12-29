@@ -24,6 +24,7 @@ const FILE: Entries = &[
     Some(Command::OpenSettings),
     Some(Command::OpenSettingsFile),
     Some(Command::OpenShortcuts),
+    Some(Command::CheckUpdates),
     Some(Command::About),
 ];
 

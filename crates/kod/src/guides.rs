@@ -194,6 +194,7 @@ pub fn draw(editor: &mut El, app: &App, doc: &Doc, scroll: f32, height: f32, k: 
     if settings.line_ends {
         layer = layer.children(line_ends(app, doc, lines, k));
     }
+    layer = layer.children(notes(app, doc, lines, k));
     if settings.line_author {
         layer = layer.children(author(app, doc, k));
     }
@@ -307,6 +308,9 @@ fn line_ends(app: &App, doc: &Doc, lines: &[usize], k: &Kit) -> Vec<El> {
 
 fn author(app: &App, doc: &Doc, k: &Kit) -> Option<El> {
     let line = doc.line_at(doc.edit.focus);
+    if doc.paints.notes(doc).any(|(at, ..)| at == line) {
+        return None;
+    }
     let author = doc.authors.of(line)?;
     let label = if author.commit.starts_with("00000000") {
         "Not committed".into()
@@ -316,6 +320,20 @@ fn author(app: &App, doc: &Doc, k: &Kit) -> Option<El> {
     let runs = app.config.settings.run_buttons && doc.runs.is_at(line);
     let gap = if runs { runs::ROOM } else { 32.0 };
     Some(after(app, doc, line, label, gap, k)?.key("line-author"))
+}
+
+/// What agents say about a place, after its line.
+fn notes(app: &App, doc: &Doc, lines: &[usize], k: &Kit) -> Vec<El> {
+    let shown = doc.paints.notes(doc);
+    let shown = shown.filter(|(line, ..)| lines.contains(line));
+    let notes = shown.filter_map(|(line, note, color)| {
+        let runs = app.config.settings.run_buttons && doc.runs.is_at(line);
+        let gap = if runs { runs::ROOM } else { 32.0 };
+        let note = after(app, doc, line, note, gap, k)?;
+        let color = color.unwrap_or(k.c.text_accent);
+        Some(note.color(color).key(format!("note-{line}")))
+    });
+    notes.collect()
 }
 
 /// The lines that stay at the top while the text they start is in view.

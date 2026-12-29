@@ -53,7 +53,8 @@ What the trial showed for kod:
 
 - `TextEdit::amend_text` puts in changes from others and moves the carets. It sees one changed part, so carets between two changes, and selections that start where somebody types, have to be placed by kod from the changes that the CRDT reports.
 - It adds those changes to the last step of Rune's own undo. So in a shared file, undo and redo have to come from the CRDT, also for the commands of Vim and Helix, which count Rune's steps.
-- Still to try in the window: the scroll position, input methods while others type, and a file in two panes.
+- A file gets a CRDT when somebody else changes it first. The steps that the user can undo move over.
+- Still to try in the window: the scroll position when lines are added above, and input methods while others type.
 
 A CRDT merges text, not meaning. So an agent names the text that it replaces, and its edit fails if that text is not there any more. Agents could also mark a part that they work on.
 
@@ -68,7 +69,7 @@ Messages are encrypted between the participants. The key is in the part of the l
 ## Steps
 
 1. Agents on the same computer, over MCP. *Done.*
-2. A trial with a CRDT and Rune's text editor. *Done.* Then undo for each participant, first for agents on the same computer.
+2. A trial with a CRDT and Rune's text editor. *Done.* Then undo for each participant, first for agents on the same computer. *Done.*
 3. The part that owns the files, separate from the window.
 4. The server, rooms with invitation links, and carets.
 5. Agents in rooms, and permissions.

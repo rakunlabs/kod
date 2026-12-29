@@ -362,7 +362,18 @@ opencode mcp add kod --global -- kod mcp     # OpenCode
 
 `kod mcp FOLDER` connects to the window of another folder. Several agents can be connected at once. The status bar shows the one that did something last.
 
-An agent can read, edit, create, save, open and close files, see problems, find definitions, uses and symbols, and rename symbols. An edit names the text that it replaces, so it fails if you have changed that text in the meantime. Agents can only use files in the open folder, but not those in `.git`. That includes files such as `.env`. They can't run programs through kod, but language servers and linters can run code from files that an agent saves.
+An agent can:
+
+- read, edit, create, save, open and close files, and search in them. An edit names the text that it replaces, so it fails if you have changed that text in the meantime.
+- see problems, find definitions, uses and symbols, and rename symbols.
+- show you things: color text and its background, put a note after a line, select text, open the search, zoom, and show up to four files next to each other. So you can ask it to explain a file, or to make the text larger.
+- run commands that only change what the window shows, such as `Fold All` or `Git Graph`.
+
+What an agent changes is marked for a few seconds, with its name. Agents that it starts can work at the same time, each under a name of its own. `Follow Agent` in the View menu, or a click on its name in the status bar, takes you to each change. `Clear Agent's Highlights` removes the colors.
+
+You and the agents undo your own changes: `Ctrl+Z` leaves what an agent did. `Undo Agent's Last Change` in the Edit menu takes that back in the open file. Renaming also changes files that are not open, on the disk, where it can't be undone.
+
+Agents can only use files in the open folder, but not those in `.git`. That includes files such as `.env`. They can't run programs through kod, but language servers and linters can run code from files that an agent saves.
 
 Only programs of your user on this computer can connect. [`docs/online.md`](docs/online.md) has the plan for working together over the network.
 

@@ -50,6 +50,7 @@ use crate::lsp::{
 };
 use crate::minimap::Minimap;
 use crate::modes::Modes;
+use crate::paints::Paints;
 use crate::panes::{Panes, tabs_key};
 use crate::peek::Peek;
 use crate::picker::{Choice, Picker, PickerKind};
@@ -62,6 +63,7 @@ use crate::scm::{Scm, Side};
 use crate::scrolls::Scrolls;
 use crate::sessions::{Restored, Sessions};
 use crate::settings::{Appearance, AutoSave, Config, SettingsPage};
+use crate::shared::{Hunk, Shared, moved, moved_range};
 use crate::status::{StatusMenus, Zoom};
 use crate::tabs::ContextMenu;
 use crate::terminal::{TerminalId, Terminals};
@@ -111,6 +113,9 @@ pub struct Doc {
     /// `None` until a new file is first saved.
     pub path: Option<PathBuf>,
     pub edit: TextEdit,
+    /// Set once an agent has changed the text too.
+    pub shared: Option<Box<Shared>>,
+    pub paints: Paints,
     /// Set for a file that is not text. Then `edit` is empty and must not be saved.
     pub viewer: Option<Viewer>,
     pub preview: Preview,
@@ -190,6 +195,8 @@ impl Doc {
             chosen_language: None,
             path: None,
             edit,
+            shared: None,
+            paints: Paints::default(),
             viewer: None,
             preview: Preview::default(),
             format: loaded.format,
@@ -276,7 +283,8 @@ impl Doc {
 
     /// How many steps to undo there were, with those that are forgotten.
     pub fn undo_steps(&self) -> usize {
-        self.forgotten + self.edit.history_len().0
+        let own = || self.forgotten + self.edit.history_len().0;
+        self.shared_steps().unwrap_or_else(own)
     }
 
     /// Looking through all of it for each letter that is typed would slow typing down.
@@ -303,6 +311,28 @@ impl Doc {
         self.changed();
     }
 
+    /// Follows changes that did not come from the editor.
+    pub fn others_changed(&mut self, hunks: &[Hunk]) {
+        let to = |at: usize| moved(at, hunks, false);
+        for mark in &mut self.marks {
+            mark.range = moved_range(&mark.range, hunks);
+        }
+        self.words.move_tokens(to);
+        self.hints.follow(to);
+        self.paints.follow(hunks, &self.edit.text);
+        if let Some(stops) = &mut self.stops {
+            for hunk in hunks.iter().rev() {
+                stops.replaced(hunk.old.clone(), hunk.new.len());
+            }
+        }
+        // These steps are not the user's, and the marks are where they belong.
+        self.history = (self.edit.history_group_id(), self.edit.history_len().0);
+        self.len = self.edit.text.len();
+        let stops = self.stops.take();
+        self.changed();
+        self.stops = stops;
+    }
+
     /// Has to run after every edit. Returns how much longer the text is.
     pub fn changed(&mut self) -> isize {
         let (id, count) = (self.edit.history_group_id(), self.edit.history_len().0);
@@ -311,6 +341,8 @@ impl Doc {
             self.forgotten += (self.history.1 + added).saturating_sub(count);
         }
         self.history = (id, count);
+        self.share(added > 0);
+        self.follow_paints();
         self.dirty = self.edit.text != self.saved || self.format != self.saved_format;
         self.temporary &= !self.dirty;
         self.mixed_endings = self.edit.text.contains("\r\n");
@@ -1008,6 +1040,9 @@ impl App {
         if menus {
             return false;
         }
+        if text_focused && self.undo_key(event, tx) {
+            return true;
+        }
         if self.folds_key(event) {
             return true;
         }
@@ -1044,6 +1079,13 @@ impl App {
             | KeepTab | CopyPath | CopyRelativePath => self
                 .active
                 .is_some_and(|id| self.can_run_on_tab(command, id)),
+            UndoAgent => self
+                .active_doc()
+                .is_some_and(|doc| doc.can_step_agent(true)),
+            RedoAgent => self
+                .active_doc()
+                .is_some_and(|doc| doc.can_step_agent(false)),
+            ClearHighlights => self.docs.iter().any(|doc| !doc.paints.is_empty()),
             GoBack => self.can_go(true),
             GoForward => self.can_go(false),
             CloseTerminal => self.terminals.active().is_some(),
@@ -1153,8 +1195,12 @@ impl App {
             }
             Command::NextTab => self.step_tab(1, tx),
             Command::PreviousTab => self.step_tab(-1, tx),
-            Command::Undo => self.edit_active(tx, TextEdit::undo),
-            Command::Redo => self.edit_active(tx, TextEdit::redo),
+            Command::Undo => self.step_active(true, tx),
+            Command::Redo => self.step_active(false, tx),
+            Command::UndoAgent => self.step_agent(true, tx),
+            Command::RedoAgent => self.step_agent(false, tx),
+            Command::FollowAgent => self.agents.follow = !self.agents.follow,
+            Command::ClearHighlights => self.clear_paints(),
             Command::Cut => {
                 if self.copy(tx) {
                     self.edit_active(tx, |edit| edit.insert(""));
@@ -1708,7 +1754,8 @@ impl App {
         let clicked = self.file_ops.clicked.take();
         let path = self.active_doc().and_then(|doc| doc.path.as_ref());
         if let Some(id) = self.active {
-            if clicked.is_none() || clicked.as_ref() != path {
+            let quiet = self.agents.quiet;
+            if !quiet && (clicked.is_none() || clicked.as_ref() != path) {
                 tx.focus_when_shown(self.editor_key(id), false);
             }
             self.show_tab(id, tx);
@@ -1730,6 +1777,35 @@ impl App {
         if let Some(id) = self.active {
             tx.scroll_center_unless_visible_in_instant(self.editor_key(id), CARET_KEY);
         }
+    }
+
+    /// Undoes what the user did last in the active document, or does it again.
+    fn step_active(&mut self, back: bool, tx: &mut Tx) {
+        let Some(doc) = self.active.and_then(|id| self.doc_mut(id)) else {
+            return;
+        };
+        doc.show_long_lines();
+        doc.undo_own(back);
+        doc.changed();
+        self.focus_editor(tx);
+        self.reveal_caret(tx);
+    }
+
+    /// The text field would undo its own steps, which are not those of a shared text.
+    fn undo_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.active_doc().is_none_or(|doc| doc.shared.is_none()) {
+            return false;
+        }
+        let back = match event.edit_command() {
+            Some('z') => !event.mods.shift,
+            Some('y') if !cfg!(target_os = "macos") => false,
+            _ => return false,
+        };
+        self.close_card();
+        self.lsp.menu = None;
+        self.peek = None;
+        self.step_active(back, tx);
+        true
     }
 
     pub fn edit_active(&mut self, tx: &mut Tx, edit: impl FnOnce(&mut TextEdit)) {

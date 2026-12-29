@@ -7,19 +7,30 @@ use std::ops::Range;
 use std::path::{Component, MAIN_SEPARATOR_STR, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use kod_core::command::Command;
 use kod_core::file::{self, LoadError, Loaded};
+use kod_core::search::{self, Options, Query};
 use kod_mcp::{Answer, Call, Door, Reply};
 use kod_rpc::Paths;
-use rune::Tx;
+use rune::{Color, TextEdit, Tx};
 use serde_json::Value;
 
 use crate::app::{App, Doc, DocId, Message, Place, Prompt};
+use crate::paints::{self, Paint, Paints};
+use crate::panes;
+use crate::picker::{PickerKind, Source};
+use crate::shared::Hunk;
 use crate::viewer;
 
 /// How long a call may wait for a file or a language server.
 const PATIENCE: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_millis(100);
 const MAX_LINES: usize = 2000;
+const MAX_FOUND: usize = 200;
+/// In characters.
+const MAX_NOTE: usize = 160;
+const MAX_NAME: usize = 40;
+const MAX_SELECTED: usize = 4000;
 
 #[derive(Default)]
 pub struct Agents {
@@ -36,10 +47,17 @@ pub struct Agents {
     not_opened: HashMap<PathBuf, String>,
     /// The agent that did something last, and what.
     pub last: Option<(String, String)>,
+    /// The window goes to where agents make changes.
+    pub follow: bool,
+    /// The user types in the terminal, maybe to an agent, so that must not lose the focus.
+    pub quiet: bool,
+    /// The search in the folder that is shown was opened for an agent.
+    searching: bool,
 }
 
 /// A call that is not answered yet.
 pub struct Job {
+    pub agent: String,
     pub tool: String,
     pub arguments: Value,
     reply: Option<Reply>,
@@ -56,13 +74,11 @@ impl Job {
 
     /// A line, counted from 0.
     pub fn line(&self, name: &str) -> Result<Option<usize>, String> {
-        match &self.arguments[name] {
-            Value::Null => Ok(None),
-            value => match value.as_u64() {
-                Some(line) if line > 0 => Ok(Some(line as usize - 1)),
-                _ => Err(format!("{name} has to be a number from 1")),
-            },
-        }
+        line_in(&self.arguments, name)
+    }
+
+    fn is_set(&self, name: &str) -> bool {
+        self.arguments[name] == true
     }
 
     /// For what answers later by itself.
@@ -77,6 +93,51 @@ pub enum Outcome {
     Later,
     /// The answer comes from somewhere else.
     Taken,
+}
+
+fn line_in(arguments: &Value, name: &str) -> Result<Option<usize>, String> {
+    match &arguments[name] {
+        Value::Null => Ok(None),
+        value => match value.as_u64() {
+            Some(line) if line > 0 => Ok(Some(line as usize - 1)),
+            _ => Err(format!("{name} has to be a number from 1")),
+        },
+    }
+}
+
+/// The part of a text that `line`, `end_line` and `text` name.
+fn place_in(text: &str, arguments: &Value) -> Result<Range<usize>, String> {
+    let first = line_in(arguments, "line")?.ok_or("line is missing")?;
+    let last = line_in(arguments, "end_line")?.unwrap_or(first).max(first);
+    let mut starts = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1));
+    let start = starts.nth(first).ok_or("the file has fewer lines")?;
+    let rest = text[start..].match_indices('\n').nth(last - first);
+    let end = rest.map_or(text.len(), |(at, _)| start + at);
+    let lines = &text[start..end];
+    if let Some(part) = arguments["text"].as_str().filter(|part| !part.is_empty()) {
+        let part = part.replace("\r\n", "\n");
+        let at = lines.find(&part).ok_or_else(|| {
+            let shown: String = lines.trim().chars().take(200).collect();
+            format!("the text is not in line {}: {shown}", first + 1)
+        })?;
+        return Ok(start + at..start + at + part.len());
+    }
+    let indent = lines.len() - lines.trim_start().len();
+    let bare = lines.trim_end().len().max(indent);
+    match indent < bare {
+        true => Ok(start + indent..start + bare),
+        false => Err(format!("line {} is empty", first + 1)),
+    }
+}
+
+fn color_in(arguments: &Value, name: &str) -> Result<Option<Color>, String> {
+    match arguments[name].as_str() {
+        None => Ok(None),
+        Some(color) => match rune::hex(color) {
+            Some(color) => Ok(Some(color)),
+            None => Err(format!("{name} has to be like #rrggbb or #rrggbbaa")),
+        },
+    }
 }
 
 /// Tells texts apart, whether they are open or on the disk.
@@ -177,8 +238,17 @@ impl App {
     pub fn agent_called(&mut self, call: Call) {
         let path = call.arguments["path"].as_str().unwrap_or_default();
         let what = format!("{} {path}", call.tool).trim_end().to_owned();
-        self.agents.last = Some((call.agent, what));
+        // Agents share a connection with those that they start.
+        let agent = match call.arguments["as"].as_str().map(str::trim) {
+            Some(name) if !name.is_empty() => {
+                let name: String = name.chars().take(MAX_NAME).collect();
+                format!("{} / {name}", call.agent)
+            }
+            _ => call.agent,
+        };
+        self.agents.last = Some((agent.clone(), what));
         self.agents.waiting.push(Job {
+            agent,
             tool: call.tool,
             arguments: call.arguments,
             reply: Some(call.reply),
@@ -194,6 +264,8 @@ impl App {
     /// Opens or closes the way in for agents, and goes on with what they asked for.
     pub fn sync_agents(&mut self, tx: &mut Tx) {
         self.sync_door();
+        self.fade_paints();
+        self.agents.quiet = self.terminals.focused;
         for mut job in std::mem::take(&mut self.agents.waiting) {
             let answer = match self.run_tool(&mut job, tx) {
                 Ok(Outcome::Done(text)) => Ok(text),
@@ -209,6 +281,7 @@ impl App {
                 reply.send(answer);
             }
         }
+        self.agents.quiet = false;
         self.agents.not_opened.clear();
         if !self.agents.waiting.is_empty() && !self.agents.due {
             self.agents.due = true;
@@ -362,11 +435,20 @@ impl App {
         match job.tool.as_str() {
             "open_files" => Ok(Outcome::Done(self.list_open())),
             "read_file" => self.read_for_agent(job),
-            "edit_file" => self.edit_for_agent(job),
+            "edit_file" => self.edit_for_agent(job, tx),
             "create_file" => self.create_for_agent(job),
             "save_files" => self.save_for_agent(job, tx),
             "open_file" => self.open_for_agent(job, tx),
             "close_file" => self.close_for_agent(job, tx),
+            "undo_edit" => self.undo_for_agent(job, tx),
+            "show_files" => self.arrange_for_agent(job, tx),
+            "zoom" => self.zoom_for_agent(job),
+            "run_command" => self.command_for_agent(job, tx),
+            "highlight" => self.highlight_for_agent(job, tx),
+            "clear_highlights" => self.clear_for_agent(job),
+            "select_text" => self.select_for_agent(job, tx),
+            "find_in_file" => self.find_for_agent(job, tx),
+            "search_folder" => self.search_for_agent(job, tx),
             _ => self.ask_for_agent(job),
         }
     }
@@ -397,6 +479,17 @@ impl App {
         if out.is_empty() {
             return "No files are open".into();
         }
+        let doc = self.active_doc().filter(|doc| doc.path.is_some());
+        let selected = doc.map_or("", |doc| doc.edit.selected());
+        if !selected.is_empty() {
+            let shown: String = selected.chars().take(MAX_SELECTED).collect();
+            let rest = if shown.len() < selected.len() {
+                "\n…"
+            } else {
+                ""
+            };
+            out += &format!("\nThe selected text:\n{shown}{rest}\n");
+        }
         out
     }
 
@@ -423,7 +516,7 @@ impl App {
         Ok(Outcome::Taken)
     }
 
-    fn edit_for_agent(&mut self, job: &Job) -> Result<Outcome, String> {
+    fn edit_for_agent(&mut self, job: &Job, tx: &mut Tx) -> Result<Outcome, String> {
         let Some(id) = self.agent_doc(job)? else {
             return Ok(Outcome::Later);
         };
@@ -434,7 +527,9 @@ impl App {
         }
         let edits = plan(&doc.edit.text, &job.arguments["edits"])?;
         let count = edits.len();
-        doc.apply(edits);
+        let hunks = doc.apply_for_agent(&job.agent, edits);
+        self.watch(id, &hunks, Some(&job.agent), tx);
+        let doc = self.doc(id).ok_or("the file was closed")?;
         Ok(Outcome::Done(format!(
             "Made {count} change{}. Not saved yet. The version is {} now",
             if count == 1 { "" } else { "s" },
@@ -457,7 +552,7 @@ impl App {
         if doc.stamp.is_some() || !doc.edit.text.is_empty() {
             return Err(format!("{name} is there already"));
         }
-        doc.apply(vec![(0..0, text)]);
+        doc.apply_for_agent(&job.agent, vec![(0..0, text)]);
         Ok(Outcome::Done(format!(
             "Opened {name}. It is not on the disk before you save it"
         )))
@@ -506,15 +601,275 @@ impl App {
         let Some(id) = self.agent_doc(job)? else {
             return Ok(Outcome::Later);
         };
-        if job.arguments["show"] == true {
-            if self.has_dialog() {
-                return Err("The file is open, but the user is in a dialog".into());
-            }
+        if job.is_set("show") {
+            self.make_way(tx)?;
             let place = job.line("line")?.map(|line| Place::new(line, 0..0));
+            self.remember_place();
             self.show(id, place, tx);
             self.keep_tab(id);
         }
         Ok(Outcome::Done("It is open".into()))
+    }
+
+    /// Whether the window can show something else. A search that an agent has opened goes away.
+    fn make_way(&mut self, tx: &mut Tx) -> Result<(), String> {
+        if self.agents.searching && self.is_searching_folder() && self.prompt.is_none() {
+            self.close_picker(tx);
+        }
+        match self.has_dialog() {
+            true => Err("The user is in a dialog of kod, so nothing else can be shown now".into()),
+            false => Ok(()),
+        }
+    }
+
+    /// Marks what an agent has changed for a moment, and goes there if the user wants that.
+    fn watch(&mut self, id: DocId, hunks: &[Hunk], agent: Option<&str>, tx: &mut Tx) {
+        let Some(doc) = self.doc_mut(id) else { return };
+        let (mut first, mut grown, mut name) = (None, 0, agent);
+        for Hunk { old, new } in hunks {
+            let start = old.start.saturating_add_signed(grown);
+            grown += new.len() as isize - old.len() as isize;
+            let range = start..start + new.len();
+            first.get_or_insert(range.clone());
+            if !range.is_empty() {
+                let fresh = Paint {
+                    range,
+                    background: None,
+                    color: None,
+                    note: name.take().map(str::to_owned),
+                    until: Some(Instant::now() + paints::FRESH),
+                };
+                doc.paints.add(fresh, &doc.edit.text);
+            }
+        }
+        let Some(first) = first else { return };
+        self.spawn_after(paints::FRESH, || Message::AgentsDue);
+        if self.agents.follow && !self.has_dialog() {
+            self.show_place(id, first, tx);
+        }
+    }
+
+    /// Undoes the last change of an agent in the active document, or makes it again.
+    pub fn step_agent(&mut self, back: bool, tx: &mut Tx) {
+        let Some(id) = self.active else { return };
+        let Some(doc) = self.doc_mut(id) else { return };
+        let hunks = doc.step_agent(None, back);
+        match hunks.is_empty() {
+            true => self.notice = Some("No agent has changed this file since it was opened".into()),
+            false => self.watch(id, &hunks, None, tx),
+        }
+        self.focus_editor(tx);
+    }
+
+    fn undo_for_agent(&mut self, job: &Job, tx: &mut Tx) -> Result<Outcome, String> {
+        let name = job.text("path")?;
+        let path = self.agent_path(name)?;
+        let id = self.doc_at(&path).ok_or(format!("{name} is not open"))?.id;
+        let doc = self.doc_mut(id).ok_or("the file was closed")?;
+        let hunks = doc.step_agent(Some(&job.agent), true);
+        if hunks.is_empty() {
+            return Err("you have no change in this file to undo".into());
+        }
+        let version = version(&doc.edit.text);
+        self.watch(id, &hunks, Some(&job.agent), tx);
+        Ok(Outcome::Done(format!(
+            "Your last change is undone. Not saved yet. The version is {version} now"
+        )))
+    }
+
+    /// Shows files next to each other, so that the user can watch all of them.
+    fn arrange_for_agent(&mut self, job: &Job, tx: &mut Tx) -> Result<Outcome, String> {
+        let names = job.arguments["paths"].as_array();
+        let names = names.ok_or("paths is missing")?.iter();
+        let names: Vec<_> = names.filter_map(Value::as_str).collect();
+        if names.is_empty() || names.len() > panes::MAX_ARRANGED {
+            return Err(format!("paths has to have 1 to {}", panes::MAX_ARRANGED));
+        }
+        let mut docs = Vec::new();
+        for name in &names {
+            let path = self.agent_path(name)?;
+            docs.push(self.doc_for(name, path, false)?);
+        }
+        let Some(mut docs) = docs.into_iter().collect::<Option<Vec<_>>>() else {
+            return Ok(Outcome::Later);
+        };
+        let mut seen = HashSet::new();
+        docs.retain(|id| seen.insert(*id));
+        self.make_way(tx)?;
+        self.remember_place();
+        self.arrange(&docs, tx);
+        Ok(Outcome::Done(format!("The user sees {}", names.join(", "))))
+    }
+
+    fn zoom_for_agent(&mut self, job: &Job) -> Result<Outcome, String> {
+        let percent = job.arguments["percent"].as_u64();
+        let percent = percent.ok_or("percent is missing")?;
+        self.set_zoom(u16::try_from(percent).unwrap_or(u16::MAX));
+        Ok(Outcome::Done(format!(
+            "The zoom is {}% now",
+            self.zoom.percent
+        )))
+    }
+
+    fn command_for_agent(&mut self, job: &Job, tx: &mut Tx) -> Result<Outcome, String> {
+        let id = job.text("command")?;
+        let command = Command::from_id(id).filter(|c| kod_mcp::COMMANDS.contains(c));
+        let command = command.ok_or_else(|| format!("agents can't run {id}"))?;
+        self.make_way(tx)?;
+        if !self.can_run(command) {
+            return Err(format!("{} has nothing to act on now", command.title()));
+        }
+        self.run(command, tx);
+        Ok(Outcome::Done(format!("Done: {}", command.title())))
+    }
+
+    fn highlight_for_agent(&mut self, job: &Job, tx: &mut Tx) -> Result<Outcome, String> {
+        let Some(id) = self.agent_doc(job)? else {
+            return Ok(Outcome::Later);
+        };
+        let parts = job.arguments["parts"].as_array();
+        let parts = parts.filter(|parts| !parts.is_empty());
+        let doc = self.doc(id).ok_or("the file was closed")?;
+        let mut found = Vec::new();
+        for (index, part) in parts.ok_or("parts is missing")?.iter().enumerate() {
+            let read = || {
+                let note = part["note"].as_str().map(|note| {
+                    let words: Vec<_> = note.split_whitespace().collect();
+                    words.join(" ").chars().take(MAX_NOTE).collect()
+                });
+                Ok::<_, String>(Paint {
+                    range: place_in(&doc.edit.text, part)?,
+                    background: color_in(part, "background")?,
+                    color: color_in(part, "color")?,
+                    note,
+                    until: None,
+                })
+            };
+            found.push(read().map_err(|e| format!("part {}: {e}", index + 1))?);
+        }
+        let show = job.is_set("show");
+        if show {
+            self.make_way(tx)?;
+        }
+        let (first, count) = (found[0].range.clone(), found.len());
+        let doc = self.doc_mut(id).ok_or("the file was closed")?;
+        for paint in found {
+            doc.paints.add(paint, &doc.edit.text);
+        }
+        if show {
+            self.remember_place();
+            self.show_place(id, first, tx);
+        }
+        self.keep_tab(id);
+        let plural = if count == 1 { "" } else { "s" };
+        Ok(Outcome::Done(format!("Highlighted {count} part{plural}")))
+    }
+
+    fn clear_for_agent(&mut self, job: &Job) -> Result<Outcome, String> {
+        if job.arguments["path"].is_null() {
+            self.clear_paints();
+        } else {
+            let path = self.agent_path(job.text("path")?)?;
+            let mut docs = self.docs.iter_mut();
+            if let Some(doc) = docs.find(|doc| doc.path.as_ref() == Some(&path)) {
+                doc.paints = Paints::default();
+            }
+        }
+        Ok(Outcome::Done("Removed the highlights".into()))
+    }
+
+    fn select_for_agent(&mut self, job: &Job, tx: &mut Tx) -> Result<Outcome, String> {
+        let Some(id) = self.agent_doc(job)? else {
+            return Ok(Outcome::Later);
+        };
+        let doc = self.doc(id).ok_or("the file was closed")?;
+        let range = place_in(&doc.edit.text, &job.arguments)?;
+        self.make_way(tx)?;
+        self.remember_place();
+        self.show_bytes(id, range, tx);
+        self.keep_tab(id);
+        Ok(Outcome::Done("Selected it".into()))
+    }
+
+    /// How to search, and for what.
+    fn query_of(job: &Job) -> Result<(String, Options, Query), String> {
+        let options = Options {
+            case: job.is_set("match_case"),
+            word: job.is_set("whole_word"),
+            regex: job.is_set("regex"),
+        };
+        let text = job.text("query")?.to_owned();
+        let query = Query::new(&text, options)?.ok_or("query is empty")?;
+        Ok((text, options, query))
+    }
+
+    fn find_for_agent(&mut self, job: &Job, tx: &mut Tx) -> Result<Outcome, String> {
+        let (text, options, _) = Self::query_of(job)?;
+        let Some(id) = self.agent_doc(job)? else {
+            return Ok(Outcome::Later);
+        };
+        self.make_way(tx)?;
+        self.remember_place();
+        self.show(id, None, tx);
+        self.keep_tab(id);
+        self.find.search = None;
+        self.find.replacing = false;
+        self.find.options = options;
+        self.find.query = TextEdit::new(text);
+        self.show_find(tx);
+        self.find_typed(tx);
+        let doc = self.doc(id).ok_or("the file was closed")?;
+        let matches = &self.find.matches;
+        if matches.is_empty() {
+            return Ok(Outcome::Done("Nothing found".into()));
+        }
+        let mut lines: Vec<_> = matches.iter().map(|at| doc.line_at(at.start)).collect();
+        lines.dedup();
+        let mut out = format!("{} matches, which the user sees now\n", matches.len());
+        for &line in lines.iter().take(MAX_FOUND) {
+            let shown = doc.edit.text[doc.line(line)].trim();
+            let shown: String = shown.chars().take(200).collect();
+            out += &format!("{}\t{shown}\n", line + 1);
+        }
+        if lines.len() > MAX_FOUND {
+            out += &format!("and {} more lines\n", lines.len() - MAX_FOUND);
+        }
+        Ok(Outcome::Done(out))
+    }
+
+    fn search_for_agent(&mut self, job: &mut Job, tx: &mut Tx) -> Result<Outcome, String> {
+        let (text, options, query) = Self::query_of(job)?;
+        let root = self.root.clone().ok_or("no folder is open in kod")?;
+        if job.is_set("show") {
+            self.make_way(tx)?;
+            self.find.options = options;
+            self.find.replacing = false;
+            self.open_picker_with(PickerKind::Search, Source::None, &text, tx);
+            self.agents.searching = true;
+        }
+        let unsaved = self.docs.iter().filter(|doc| doc.dirty);
+        let unsaved = unsaved.filter_map(|doc| Some((doc.path.clone()?, doc.edit.text.clone())));
+        let unsaved = unsaved.collect();
+        let reply = job.take_reply()?;
+        let work = move || {
+            let found = search::search_folder(&root, &query, &unsaved, || false);
+            let mut out = String::new();
+            for one in found.matches.iter().take(MAX_FOUND) {
+                let shown: String = one.preview.trim_end().chars().take(200).collect();
+                out += &format!("{}:{}\t{shown}\n", one.path, one.line + 1);
+            }
+            let count = found.matches.len();
+            if count > MAX_FOUND {
+                let more = if found.truncated { "more than " } else { "" };
+                out += &format!("and {more}{} more\n", count - MAX_FOUND);
+            }
+            if out.is_empty() {
+                out = "Nothing found".into();
+            }
+            reply.send(Ok(out));
+        };
+        rune::task::spawn("kod-agent", work).map_err(|e| e.to_string())?;
+        Ok(Outcome::Taken)
     }
 
     fn close_for_agent(&mut self, job: &Job, tx: &mut Tx) -> Result<Outcome, String> {

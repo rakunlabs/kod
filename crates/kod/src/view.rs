@@ -38,6 +38,7 @@ use crate::lsp::{Origin, Show, What};
 use crate::menu;
 use crate::minimap;
 use crate::modes;
+use crate::paints;
 use crate::panes;
 use crate::peek;
 use crate::picker::{self, Choice, Picker, PickerKind, Source};
@@ -622,6 +623,7 @@ fn editor(
         .auto_close_pairs(true)
         .reveal_caret_on_focus(false)
         .text_highlights(name_colors(doc, colored, syntax))
+        .text_highlights(paints::marks(doc, k))
         .text_highlights(word_highlights(app, doc, k))
         .text_highlights(if active {
             find_highlights(app, k)
@@ -1056,7 +1058,6 @@ fn hover_card(app: &App, doc: &Doc, syntax: SyntaxTheme, k: &Kit, layer: &mut Ve
         .build_overlay(k, layer);
 }
 
-/// The other places of the name at the caret.
 /// The colors that a server gave. As highlights they change no layout, so that typing in a large
 /// file stays fast.
 fn name_colors(doc: &Doc, part: Range<usize>, syntax: SyntaxTheme) -> Vec<TextHighlight> {
@@ -1067,6 +1068,7 @@ fn name_colors(doc: &Doc, part: Range<usize>, syntax: SyntaxTheme) -> Vec<TextHi
         .collect()
 }
 
+/// The other places of the name at the caret.
 fn word_highlights(app: &App, doc: &Doc, k: &Kit) -> Vec<TextHighlight> {
     let places = doc.words.places(&doc.edit).iter();
     let places = places.filter(|_| app.active_view() == Some(doc.view));
@@ -1473,11 +1475,20 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     if let Some((agent, last)) = &app.agents.last {
         let agent = label(agent.clone()).color(k.c.text_accent);
-        right = right.child(
+        let click = match app.agents.follow {
+            true => "You follow its changes. Click to stop that.",
+            false => "Click to follow its changes.",
+        };
+        let agent = agent
+            .key("agent")
+            .role("button")
+            .help(format!("The last thing it did: {last}\n{click}"))
+            .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::FollowAgent, tx));
+        right = right.child(if app.agents.follow {
+            agent.fill(k.c.pressed)
+        } else {
             agent
-                .key("agent")
-                .help(format!("The last thing it did: {last}")),
-        );
+        });
     }
     let count = app.debug.breakpoints.count();
     if count > 0 {

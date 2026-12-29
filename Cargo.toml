@@ -42,6 +42,7 @@ tempfile = "3"
 toml = "1"
 toml_edit = "0.25"
 which = "8"
+yrs = { version = "0.28", default-features = false }
 
 [profile.dev]
 debug = "line-tables-only"

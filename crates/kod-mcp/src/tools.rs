@@ -1,6 +1,36 @@
 //! What agents are told about the tools. The window runs them.
 
+use kod_core::command::Command;
 use serde_json::{Value, json};
+
+/// The commands that agents can run. They only change what the window shows.
+pub const COMMANDS: &[Command] = &[
+    Command::GoBack,
+    Command::GoForward,
+    Command::NextProblem,
+    Command::NextTab,
+    Command::PreviousTab,
+    Command::SplitRight,
+    Command::SplitDown,
+    Command::MoveTab,
+    Command::NextPane,
+    Command::JoinPanes,
+    Command::Fold,
+    Command::Unfold,
+    Command::FoldAll,
+    Command::UnfoldAll,
+    Command::ToggleSidebar,
+    Command::ShowFiles,
+    Command::ShowGit,
+    Command::GitGraph,
+    Command::OpenChanges,
+    Command::FileHistory,
+    Command::TogglePreview,
+    Command::ToggleMinimap,
+    Command::ToggleWrap,
+    Command::PeekDefinition,
+    Command::PeekReferences,
+];
 
 /// Whether a tool changes something.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10,6 +40,11 @@ enum Effect {
 }
 
 fn tool(name: &str, effect: Effect, about: &str, properties: Value, required: &[&str]) -> Value {
+    let mut properties = properties;
+    properties["as"] = json!({
+        "type": "string",
+        "description": "Your own name, if another agent has started you, such as \"tests\". The user sees it, and your changes are undone apart from those of others",
+    });
     json!({
         "name": name,
         "description": about,
@@ -28,6 +63,25 @@ pub fn all() -> Vec<Value> {
     let line = json!({ "type": "integer", "minimum": 1 });
     let symbol =
         json!({ "type": "string", "description": "The name as it is written in that line" });
+    let part =
+        json!({ "type": "string", "description": "Only this text, which has to be in the lines" });
+    let ids: Vec<_> = COMMANDS.iter().map(|command| command.id()).collect();
+    let names = COMMANDS
+        .iter()
+        .map(|command| (command.id(), command.title()));
+    let commands: Vec<_> = names.map(|(id, title)| format!("{id}: {title}")).collect();
+    let options = |more: Value| {
+        let mut all = json!({
+            "query": { "type": "string" },
+            "match_case": { "type": "boolean" },
+            "whole_word": { "type": "boolean" },
+            "regex": { "type": "boolean" },
+        });
+        for (key, value) in more.as_object().into_iter().flatten() {
+            all[key] = value.clone();
+        }
+        all
+    };
     vec![
         tool(
             "open_files",
@@ -96,6 +150,94 @@ pub fn all() -> Vec<Value> {
             "Closes the tab of a file that has no unsaved changes.",
             json!({ "path": path }),
             &["path"],
+        ),
+        tool(
+            "undo_edit",
+            Changes,
+            "Undoes your own last change in an open file, also if others have changed it since.",
+            json!({ "path": path }),
+            &["path"],
+        ),
+        tool(
+            "show_files",
+            Reads,
+            "Shows 1 to 4 files next to each other to the user, in place of the splits that there \
+             are. Good before several agents work on them.",
+            json!({ "paths": { "type": "array", "minItems": 1, "maxItems": 4, "items": path } }),
+            &["paths"],
+        ),
+        tool(
+            "zoom",
+            Reads,
+            "Makes everything in the window larger or smaller. 100 is the normal size.",
+            json!({ "percent": { "type": "integer", "minimum": 50, "maximum": 300 } }),
+            &["percent"],
+        ),
+        tool(
+            "run_command",
+            Reads,
+            &format!(
+                "Runs a command of the editor that changes what the user sees. Those about the \
+                 text act on the active file, at the caret. {}",
+                commands.join(", ")
+            ),
+            json!({ "command": { "type": "string", "enum": ids } }),
+            &["command"],
+        ),
+        tool(
+            "highlight",
+            Reads,
+            "Colors parts of a file for the user, such as to explain code or to show what you talk \
+             about. The colors stay on their text until you or the user remove them. The file \
+             itself does not change.",
+            json!({
+                "path": path,
+                "parts": { "type": "array", "minItems": 1, "items": {
+                    "type": "object",
+                    "properties": {
+                        "line": line,
+                        "end_line": line,
+                        "text": part,
+                        "background": { "type": "string", "description": "Such as #ffcc0055. The last two digits make it transparent, so that the colors of the code stay readable" },
+                        "color": { "type": "string", "description": "Of the text, such as #ff8800" },
+                        "note": { "type": "string", "description": "A few words that are shown after the line" },
+                    },
+                    "required": ["line"],
+                }},
+                "show": { "type": "boolean", "description": "Take the user to the first part" },
+            }),
+            &["path", "parts"],
+        ),
+        tool(
+            "clear_highlights",
+            Reads,
+            "Removes the colors from a file, or from all files without a path.",
+            json!({ "path": path }),
+            &[],
+        ),
+        tool(
+            "select_text",
+            Changes,
+            "Takes the user to a place and selects it: whole lines, or a text in them. This moves \
+             the user's caret. Use highlight to only point at something.",
+            json!({ "path": path, "line": line, "end_line": line, "text": part }),
+            &["path", "line"],
+        ),
+        tool(
+            "find_in_file",
+            Changes,
+            "Opens the search of the editor for the user, with all matches marked in the file, and \
+             tells you their lines.",
+            options(json!({ "path": path })),
+            &["path", "query"],
+        ),
+        tool(
+            "search_folder",
+            Reads,
+            "Searches all files of the folder, with changes that are not saved yet. With show, the \
+             user sees the list of matches too.",
+            options(json!({ "show": { "type": "boolean" } })),
+            &["query"],
         ),
         tool(
             "problems",

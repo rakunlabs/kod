@@ -81,7 +81,9 @@ impl App {
 
     pub fn show_find(&mut self, tx: &mut Tx) {
         self.find.open = true;
-        tx.focus_when_shown(FIND_KEY, false);
+        if !self.agents.quiet {
+            tx.focus_when_shown(FIND_KEY, false);
+        }
     }
 
     pub fn open_replace(&mut self, tx: &mut Tx) {

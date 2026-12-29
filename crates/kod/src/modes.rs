@@ -192,7 +192,7 @@ impl Doc {
         let command = self.commands.iter().find(|command| command.end == steps);
         let to = command.map_or(steps.saturating_sub(1), |command| command.start);
         for _ in to..steps {
-            self.edit.undo();
+            self.undo_own(true);
         }
         self.changed();
     }
@@ -202,7 +202,7 @@ impl Doc {
         let command = self.commands.iter().find(|command| command.start == steps);
         let to = command.map_or(steps + 1, |command| command.end);
         for _ in steps..to {
-            self.edit.redo();
+            self.undo_own(false);
         }
         self.changed();
     }

@@ -53,6 +53,9 @@ const EDIT: Entries = &[
     Some(Command::Format),
     Some(Command::Rename),
     Some(Command::FixProblem),
+    None,
+    Some(Command::UndoAgent),
+    Some(Command::RedoAgent),
 ];
 
 const SELECTION: Entries = &[
@@ -83,6 +86,9 @@ const VIEW: Entries = &[
     Some(Command::ToggleMinimap),
     Some(Command::TogglePreview),
     Some(Command::RefreshFiles),
+    None,
+    Some(Command::FollowAgent),
+    Some(Command::ClearHighlights),
     None,
     Some(Command::Fold),
     Some(Command::Unfold),

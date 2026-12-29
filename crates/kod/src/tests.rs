@@ -4290,7 +4290,7 @@ fn an_agent_edits_files_that_are_open() {
     let again = ask_agent(&mut rt, "edit_file", edit).unwrap_err();
     assert!(again.contains("has changed"), "{again}");
     command(&mut rt, 'z');
-    assert_eq!(rt.state.docs[0].edit.text, "xone two\n");
+    assert_eq!(rt.state.docs[0].edit.text, "one three\n");
 
     // Reading opens no tab, and editing opens one behind the others.
     ask_agent(&mut rt, "read_file", json!({ "path": root.join("b.txt") })).unwrap();
@@ -4416,4 +4416,267 @@ fn the_setting_for_updates_is_on_the_about_page() {
     assert!(rt.find("about-update").is_some());
     assert!(rt.find("setting-check_updates").is_some());
     assert!(rt.find("section-Updates").is_none());
+}
+
+/// Has an agent replace a text that is in `a.txt` once.
+fn agent_edits(rt: &mut Runtime<App>, old: &str, new: &str) {
+    let edits = serde_json::json!([{ "old_text": old, "new_text": new }]);
+    let edit = serde_json::json!({ "path": "a.txt", "edits": edits });
+    ask_agent(rt, "edit_file", edit).unwrap();
+}
+
+fn folder_with(text: &str) -> (tempfile::TempDir, Runtime<App>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("a.txt"), text).unwrap();
+    fs::write(root.join("b.txt"), "other two\n").unwrap();
+    let mut rt = open(&[&root, &root.join("a.txt")]);
+    wait(&mut rt, "the file", |app| app.active.is_some());
+    (dir, rt)
+}
+
+#[test]
+fn the_user_and_agents_undo_their_own_changes() {
+    use serde_json::json;
+    let (_dir, mut rt) = folder_with("one\ntwo\nthree\n");
+    let text = |rt: &Runtime<App>| rt.state.docs[0].edit.text.clone();
+    type_text(&mut rt, "A");
+    press(&mut rt, Key::Down, Mods::NONE);
+    type_text(&mut rt, "B");
+    assert_eq!(text(&rt), "Aone\ntBwo\nthree\n");
+    agent_edits(&mut rt, "three", "3");
+    agent_edits(&mut rt, "one", "1");
+    assert_eq!(text(&rt), "A1\ntBwo\n3\n");
+    assert_eq!(selected(&rt), (5, 5), "the caret stays on its text");
+    type_text(&mut rt, "C");
+    // Also what was typed before the agent came.
+    command(&mut rt, 'z');
+    assert_eq!(text(&rt), "A1\ntBwo\n3\n");
+    command(&mut rt, 'z');
+    assert_eq!(text(&rt), "A1\ntwo\n3\n");
+    command(&mut rt, 'z');
+    assert_eq!(text(&rt), "1\ntwo\n3\n");
+    command(&mut rt, 'z');
+    assert_eq!(text(&rt), "1\ntwo\n3\n");
+    press(
+        &mut rt,
+        Key::Command('z'),
+        Mods {
+            shift: true,
+            ..Mods::CMD
+        },
+    );
+    assert_eq!(text(&rt), "A1\ntwo\n3\n");
+
+    let run = |rt: &mut Runtime<App>, what| {
+        rt.update(|app, tx| app.run(what, tx));
+        rt.frame(1.0 / 60.0);
+    };
+    use kod_core::command::Command::{RedoAgent, UndoAgent};
+    run(&mut rt, UndoAgent);
+    assert_eq!(text(&rt), "Aone\ntwo\n3\n");
+    run(&mut rt, UndoAgent);
+    assert_eq!(text(&rt), "Aone\ntwo\nthree\n");
+    assert!(!rt.state.can_run(UndoAgent));
+    run(&mut rt, RedoAgent);
+    assert_eq!(text(&rt), "Aone\ntwo\n3\n");
+    let undo = ask_agent(&mut rt, "undo_edit", json!({ "path": "a.txt" }));
+    assert!(undo.unwrap().contains("undone"));
+    assert_eq!(text(&rt), "Aone\ntwo\nthree\n");
+    let undo = ask_agent(&mut rt, "undo_edit", json!({ "path": "a.txt" }));
+    assert!(undo.is_err());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn undoing_in_vim_leaves_out_what_agents_did() {
+    let (_dir, mut rt) = folder_with("one two\nthree\n");
+    rt.state.modes.set_style(kod_core::modal::Style::Vim);
+    let text = |rt: &Runtime<App>| rt.state.docs[0].edit.text.clone();
+    type_text(&mut rt, "dw");
+    agent_edits(&mut rt, "three", "3");
+    type_text(&mut rt, "x");
+    assert_eq!(text(&rt), "wo\n3\n");
+    type_text(&mut rt, "u");
+    assert_eq!(text(&rt), "two\n3\n");
+    type_text(&mut rt, "u");
+    assert_eq!(text(&rt), "one two\n3\n");
+    press(&mut rt, Key::Command('r'), Mods::CMD);
+    assert_eq!(text(&rt), "two\n3\n");
+}
+
+#[test]
+fn an_agent_changes_a_file_in_two_panes() {
+    let (_dir, mut rt) = folder_with("one\ntwo\n");
+    rt.update(|app, tx| app.run(kod_core::command::Command::SplitRight, tx));
+    rt.settle_all();
+    agent_edits(&mut rt, "one", "1");
+    rt.settle_all();
+    let doc = &rt.state.docs[0];
+    assert_eq!(doc.twins.len(), 1);
+    assert_eq!(doc.twins[0].edit.text, "1\ntwo\n");
+    assert_eq!(doc.edit.text, "1\ntwo\n");
+}
+
+#[test]
+fn an_agent_shows_things_to_the_user() {
+    use serde_json::json;
+    let (_dir, mut rt) = folder_with("one two\n  three\ntwo\n");
+    let select = json!({ "path": "a.txt", "line": 2 });
+    ask_agent(&mut rt, "select_text", select).unwrap();
+    assert_eq!(rt.state.docs[0].edit.selected(), "three");
+    let list = ask_agent(&mut rt, "open_files", json!({})).unwrap();
+    assert!(list.ends_with("The selected text:\nthree\n"), "{list}");
+    let select = json!({ "path": "b.txt", "line": 1, "text": "two" });
+    ask_agent(&mut rt, "select_text", select).unwrap();
+    assert_eq!(rt.state.active_doc().unwrap().edit.selected(), "two");
+    let select = json!({ "path": "b.txt", "line": 1, "text": "2" });
+    assert!(ask_agent(&mut rt, "select_text", select).is_err());
+
+    let find = json!({ "path": "a.txt", "query": "TWO" });
+    let found = ask_agent(&mut rt, "find_in_file", find).unwrap();
+    assert_eq!(
+        found,
+        "2 matches, which the user sees now\n1\tone two\n3\ttwo\n"
+    );
+    assert!(rt.state.find.open);
+    assert_eq!(rt.state.active_doc().unwrap().name(), "a.txt");
+    let search = json!({ "query": "tw.", "regex": true, "show": true });
+    let found = ask_agent(&mut rt, "search_folder", search).unwrap();
+    assert_eq!(
+        found,
+        "a.txt:1\tone two\na.txt:3\ttwo\nb.txt:1\tother two\n"
+    );
+    assert!(rt.state.is_searching_folder());
+
+    // The search that the agent has opened makes way.
+    let parts = json!([
+        { "line": 1, "text": "two", "background": "#ffcc0055", "note": "here" },
+        { "line": 2, "color": "#ff0000" },
+    ]);
+    let mark = json!({ "path": "a.txt", "parts": parts, "show": true });
+    ask_agent(&mut rt, "highlight", mark).unwrap();
+    assert!(rt.state.picker.is_none());
+    let notes = |rt: &Runtime<App>| {
+        let doc = &rt.state.docs[0];
+        let notes = doc.paints.notes(doc);
+        notes
+            .map(|(line, note, _)| (line, note))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(notes(&rt), [(0, "here".into())]);
+    agent_edits(&mut rt, "one", "0\n1");
+    // The name of who made a change is there for a moment.
+    assert_eq!(notes(&rt), [(1, "here".into()), (0, "Bot".into())]);
+    let bad = json!({ "path": "a.txt", "parts": [{ "line": 1, "color": "red" }] });
+    assert!(ask_agent(&mut rt, "highlight", bad).is_err());
+    ask_agent(&mut rt, "clear_highlights", json!({})).unwrap();
+    assert!(rt.state.docs[0].paints.is_empty());
+}
+
+#[test]
+fn an_agent_arranges_the_window() {
+    use serde_json::json;
+    let (dir, mut rt) = folder_with("one\n");
+    for name in ["c.txt", "d.txt", "e.txt"] {
+        fs::write(dir.path().join(name), name).unwrap();
+    }
+    let paths = json!({ "paths": ["b.txt", "a.txt", "c.txt", "d.txt"] });
+    ask_agent(&mut rt, "show_files", paths).unwrap();
+    rt.settle_all();
+    let shown = |rt: &Runtime<App>| {
+        let mut names: Vec<_> = rt.state.all_shown().map(|doc| doc.name()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(shown(&rt), ["a.txt", "b.txt", "c.txt", "d.txt"]);
+    assert_eq!(rt.state.active_doc().unwrap().name(), "b.txt");
+    let paths = json!({ "paths": ["e.txt", "a.txt"] });
+    ask_agent(&mut rt, "show_files", paths).unwrap();
+    assert_eq!(shown(&rt), ["a.txt", "e.txt"]);
+    let many = json!({ "paths": ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] });
+    assert!(ask_agent(&mut rt, "show_files", many).is_err());
+
+    ask_agent(&mut rt, "zoom", json!({ "percent": 150 })).unwrap();
+    assert_eq!(rt.state.zoom.percent, 150);
+    ask_agent(&mut rt, "zoom", json!({ "percent": 9000 })).unwrap();
+    assert_eq!(rt.state.zoom.percent, 300);
+    ask_agent(&mut rt, "run_command", json!({ "command": "pane.join" })).unwrap();
+    assert!(!rt.state.is_split());
+    for command in ["app.quit", "git.push", "nonsense"] {
+        assert!(ask_agent(&mut rt, "run_command", json!({ "command": command })).is_err());
+    }
+}
+
+#[test]
+fn agents_that_an_agent_starts_have_their_own_steps() {
+    use serde_json::json;
+    let (_dir, mut rt) = folder_with("one\ntwo\n");
+    for (name, old, new) in [("x", "one", "1"), ("y", "two", "2")] {
+        let edits = json!([{ "old_text": old, "new_text": new }]);
+        let edit = json!({ "path": "a.txt", "edits": edits, "as": name });
+        ask_agent(&mut rt, "edit_file", edit).unwrap();
+    }
+    assert_eq!(rt.state.agents.last.as_ref().unwrap().0, "Bot / y");
+    let undo = json!({ "path": "a.txt", "as": "x" });
+    ask_agent(&mut rt, "undo_edit", undo.clone()).unwrap();
+    assert_eq!(
+        rt.state
+            .docs
+            .iter()
+            .find(|doc| doc.name() == "a.txt")
+            .unwrap()
+            .edit
+            .text,
+        "one\n2\n"
+    );
+    assert!(ask_agent(&mut rt, "undo_edit", undo).is_err());
+}
+
+#[test]
+fn a_shared_text_stays_the_same_whatever_happens() {
+    let (_dir, mut rt) = folder_with("one\ntwo ğ\nthree\n");
+    let mut seed = 12345_usize;
+    let mut next = move |most: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % most.max(1)
+    };
+    for _ in 0..400 {
+        let doc = &mut rt.state.docs[0];
+        let text = doc.edit.text.clone();
+        let mut place = || text.floor_char_boundary(next(text.len() + 1));
+        let (a, b) = (place(), place());
+        let (start, end) = (
+            a.min(b),
+            a.max(b).min(text.floor_char_boundary(a.min(b) + 5)),
+        );
+        match next(8) {
+            0 => {
+                doc.undo_own(true);
+                doc.changed();
+            }
+            1 => {
+                doc.undo_own(false);
+                doc.changed();
+            }
+            2 => drop(doc.step_agent(None, true)),
+            3 => drop(doc.step_agent(None, false)),
+            4 | 5 => {
+                let name = ["x", "y"][next(2)];
+                doc.apply_for_agent(name, vec![(start..end.max(start), "ağ".into())]);
+            }
+            _ => {
+                doc.edit.set_selection(start, end.max(start));
+                doc.edit.insert(["q", "\n", "", "ş"][next(4)]);
+                doc.changed();
+            }
+        }
+        let len = doc.edit.text.len();
+        for caret in doc.edit.carets() {
+            assert!(caret.focus <= len && doc.edit.text.is_char_boundary(caret.focus));
+        }
+        rt.frame(1.0 / 60.0);
+    }
 }

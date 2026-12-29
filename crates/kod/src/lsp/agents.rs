@@ -27,7 +27,7 @@ pub enum Want {
     /// Finds the function or type to ask more about.
     Prepare(What),
     Places(What),
-    Rename(Revisions),
+    Rename(Revisions, String),
 }
 
 fn what(name: &str) -> Option<What> {
@@ -193,7 +193,7 @@ impl App {
             ),
             "rename_symbol" => {
                 let more = json!({ "newName": job.text("new_name")? });
-                let want = Want::Rename(self.revisions());
+                let want = Want::Rename(self.revisions(), job.agent.clone());
                 self.ask_about(job, "textDocument/rename", |c| c.rename, want, more)
             }
             tool => Err(format!("there is no tool {tool}")),
@@ -333,7 +333,7 @@ impl App {
                 places.dedup();
                 self.tell_places(places, encoding, reply);
             }
-            Want::Rename(revisions) => {
+            Want::Rename(revisions, agent) => {
                 let files = kod_lsp::workspace_edit(result, &paths).unwrap_or_default();
                 let names = files.iter().map(|file| {
                     let open = |doc: &Doc| {
@@ -356,7 +356,7 @@ impl App {
                     return reply.send(Err("The language server can't rename this".into()));
                 }
                 let notice = self.notice.take();
-                if self.change_files(id, result, Some(&revisions)) {
+                if self.change_files(id, result, Some(&revisions), Some(&agent)) {
                     self.notice = notice;
                     return reply.send(Ok(names));
                 }

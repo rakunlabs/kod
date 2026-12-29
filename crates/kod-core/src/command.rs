@@ -294,6 +294,10 @@ commands! {
     ToggleMinimap, "view.toggle_minimap", "Toggle Minimap", [];
     ToggleWrap, "view.toggle_wrap", "Toggle Line Wrap", ["alt+z"];
     TogglePreview, "view.toggle_preview", "Toggle Preview", ["mod+shift+v"];
+    UndoAgent, "agent.undo", "Undo Agent's Last Change", [];
+    RedoAgent, "agent.redo", "Redo Agent's Last Change", [];
+    FollowAgent, "agent.follow", "Follow Agent", [];
+    ClearHighlights, "agent.clear_highlights", "Clear Agent's Highlights", [];
     ToggleTerminal, "terminal.toggle", "Toggle Terminal", ["ctrl+`", "mod+j"];
     NewTerminal, "terminal.new", "New Terminal", ["ctrl+shift+`"];
     MaximizeTerminal, "terminal.maximize", "Maximize or Restore Terminal", [];

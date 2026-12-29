@@ -6,4 +6,5 @@ mod tools;
 mod window;
 
 pub use server::serve;
+pub use tools::COMMANDS;
 pub use window::{Answer, Call, Door, Reply};

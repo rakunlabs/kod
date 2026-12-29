@@ -498,7 +498,7 @@ impl App {
                     .sort_by_key(|mark| (mark.range.start, mark.severity));
             }
             Event::Edit(edit) => {
-                self.change_files(id, &edit, None);
+                self.change_files(id, &edit, None, None);
             }
             Event::Response {
                 id: request,
@@ -635,7 +635,7 @@ impl App {
                 self.places_came(pending.server, pending.doc, asked, &result);
             }
             Purpose::Rename { revisions } => {
-                self.change_files(pending.server, &result, Some(&revisions));
+                self.change_files(pending.server, &result, Some(&revisions), None);
             }
             Purpose::Actions { revisions } => {
                 self.actions_came(pending.server, revisions, &result, tx);

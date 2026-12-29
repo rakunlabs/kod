@@ -18,6 +18,8 @@ use crate::view::TAB_BAR_HEIGHT;
 
 /// A tab that is dropped this near to an edge gets a new pane there.
 const EDGE: f32 = 0.25;
+/// Four make two rows of two.
+pub const MAX_ARRANGED: usize = 4;
 
 pub struct Panes {
     pub layout: Layout,
@@ -233,6 +235,7 @@ impl Doc {
         copy!(dirty);
         copy!(marks);
         copy!(changes);
+        copy!(paints);
         changed |= twin.words.copy_colors(&self.words);
         changed |= twin.hints.copy(&self.hints);
         changed |= twin.runs.copy(&self.runs);
@@ -568,6 +571,28 @@ impl App {
         self.activate_in(id, to);
         self.settle_panes(at, tx);
         self.select(id, tx);
+    }
+
+    /// Shows documents next to each other, up to [`MAX_ARRANGED`], in place of the splits there are.
+    pub fn arrange(&mut self, ids: &[DocId], tx: &mut Tx) {
+        self.join_panes(tx);
+        let mut panes = vec![0];
+        for (index, &id) in ids.iter().enumerate().skip(1) {
+            let (from, side) = match index {
+                1 => (panes[0], Side::Right),
+                2 => (panes[1], Side::Down),
+                _ => (panes[0], Side::Down),
+            };
+            let new = self.panes.split(from, side);
+            panes.push(new);
+            self.move_to(id, 0, new, tx);
+        }
+        for &id in ids {
+            self.keep_tab(id);
+        }
+        if let Some(&first) = ids.first() {
+            self.select(first, tx);
+        }
     }
 
     fn join_panes(&mut self, tx: &mut Tx) {

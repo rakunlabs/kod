@@ -151,7 +151,7 @@ impl App {
             return;
         };
         let made = action.edit.is_null()
-            || self.change_files(offers.server, &action.edit, Some(&offers.revisions));
+            || self.change_files(offers.server, &action.edit, Some(&offers.revisions), None);
         if let Some(command) = action.command.clone().filter(|_| made) {
             self.ask(
                 id,
@@ -164,12 +164,14 @@ impl App {
     }
 
     /// Makes a server's changes: to open files in the editor, and to others on disk. Makes none
-    /// when an open file is no longer what the server saw. Returns whether it made them.
+    /// when an open file is no longer what the server saw. Returns whether it made them. `agent` is
+    /// who asked for them, if it was not the user.
     pub(super) fn change_files(
         &mut self,
         id: ServerId,
         edit: &Value,
         revisions: Option<&Revisions>,
+        agent: Option<&str>,
     ) -> bool {
         let Some(server) = self.lsp.server(id) else {
             return false;
@@ -204,8 +206,14 @@ impl App {
         }
         for (id, file) in open {
             if let Some(doc) = self.doc_mut(id) {
-                let edits = bytes_of(file.edits, &doc.edit.text, encoding);
-                doc.apply(edits);
+                let mut edits = bytes_of(file.edits, &doc.edit.text, encoding);
+                match agent {
+                    Some(agent) => {
+                        edits.sort_by_key(|(range, _)| (range.start, range.end));
+                        doc.apply_for_agent(agent, edits);
+                    }
+                    None => doc.apply(edits),
+                }
             }
         }
         if !closed.is_empty() {

@@ -85,7 +85,7 @@ impl Stops {
     }
 
     /// Follows a change of the text in `range` to one of the length `len`.
-    fn replaced(&mut self, range: Range<usize>, len: usize) {
+    pub fn replaced(&mut self, range: Range<usize>, len: usize) {
         let moved = |at: usize| at - range.len() + len;
         let mut active = self.active;
         let mut index = 0;

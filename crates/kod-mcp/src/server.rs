@@ -16,7 +16,11 @@ const INSTRUCTIONS: &str = "\
 These tools use the kod editor that the user has open. They see text that is not saved yet, and the \
 language servers that already run there. Prefer them over editing files on disk, so that the user \
 sees each change and can undo it. Edits are not saved until you call save_files. Other people and \
-agents can work in the same files, so read a part again if an edit does not fit. Paths are relative \
+agents can work in the same files, so read a part again if an edit does not fit. The user \
+may watch you work or ask what something does: then use highlight, select_text and find_in_file to \
+show the places that you talk about, and zoom, show_files and run_command to arrange the window. If \
+you start other agents, tell each to pass a name of its own in \"as\", so that the user can tell \
+them apart. Paths are relative \
 to the folder that is open in kod. Lines are counted from 1.";
 
 /// Answers an agent until `input` ends. `dir` is where windows leave their addresses, and `folder`

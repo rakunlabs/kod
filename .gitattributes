@@ -1,1 +1,1 @@
-scripts/kod text eol=lf
+scripts/* text eol=lf

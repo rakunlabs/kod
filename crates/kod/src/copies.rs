@@ -14,13 +14,13 @@ use crate::app::{App, Message};
 /// How many pieces are asked for at once.
 const AT_ONCE: usize = 4;
 /// The smallest and the largest piece of a file.
-const PIECE: (u32, u32) = (64 * 1024, 512 * 1024);
+pub const PIECE: (u32, u32) = (64 * 1024, 512 * 1024);
 /// Pieces get larger when they come faster than this, and smaller when they take longer than the
 /// other one. All that is on its way holds up what others type about that long.
 const FAST: Duration = Duration::from_millis(150);
 const SLOW: Duration = Duration::from_millis(400);
 /// How often to start again with a file that changes in the meantime.
-const TRIES: usize = 5;
+pub const TRIES: usize = 5;
 /// How many of the files that are missing to name.
 const NAMED: usize = 3;
 
@@ -321,7 +321,7 @@ impl App {
         };
         let from = piece.from;
         let ask = |path| Question::Copy { path, from, length };
-        self.ask_room(&path, ask, move |answer| {
+        self.ask_room(&path, ask, move |_, answer| {
             let result = match answer {
                 Answer::Copied(result) => result,
                 Answer::Failed(e) => Err(e),
@@ -345,7 +345,7 @@ impl App {
             return;
         };
         copying.bytes += written.bytes;
-        copying.length = next_length(copying.length, &written);
+        copying.length = next_length(copying.length, written.bytes, written.took);
         match written.next {
             Some(piece) => self.ask_piece(piece),
             None => {
@@ -372,10 +372,10 @@ impl App {
 }
 
 /// How large a piece should be after another one has come.
-fn next_length(length: u32, written: &Written) -> u32 {
-    let length = match written.took {
+pub fn next_length(length: u32, bytes: u64, took: Duration) -> u32 {
+    let length = match took {
         // Small files say nothing about large pieces.
-        took if took < FAST && written.bytes >= length.into() => length * 2,
+        took if took < FAST && bytes >= length.into() => length * 2,
         took if took > SLOW => length / 2,
         _ => length,
     };
@@ -492,11 +492,8 @@ mod tests {
 
     #[test]
     fn pieces_fit_the_connection() {
-        let after = |length, bytes, millis| {
-            let took = Duration::from_millis(millis);
-            let next = None;
-            next_length(length, &Written { bytes, took, next })
-        };
+        let after =
+            |length, bytes, millis| next_length(length, bytes, Duration::from_millis(millis));
         let (least, most) = PIECE;
         assert_eq!(after(least, least.into(), 10), least * 2);
         assert_eq!(after(least, 100, 10), least);

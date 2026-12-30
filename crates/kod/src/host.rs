@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::channel;
+use std::sync::Arc;
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
 
 use kod_core::session::{create_private, write_private};
@@ -12,6 +13,10 @@ use kod_lang::Registry;
 use kod_room::{Access, Event, Identity, Rights, ToGuest, ToHost, host_alone, wait_for_end};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+mod desk;
+
+use desk::{Desk, LOOK_EVERY, Place};
 
 use crate::helpers::remember;
 use crate::scm::full_path;
@@ -21,6 +26,8 @@ const HELP: &str = "\
 Keeps a room for a folder open without a window
 
 Usage: kod host [OPTIONS] [FOLDER]
+       kod host --people [FOLDER]
+       kod host --remove WHO [FOLDER]
 
 It prints the link to the room, which stays the same the next time. Changes are saved by themselves.
 End it with Ctrl+C. Guests wait for it to come back.
@@ -32,6 +39,9 @@ Options:
       --server ADDRESS  The server to use, in place of the one in the settings
       --trust           Trust the folder, as in the window. Language servers only run then, as
                         they can run code from it
+      --people          Show who is in the room that is open now, with their numbers
+      --remove WHO      Remove somebody by name or number from the room that is open now. The link
+                        changes, so that they can't come back. The others stay
       --new-link        Make a new room, so that nobody can come in with the old link
   -h, --help            Show this help";
 
@@ -45,6 +55,8 @@ struct Options {
     server: Option<String>,
     new_link: bool,
     trust: bool,
+    people: bool,
+    remove: Option<String>,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -57,6 +69,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--no-copies" => options.no_copies = true,
             "--trust" => options.trust = true,
             "--new-link" => options.new_link = true,
+            "--people" => options.people = true,
+            "--remove" => options.remove = Some(value()?),
             "--server" => options.server = Some(value()?),
             "--agents" => {
                 options.agents = Some(match value()?.as_str() {
@@ -76,16 +90,18 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     Ok(options)
 }
 
+/// The name of the files for the room of a folder.
+fn name_of(root: &Path) -> String {
+    let hash = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    let bytes = hash[..16].iter();
+    bytes.map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Reads who owns the room of a folder, or makes a new one. The room is only open once at a time, as
 /// long as the file is kept.
-fn identity(dir: &Path, root: &Path, new: bool) -> Result<(Identity, File), String> {
+fn identity(dir: &Path, name: &str, new: bool) -> Result<(Identity, File), String> {
     let failed = |e: io::Error| format!("Could not keep the room in {}: {e}", dir.display());
     create_private(dir).map_err(failed)?;
-    let hash = Sha256::digest(root.as_os_str().as_encoded_bytes());
-    let name: String = hash[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
     let lock = File::create(dir.join(format!("{name}.lock"))).map_err(failed)?;
     match lock.try_lock() {
         Ok(()) => {}
@@ -132,13 +148,31 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
         return Err(format!("{folder} is not a folder"));
     }
     let config = config.ok_or("there is no folder for settings")?;
+    let (rooms, name) = (config.join("rooms"), name_of(&root));
+    let place = Place::new(&rooms, name.clone());
+    if let Some(who) = &options.remove {
+        let (name, link) = place.ask_remove(who)?;
+        println!("{name} was removed. The link is another one now:\n\n{link}\n");
+        println!("Whoever is in the room stays. Others need the new link.");
+        return Ok(());
+    }
+    if options.people {
+        let people = place.people()?;
+        if people.is_empty() {
+            println!("Nobody is here");
+        }
+        for person in people {
+            println!("{}  {}", person.id, person.name);
+        }
+        return Ok(());
+    }
     let settings = settings::read(&config)?;
     let rights = Rights {
         write: !options.read_only,
         agents: options.agents.unwrap_or(settings.room_agents),
     };
     let server = options.server.unwrap_or(settings.online_server);
-    let (identity, _lock) = identity(&config.join("rooms"), &root, options.new_link)?;
+    let (identity, _lock) = identity(&rooms, &name, options.new_link)?;
 
     let mut languages = Registry::builtin();
     for e in languages.load_dir(&config.join("languages")) {
@@ -146,6 +180,7 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
     }
     let (sender, events) = channel();
     let tell = move |event| drop(sender.send(event));
+    let mut desk = Desk::new(place, identity.clone());
     let (room, invite) = host_alone(root.clone(), rights, &server, languages, identity, tell)?;
     let trusted = options.trust || is_trusted(&config, &root);
     room.send(ToHost::Copies(settings.room_copies && !options.no_copies));
@@ -157,14 +192,27 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
         println!("Language servers are off, as the folder is not trusted. --trust turns them on.");
     }
     let state = config.join("state.json");
+    let room = Arc::new(room);
+    let own = Arc::clone(&room);
     let watch = thread::spawn(move || {
         let mut here = BTreeSet::new();
         let mut last = String::new();
-        for event in events {
+        loop {
+            if let Some(who) = desk.look() {
+                own.remove(who);
+            }
+            let event = match events.recv_timeout(LOOK_EVERY) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    unreachable!("the room says when it is closed")
+                }
+            };
             let line = match event {
                 Event::Online => "Connected to the server".into(),
                 Event::Offline(why) => why,
                 Event::People(people) => {
+                    desk.people_changed(&people);
                     let now: BTreeSet<_> = people.into_iter().map(|p| (p.id, p.name)).collect();
                     for (_, name) in now.difference(&here) {
                         println!("{name} is here");
@@ -183,7 +231,11 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
                     }
                     continue;
                 }
-                Event::Message(_) | Event::Invite(_) => continue,
+                Event::Invite(invite) => {
+                    desk.link_changed(&invite);
+                    continue;
+                }
+                Event::Message(_) => continue,
             };
             // The same reason again and again says nothing.
             if line != last {
@@ -191,7 +243,6 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
                 last = line;
             }
         }
-        unreachable!("the room says when it is closed")
     });
     // The room can also end by itself.
     let (ended, end) = channel();
@@ -230,7 +281,13 @@ mod tests {
         assert_eq!(options.folder.as_deref(), Some("x"));
         assert_eq!(options.agents, Some(Access::Off));
         assert_eq!(options.server.as_deref(), Some("s"));
-        for bad in [&["--agents", "x"][..], &["--server"], &["a", "b"], &["--x"]] {
+        for bad in [
+            &["--agents", "x"][..],
+            &["--server"],
+            &["--remove"],
+            &["a", "b"],
+            &["--x"],
+        ] {
             assert!(of(bad).is_err(), "{bad:?}");
         }
     }
@@ -239,7 +296,7 @@ mod tests {
     fn a_room_stays_the_same() {
         let dir = tempfile::tempdir().unwrap();
         let of = |root: &str, new| {
-            let found = identity(dir.path(), Path::new(root), new);
+            let found = identity(dir.path(), &name_of(Path::new(root)), new);
             found.map(|(own, lock)| (serde_json::to_string(&own).unwrap(), lock))
         };
         let (first, lock) = of("/a", false).unwrap();

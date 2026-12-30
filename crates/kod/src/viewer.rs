@@ -9,17 +9,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
-use kod_room::{Answer, Question};
+use kod_room::{Answer, Copied, Digest, Question};
 use rune::{Color, El, Image, ImageCache, ImageError, Pixels, ScrollPos, ScrollSpec, Tx, col};
 use rune_kit::Kit;
 use rune_kit::syntax::SyntaxTheme;
 
 use crate::app::{App, Doc, DocId, Message};
+use crate::copies::{PIECE, TRIES, next_length};
 use crate::graph;
 use crate::history;
 use crate::online::{is_remote, shown_path};
@@ -28,6 +30,8 @@ use crate::rebase;
 use crate::settings;
 
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Files of a room that take longer say how far they are.
+const PATIENCE: Duration = Duration::from_secs(1);
 /// Pages are drawn at this many pixels for each point.
 const PDF_SCALE: f32 = 2.0;
 const MAX_PAGE_PIXELS: f32 = 4096.0;
@@ -88,6 +92,10 @@ pub struct Pictures {
 }
 
 type Fetched = Result<Vec<u8>, String>;
+type OnFetched = Box<dyn FnOnce(&mut App, Fetched)>;
+
+/// How what the user is told while a file of a room comes starts.
+pub const LOADING: &str = "Loading ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -215,9 +223,8 @@ impl App {
         };
         let wanted = std::mem::take(&mut *pictures.wanted.borrow_mut());
         for (path, sender) in wanted {
-            self.ask_room(&path, Question::Bytes, move |answer| {
-                sender.send(bytes_of(answer)).ok();
-            });
+            let done = move |_: &mut App, bytes| drop(sender.send(bytes));
+            self.fetch_from_room(&path, false, done);
         }
     }
 
@@ -227,14 +234,46 @@ impl App {
         }
     }
 
+    /// Reads a file of the room. Without a connection, `done` never runs. With `show`, the user has
+    /// asked for it, and is told how far it is.
+    fn fetch_from_room(
+        &mut self,
+        path: &Path,
+        show: bool,
+        done: impl FnOnce(&mut App, Fetched) + 'static,
+    ) {
+        let Some(room) = &mut self.online.room else {
+            return;
+        };
+        if show && !room.loading.insert(path.to_owned()) {
+            return;
+        }
+        let fetch = Fetch {
+            path: path.to_owned(),
+            show,
+            bytes: Vec::new(),
+            version: None,
+            tries: 0,
+            length: PIECE.0,
+            started: Instant::now(),
+            done: Box::new(done),
+        };
+        if room.pieces {
+            fetch.ask(self);
+        } else {
+            self.ask_room(path, Question::Bytes, move |app, answer| {
+                fetch.finish(app, bytes_of(answer));
+            });
+        }
+    }
+
     /// Opens a file that is not text. It is read in the background.
     pub fn open_viewer(&mut self, path: PathBuf, kind: Kind) {
         let deliver = self.deliver();
         let id = self.take_id();
         if is_remote(&path) {
             let own = path.clone();
-            self.ask_room(&path, Question::Bytes, move |answer| {
-                let bytes = bytes_of(answer);
+            self.fetch_from_room(&path, true, move |_, bytes| {
                 thread::spawn(move || show(id, own, kind, || bytes, deliver));
             });
             return;
@@ -336,6 +375,89 @@ pub fn clean(joined: &Path) -> PathBuf {
     clean
 }
 
+/// A file of a room that comes in pieces.
+struct Fetch {
+    path: PathBuf,
+    show: bool,
+    bytes: Vec<u8>,
+    /// That of the pieces in `bytes`.
+    version: Option<Digest>,
+    tries: usize,
+    /// How large a piece to ask for.
+    length: u32,
+    started: Instant,
+    done: OnFetched,
+}
+
+impl Fetch {
+    fn ask(self, app: &mut App) {
+        let (path, asked) = (self.path.clone(), Instant::now());
+        let (from, length) = (self.bytes.len() as u64, self.length);
+        let ask = |path| Question::Piece { path, from, length };
+        app.ask_room(&path, ask, move |app, answer| {
+            let copied = match answer {
+                Answer::Copied(copied) => copied,
+                Answer::Failed(e) => Err(e),
+                _ => Err("the room has sent something else".into()),
+            };
+            self.take(app, copied, asked.elapsed());
+        });
+    }
+
+    fn take(mut self, app: &mut App, copied: Result<Copied, String>, took: Duration) {
+        let copied = match copied {
+            Ok(copied) => copied,
+            Err(e) => return self.finish(app, Err(e)),
+        };
+        if copied.size > MAX_BYTES {
+            return self.finish(app, Err(too_large()));
+        }
+        if self.version.is_some_and(|own| own != copied.version) {
+            // The file has changed, so what is there doesn't belong to the rest.
+            (self.version, self.tries) = (None, self.tries + 1);
+            self.bytes.clear();
+            return match self.tries < TRIES {
+                true => self.ask(app),
+                false => self.finish(app, Err("it changes all the time".into())),
+            };
+        }
+        let came = copied.bytes.len() as u64;
+        self.version = Some(copied.version);
+        self.bytes.extend(copied.bytes);
+        self.length = next_length(self.length, came, took);
+        let have = self.bytes.len() as u64;
+        if have >= copied.size {
+            let bytes = std::mem::take(&mut self.bytes);
+            return self.finish(app, Ok(bytes));
+        }
+        if came == 0 {
+            return self.finish(app, Err("the room has not sent all of it".into()));
+        }
+        if self.show && self.started.elapsed() >= PATIENCE {
+            let megabytes = |bytes: u64| bytes as f64 / 1024.0 / 1024.0;
+            let (have, size) = (megabytes(have), megabytes(copied.size));
+            app.notice = Some(format!("{}{have:.0} of {size:.0} MB", self.note()));
+        }
+        self.ask(app);
+    }
+
+    /// The start of what the user is told in the meantime.
+    fn note(&self) -> String {
+        format!("{LOADING}{}: ", shown_path(&self.path))
+    }
+
+    fn finish(self, app: &mut App, bytes: Fetched) {
+        if self.show {
+            if let Some(room) = &mut app.online.room {
+                room.loading.remove(&self.path);
+            }
+            let note = self.note();
+            app.notice.take_if(|own| own.starts_with(&note));
+        }
+        (self.done)(app, bytes);
+    }
+}
+
 /// The bytes that the owner's side of a room has sent.
 fn bytes_of(answer: Answer) -> Result<Vec<u8>, String> {
     match answer {
@@ -375,10 +497,14 @@ fn show(
     deliver(opened(Err(failed)));
 }
 
+fn too_large() -> String {
+    format!("larger than {} MB", MAX_BYTES / 1024 / 1024)
+}
+
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     let size = fs::metadata(path).map_err(|e| e.to_string())?.len();
     if size > MAX_BYTES {
-        return Err(format!("larger than {} MB", MAX_BYTES / 1024 / 1024));
+        return Err(too_large());
     }
     fs::read(path).map_err(|e| e.to_string())
 }

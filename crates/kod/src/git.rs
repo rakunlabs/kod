@@ -128,7 +128,7 @@ impl App {
             // Without git, there is no answer to wait for.
             if self.git.repo.is_some() {
                 let (deliver, file) = (self.deliver(), path.clone());
-                self.ask_room(&path, Question::Base, move |answer| {
+                self.ask_room(&path, Question::Base, move |_, answer| {
                     if let Answer::Base(text) = answer {
                         let path = file;
                         deliver(Message::GitBase { id, path, text });

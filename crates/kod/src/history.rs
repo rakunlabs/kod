@@ -178,7 +178,7 @@ impl App {
             Command::OpenChanges => self.open_diff(path, Start::Newest, tx),
             Command::FileHistory if is_remote(&path) => {
                 let (deliver, file) = (self.deliver(), path.clone());
-                self.ask_room(&path, Question::History, move |answer| {
+                self.ask_room(&path, Question::History, move |_, answer| {
                     if let Answer::History(commits) = answer {
                         let commits = Some(commits);
                         deliver(Message::History {
@@ -304,7 +304,7 @@ impl App {
                 with_current,
             };
             let deliver = self.deliver();
-            self.ask_room(&path, ask, move |answer| {
+            self.ask_room(&path, ask, move |_, answer| {
                 if let Answer::Compared { at, history, texts } = answer {
                     let history = history.into();
                     deliver(asker.take(Comparison { at, history, texts }));

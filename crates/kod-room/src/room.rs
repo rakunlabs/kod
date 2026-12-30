@@ -71,7 +71,7 @@ impl Connection {
         self.orders.send(Order::Send(message)).ok();
     }
 
-    /// Only does something for the owner.
+    /// Only does something for the owner. [`Event::Invite`] comes if the person was still there.
     pub fn remove(&self, who: u32) {
         self.orders.send(Order::Remove(who)).ok();
     }
@@ -137,6 +137,11 @@ impl Identity {
             secret,
             keys,
         })
+    }
+
+    /// Takes the link that [`Event::Invite`] has told.
+    pub fn take(&mut self, invite: &Invite) {
+        self.secret = invite.secret;
     }
 }
 
@@ -635,7 +640,7 @@ mod tests {
     use std::sync::mpsc::{self, Receiver};
 
     use super::*;
-    use crate::message::Known;
+    use crate::message::{Access, Known};
 
     fn start_server() -> String {
         let (sender, at) = mpsc::channel();
@@ -736,5 +741,65 @@ mod tests {
             _ => None,
         });
         assert_eq!(left.len(), 1);
+    }
+
+    #[test]
+    fn who_was_removed_stays_out_when_the_room_comes_back() {
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut identity = Identity::new().unwrap();
+        let rights = Rights {
+            write: true,
+            agents: Access::Write,
+        };
+        let start = |identity: &Identity| {
+            let (sender, events) = mpsc::channel();
+            let tell = move |event| drop(sender.send(event));
+            let languages = Registry::builtin();
+            let identity = identity.clone();
+            let made = host_alone(root.clone(), rights, &server, languages, identity, tell);
+            let (room, invite) = made.unwrap();
+            until(&events, |event| {
+                matches!(event, Event::Online).then_some(())
+            });
+            (room, invite, events)
+        };
+        let enter = |invite: &Invite, name: &str| {
+            let (sender, events) = mpsc::channel();
+            let tell = move |event| drop(sender.send(event));
+            let hello = ToHost::Hello {
+                name: name.into(),
+                color: 0,
+            };
+            (join(invite.clone(), hello, tell).unwrap(), events)
+        };
+        let id_of = |events: &Receiver<Event>, wanted: &str| {
+            until(events, |event| match event {
+                Event::People(people) => Some(people.iter().find(|p| p.name == wanted)?.id),
+                _ => None,
+            })
+        };
+        let over = |event| match event {
+            Event::Closed(closed) => Some(closed.reason),
+            _ => None,
+        };
+        let (room, old, events) = start(&identity);
+        let (_eve, eve_events) = enter(&old, "Eve");
+        room.remove(id_of(&events, "Eve"));
+        assert!(until(&eve_events, over).contains("removed"));
+        let new = until(&events, |event| match event {
+            Event::Invite(invite) => Some(invite),
+            _ => None,
+        });
+        identity.take(&new);
+        drop(room);
+
+        let (_room, again, events) = start(&identity);
+        assert_eq!(again, new);
+        let (_eve, eve_events) = enter(&old, "Eve");
+        assert!(until(&eve_events, over).contains("old"));
+        let (_bob, _bob_events) = enter(&new, "Bob");
+        id_of(&events, "Bob");
     }
 }

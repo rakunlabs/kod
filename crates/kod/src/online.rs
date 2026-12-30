@@ -32,6 +32,7 @@ use crate::guides::{PAD_X, PAD_Y};
 use crate::picker::{PickerKind, Source};
 use crate::shared::Shared;
 use crate::view::TAB_BAR_HEIGHT;
+use crate::viewer;
 
 /// Where the files of a guest are. No real folder has this name.
 const NOWHERE: &str = "\u{e000}room";
@@ -51,7 +52,7 @@ const AGENT_STAYS: Duration = Duration::from_secs(20);
 /// Somebody in the room, or one of their agents.
 type Who = (u32, Option<String>);
 type OnText = Box<dyn FnOnce(Result<String, String>)>;
-type OnAnswer = Box<dyn FnOnce(Answer)>;
+type OnAnswer = Box<dyn FnOnce(&mut App, Answer)>;
 type OnMatches = Box<dyn FnOnce(&Matches)>;
 
 pub struct Online {
@@ -112,6 +113,10 @@ pub struct Room {
     /// Whether guests may save a copy.
     pub copies: bool,
     pub copying: Option<Copying>,
+    /// Whether the room sends files in pieces, which older ones don't.
+    pub pieces: bool,
+    /// The files to show that are on their way.
+    pub loading: HashSet<PathBuf>,
 }
 
 struct Opening {
@@ -237,6 +242,7 @@ impl Room {
         self.asked.clear();
         self.search = None;
         self.copying = None;
+        self.loading.clear();
     }
 
     pub fn files(&self) -> &HashSet<String> {
@@ -491,6 +497,8 @@ impl App {
             email: String::new(),
             copies: false,
             copying: None,
+            pieces: false,
+            loading: HashSet::new(),
         });
     }
 
@@ -506,6 +514,7 @@ impl App {
             Event::Offline(why) => {
                 (room.online, room.why) = (false, why);
                 room.forget_asked();
+                self.notice.take_if(|own| own.starts_with(viewer::LOADING));
                 if !room.owns {
                     // The owner greets again after the break, and the files are opened again.
                     room.me = None;
@@ -570,6 +579,7 @@ impl App {
             }
             ToGuest::Rights(rights) => (room.writes, room.rights) = (rights.write, rights),
             ToGuest::Copies(on) => room.copies = on,
+            ToGuest::Pieces => room.pieces = true,
             ToGuest::Refused { file } => {
                 if let Some(id) = doc_of(room, file) {
                     self.notice = Some("The owner lets guests only read now".into());
@@ -605,7 +615,7 @@ impl App {
                     self.notice = Some(format!("The room could not do this: {e}"));
                 }
                 if let Some(on_answer) = room.asked.remove(&id) {
-                    on_answer(answer);
+                    on_answer(self, answer);
                 }
             }
             ToGuest::Wrote { path, by } => {
@@ -934,7 +944,7 @@ impl App {
         &mut self,
         path: &Path,
         question: impl FnOnce(String) -> Question,
-        on_answer: impl FnOnce(Answer) + 'static,
+        on_answer: impl FnOnce(&mut App, Answer) + 'static,
     ) {
         let id = self.take_id();
         let name = self.name_in_room(path);

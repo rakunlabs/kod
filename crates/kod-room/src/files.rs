@@ -653,6 +653,7 @@ impl Files {
         self.tell(who, ToGuest::Listing(self.listing.clone()));
         if who != OWNER {
             self.tell(who, ToGuest::Copies(self.copies));
+            self.tell(who, ToGuest::Pieces);
         }
         self.tell_all(&ToGuest::People(self.people.values().cloned().collect()));
         let carets = self

@@ -12,7 +12,7 @@ const PATTERN: &str = "Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s";
 /// The version of the messages, and the oldest one that this one still understands. New messages go
 /// to the end of their lists, and leave the others as they are. Then only [`VERSION`] changes, and
 /// whoever is older ignores them. After other changes, both have to be the same.
-const VERSION: u8 = 7;
+const VERSION: u8 = 8;
 const OLDEST: u8 = 4;
 const MAX_FRAME: usize = 65_535;
 const TAG: usize = 16;

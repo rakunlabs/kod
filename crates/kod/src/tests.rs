@@ -4944,7 +4944,7 @@ fn guests_save_a_copy() {
             from: 0,
             length: 9,
         };
-        app.ask_room(&path, ask, move |came| {
+        app.ask_room(&path, ask, move |_, came| {
             *own.borrow_mut() = Some(came);
         });
     });
@@ -4983,6 +4983,52 @@ fn a_room_keeps_what_other_programs_have_changed() {
     }
 }
 
+/// A gray image without compression.
+fn huge_png(width: u32, height: u32) -> Vec<u8> {
+    let crc = |bytes: &[u8]| {
+        !bytes.iter().fold(!0_u32, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                (crc >> 1) ^ (0xedb8_8320 & (!(crc & 1)).wrapping_add(1))
+            })
+        })
+    };
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], data: &[u8]| {
+        let body = [kind, data].concat();
+        out.extend((data.len() as u32).to_be_bytes());
+        out.extend(&body);
+        out.extend(crc(&body).to_be_bytes());
+    };
+    // Eight bits for each of red, green, blue and alpha.
+    let head = [
+        &width.to_be_bytes()[..],
+        &height.to_be_bytes(),
+        &[8, 6, 0, 0, 0],
+    ]
+    .concat();
+    chunk(b"IHDR", &head);
+    let mut line = vec![0];
+    line.resize(1 + width as usize * 4, 127);
+    let pixels = line.repeat(height as usize);
+    let mut data = vec![0x78, 0x01];
+    let mut blocks = pixels.chunks(65_535).peekable();
+    while let Some(block) = blocks.next() {
+        let len = block.len() as u16;
+        data.push(u8::from(blocks.peek().is_none()));
+        data.extend(len.to_le_bytes());
+        data.extend((!len).to_le_bytes());
+        data.extend(block);
+    }
+    let (a, b) = pixels.iter().fold((1_u32, 0_u32), |(a, b), byte| {
+        let a = (a + u32::from(*byte)) % 65_521;
+        (a, (b + a) % 65_521)
+    });
+    data.extend((b << 16 | a).to_be_bytes());
+    chunk(b"IDAT", &data);
+    chunk(b"IEND", &[]);
+    out
+}
+
 #[test]
 fn guests_see_images() {
     let (dir, owner) = folder_with("one\n");
@@ -4991,20 +5037,31 @@ fn guests_see_images() {
     fs::write(dir.path().join("broken.png"), "x").unwrap();
     let large: Vec<u8> = (0..10 << 20).map(|at: u32| (at % 251) as u8).collect();
     fs::write(dir.path().join("large.png"), &large).unwrap();
-    fs::write(dir.path().join("larger.png"), [&large[..], b"x"].concat()).unwrap();
+    // Its pixels are not packed, so it comes in many pieces.
+    let huge = huge_png(2000, 1800);
+    assert!(huge.len() > 10 << 20);
+    fs::write(dir.path().join("huge.png"), huge).unwrap();
+    let limit = fs::File::create(dir.path().join("larger.png")).unwrap();
+    limit.set_len((256 << 20) + 1).unwrap();
     let mut room = meet_with(dir, owner, open(&[]), true);
-    room.wait("the files", |_, guest| guest.paths.len() == 6);
-    room.guest
-        .update(|app, tx| app.open_entry("icon.png", None, tx));
-    room.wait("the image", |_, guest| {
-        let doc = guest.active_doc();
-        doc.is_some_and(|doc| matches!(doc.viewer, Some(crate::viewer::Viewer::Image { .. })))
-    });
+    room.wait("the files", |_, guest| guest.paths.len() == 7);
+    for (name, wanted) in [("icon.png", None), ("huge.png", Some([2000.0, 1800.0]))] {
+        room.guest.update(|app, tx| app.open_entry(name, None, tx));
+        room.wait("the image", |_, guest| {
+            guest.active_doc().is_some_and(|doc| match doc.viewer {
+                Some(crate::viewer::Viewer::Image { size, .. }) => {
+                    doc.name() == name && wanted.is_none_or(|wanted| wanted == size)
+                }
+                _ => false,
+            })
+        });
+    }
+    // As a guest with an older kod asks.
     let came = Rc::new(RefCell::new(None));
     let own = Rc::clone(&came);
     room.guest.update(|app, _| {
         let path = app.root.as_ref().unwrap().join("large.png");
-        app.ask_room(&path, kod_room::Question::Bytes, move |answer| {
+        app.ask_room(&path, kod_room::Question::Bytes, move |_, answer| {
             *own.borrow_mut() = Some(answer);
         });
     });

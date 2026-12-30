@@ -297,12 +297,20 @@ impl Asks {
                 Answer::Copied(copied)
             }));
         }
+        if let Question::Piece { path, from, length } = question {
+            let place = files.place(&path);
+            return Ok(Box::new(move || {
+                Answer::Copied(place.and_then(|full| copy(&full, None, from, length)))
+            }));
+        }
         if !self.git {
             return Err("git is off in this room".into());
         }
         let root = self.root.clone();
         Ok(match question {
-            Question::Bytes(_) | Question::Copy { .. } => return Err("not reached".into()),
+            Question::Bytes(_) | Question::Copy { .. } | Question::Piece { .. } => {
+                return Err("not reached".into());
+            }
             Question::Base(name) => {
                 let full = files.place(&name)?;
                 Box::new(move || {
@@ -496,6 +504,14 @@ mod tests {
         assert!(piece(&files, ".env", 0).is_err());
         files.copies = false;
         assert!(piece(&files, "a.txt", 0).is_err());
+        // Files can be shown without the right to save a copy.
+        let shown = |path: &str| {
+            let path = path.to_owned();
+            let (from, length) = (1, 2);
+            ask(&asks, &files, Question::Piece { path, from, length })
+        };
+        assert!(matches!(shown("a.txt"), Answer::Copied(Ok(own)) if own.bytes == b"on"));
+        assert!(matches!(shown(".env"), Answer::Copied(Err(_))));
     }
 
     #[test]

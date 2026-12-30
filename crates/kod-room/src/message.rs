@@ -101,11 +101,17 @@ pub enum Question {
         start: StartAt,
         with_current: bool,
     },
-    /// A file that is not text, such as an image.
+    /// A file that is not text, such as an image. Newer guests ask for [`Self::Piece`].
     Bytes(String),
     /// A piece of a file for a copy of the folder, with what is not saved yet. The whole file at once
     /// would hold up what others type.
     Copy {
+        path: String,
+        from: u64,
+        length: u32,
+    },
+    /// A piece of a file on the disk, to show it. The answer is [`Answer::Copied`].
+    Piece {
         path: String,
         from: u64,
         length: u32,
@@ -357,4 +363,6 @@ pub enum ToGuest {
     },
     /// Whether [`Question::Copy`] is answered.
     Copies(bool),
+    /// [`Question::Piece`] is answered here.
+    Pieces,
 }

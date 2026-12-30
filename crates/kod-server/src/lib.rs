@@ -45,6 +45,11 @@ const HEAD: usize = 5;
 
 /// An encrypted message has at most 65535 bytes. Longer ones are sent in parts.
 const MAX_MESSAGE: usize = 65_535 + HEAD;
+/// Each connection has this much memory for reading, also while nothing comes. Most messages are
+/// small, and longer ones are read in several steps.
+const READ_BUFFER: usize = 8 * 1024;
+/// Small messages go out together up to this size. A slow connection has to take that in time.
+const TOGETHER: usize = 16 * 1024;
 /// How many messages can wait for a slow connection.
 const WAITING: usize = 256;
 /// How long a connection may block the one that sends to it.
@@ -216,6 +221,7 @@ impl Server {
             }
         };
         let config = WebSocketConfig::default()
+            .read_buffer_size(READ_BUFFER)
             .max_message_size(Some(MAX_MESSAGE))
             .max_frame_size(Some(MAX_MESSAGE));
         let socket = accept_hdr_async_with_config(stream, check, Some(config));
@@ -414,7 +420,18 @@ async fn run(
                 },
                 _ = ping.tick() => (Message::Ping(Vec::new().into()), false),
             };
-            let sent = timeout(PATIENCE, sink.send(message)).await;
+            let send = async {
+                let mut size = message.len();
+                sink.feed(message).await?;
+                while size < TOGETHER
+                    && let Ok(message) = waiting.try_recv()
+                {
+                    size += message.len().max(1);
+                    sink.feed(message).await?;
+                }
+                sink.flush().await
+            };
+            let sent = timeout(PATIENCE, send).await;
             if last || !matches!(sent, Ok(Ok(()))) {
                 break;
             }

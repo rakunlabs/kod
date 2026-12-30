@@ -90,4 +90,18 @@ Messages are encrypted between the participants. The key is in the part of the l
 9. Git to look at, and images, for guests. *Done*, without the graph. See `asks.rs`.
 10. Passwords and accounts, see [Servers and accounts](protocol.md). *Done*, see `accounts.rs`. The accounts are in the repository [kod-cafe](https://github.com/rakunlabs/kod-cafe).
 11. An API for administrators of `kod-server`, see `admin.rs`. *Done.* `kod.cafe` has a page for it.
-12. A test of how much one `kod-server` can take, and several of them behind one address if that is needed.
+12. A test of how much one `kod-server` can take, see below. *Done.*
+13. Several of them behind one address, once one is not enough.
+
+## How much one server can take
+
+`crates/kod-server/examples/load.rs` measures it. In each room, 3 guests send messages of 200 bytes, and the owner passes each on to all of them. The server and all the people were on one computer with 16 threads, and the people needed more of it than the server. So these numbers have no network in them, and a server of its own should do better.
+
+| Rooms | Connections | Messages of each guest | Half within | 99% within | Memory |
+|---|---|---|---|---|---|
+| 300 | 1200 | 10 a second | 0.9 ms | 2 ms | 24 MB |
+| 600 | 2400 | 10 a second | 4 ms | 11 ms | 43 MB |
+| 1000 | 4000 | 10 a second | Too much: some arrive late | | 75 MB |
+| 4000 | 16000 | 1 a second | 1.5 ms | 4 ms | 235 MB |
+
+`--max-rooms` is 1000 by default, and each connection needs an open file, so raise `ulimit -n` too for more.

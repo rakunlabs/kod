@@ -1,20 +1,18 @@
 //! Changes that a server makes for the user, in one file or many: renames, fixes and formatting.
 
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
 use kod_core::{file, text};
 use kod_lang::Tool;
 use kod_lsp::{Action, Encoding, FileEdit};
-use kod_rpc::{Launch, Paths};
+use kod_room::{Answer, Question, digest, run_formatter};
 use rune::Tx;
 use serde_json::{Value, json};
 
 use super::{Link, Purpose, Server, ServerId, apply_edits, bytes_of, word_at};
 use crate::app::{App, Doc, DocId, Message};
-use crate::lint::NOT_FOUND;
 use crate::picker::{PickerKind, Source};
 
 /// A file is saved as it is when formatting takes longer.
@@ -266,7 +264,7 @@ impl App {
         self.server_can(|server| server.formatting)
             || self
                 .active
-                .is_some_and(|id| self.formatter_for(id).is_some())
+                .is_some_and(|id| self.has_room_formatter(id) || self.formatter_for(id).is_some())
     }
 
     pub fn format_selection(&mut self) {
@@ -300,8 +298,35 @@ impl App {
         self.is_trusted(&root).then_some((tool, path, root))
     }
 
+    fn has_room_formatter(&self, id: DocId) -> bool {
+        let linked = self.doc(id).and_then(|doc| doc.linked.as_ref());
+        linked.is_some_and(|linked| linked.formatter && linked.file().is_some())
+    }
+
+    /// Lets the room run the formatter that it has for a file.
+    fn format_in_room(&mut self, id: DocId) {
+        // The room formats what it has.
+        self.send_changes(id);
+        let Some(doc) = self.doc(id) else { return };
+        let (text, revision) = (digest(&doc.edit.text), doc.edit.content_revision());
+        let Some(path) = doc.path.clone() else { return };
+        let ask = |path| Question::Format { path, text };
+        self.ask_room(&path, ask, move |app, answer| {
+            let result = match answer {
+                Answer::Formatted(result) => result,
+                Answer::Failed(e) => Err(e),
+                _ => Err("the room has sent something else".into()),
+            };
+            app.formatter_done(id, revision, result);
+        });
+    }
+
     /// Runs the formatter of the language, or asks a server. Returns whether there is one.
     fn start_format(&mut self, id: DocId) -> bool {
+        if self.has_room_formatter(id) {
+            self.format_in_room(id);
+            return true;
+        }
         let Some((tool, path, root)) = self.formatter_for(id) else {
             return self.ask_format(id);
         };
@@ -312,7 +337,7 @@ impl App {
         self.spawn(move || Message::Formatted {
             id,
             revision,
-            result: run_formatter(&tool, &path, root, text),
+            result: run_formatter(&tool, &path, &root, text),
         });
         true
     }
@@ -406,37 +431,6 @@ fn format_params(server: &Server, doc: &Doc) -> Value {
             "insertSpaces": indent.style == kod_lang::IndentStyle::Space,
         },
     })
-}
-
-/// Returns the new text, or `None` when the formatter is not installed.
-fn run_formatter(
-    tool: &Tool,
-    file: &Path,
-    root: PathBuf,
-    text: String,
-) -> Result<Option<String>, String> {
-    let own = Paths::for_root(&root).to_program(file);
-    let args = tool.args.iter().map(|arg| arg.replace("${file}", &own));
-    let launch = Launch {
-        command: tool.command.clone(),
-        args: args.collect(),
-        root,
-    };
-    let was_empty = text.trim().is_empty();
-    let output = match launch.run_with(text) {
-        Ok(output) if output.status.code() == Some(NOT_FOUND) => return Ok(None),
-        Ok(output) => output,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-    };
-    if !output.status.success() {
-        let line = output.errors.lines().find(|line| !line.trim().is_empty());
-        return Err(line.unwrap_or("the formatter failed").trim().to_owned());
-    }
-    if output.output.is_empty() && !was_empty {
-        return Err("the formatter wrote nothing".into());
-    }
-    Ok(Some(output.output.replace("\r\n", "\n")))
 }
 
 /// Changes files on disk. Reads all of them first, so that a missing one leaves the others alone.

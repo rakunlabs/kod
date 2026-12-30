@@ -3,6 +3,7 @@
 
 use kod_core::file::{Format, Stamp};
 use kod_core::git::{At, CoAuthor, Commit, Status};
+use kod_core::lint::Problem;
 use kod_core::search::{Matches, Options};
 use kod_core::workspace::Listing;
 use kod_lsp::{Capabilities, Encoding, Failure, RequestId, TextEdit};
@@ -116,6 +117,12 @@ pub enum Question {
         from: u64,
         length: u32,
     },
+    /// The text as a formatter writes it, which is a program where the files are. `text` is what the
+    /// guest sees.
+    Format {
+        path: String,
+        text: Digest,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -125,6 +132,14 @@ pub enum StartAt {
     Staged,
     /// By its id.
     Commit(String),
+}
+
+/// What a linter has said about a file.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Linted {
+    pub name: String,
+    /// Why it has failed otherwise.
+    pub result: Result<Vec<Problem>, String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -149,6 +164,8 @@ pub enum Answer {
     },
     Bytes(Vec<u8>),
     Copied(Result<Copied, String>),
+    /// `None` if the formatter is not installed.
+    Formatted(Result<Option<String>, String>),
 }
 
 /// Paths are relative to the folder, separated by `/`.
@@ -365,4 +382,12 @@ pub enum ToGuest {
     Copies(bool),
     /// [`Question::Piece`] is answered here.
     Pieces,
+    /// The programs that are not language servers, for an open file. Takes the place of what was said
+    /// about them before.
+    Tools {
+        file: u32,
+        /// Whether [`Question::Format`] can be asked.
+        formatter: bool,
+        linters: Vec<Linted>,
+    },
 }

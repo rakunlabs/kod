@@ -12,16 +12,19 @@ mod files;
 mod invite;
 mod message;
 mod net;
+mod programs;
 mod room;
 mod servers;
+mod tools;
 
 pub use check::{read_place, read_update};
 pub use files::{Left, is_visible, merge};
 pub use invite::{Invite, server as server_address};
 pub use message::{
-    Access, Answer, CaretAt, Copied, Digest, Known, OWNER, Opened, Person, Place, Question, Rights,
-    RoomServer, ServerState, StartAt, ToGuest, ToHost, digest,
+    Access, Answer, CaretAt, Copied, Digest, Known, Linted, OWNER, Opened, Person, Place, Question,
+    Rights, RoomServer, ServerState, StartAt, ToGuest, ToHost, digest,
 };
+pub use programs::{checks_folder, linter_key, problems_of, run_formatter, run_linter};
 pub use room::{Closed, Connection, Event, Identity, host, host_alone, join, wait_for_end};
 
 /// The name of the text in the CRDT of a file.

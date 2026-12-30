@@ -1,8 +1,9 @@
 //! Reads what linters print.
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Level {
     Error,
     Warning,
@@ -10,7 +11,7 @@ pub enum Level {
 }
 
 /// A problem in a file. Lines and columns count from 0.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Problem {
     /// `None` when the linter doesn't name the file.
     pub file: Option<String>,

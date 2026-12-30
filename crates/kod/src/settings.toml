@@ -114,6 +114,6 @@
 # You can also change it while a room is open.
 # room_copies = true
 
-# Run language servers for the guests of your rooms, if you trust the folder. They run beside those for
+# Run language servers, linters and formatters for the guests of your rooms, if you trust the folder. They run beside those for
 # your own window, and can run code from files that guests change, such as build scripts.
 # room_servers = true

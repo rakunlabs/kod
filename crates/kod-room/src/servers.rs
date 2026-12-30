@@ -89,10 +89,10 @@ struct Pending {
 }
 
 /// What is known about an open file by its name.
-struct Place {
+pub struct Place {
     path: String,
-    language: Option<Language>,
-    project: PathBuf,
+    pub language: Option<Language>,
+    pub project: PathBuf,
 }
 
 /// A question of a guest.
@@ -317,6 +317,11 @@ impl Servers {
             self.stop_idle(files);
         }
         self.tell_guests(files);
+    }
+
+    /// Only up to date while servers may run.
+    pub fn place(&self, file: u32) -> Option<&Place> {
+        self.places.get(&file)
     }
 
     fn sync_places(&mut self, files: &Files) {

@@ -406,11 +406,13 @@ Everybody can bring their own [agents](#ai-agents), also several. An agent of a 
 
 The owner can let these agents only read, or keep them out. The setting `room_agents` has the default for new rooms. It is up to the kod of each guest to keep to this, as nobody can see from afar whether a person or an agent has typed something.
 
-#### Language servers in a room
+#### Language servers and linters in a room
 
 Guests see problems, completions, types, definitions and uses, and can rename, format and fix, without installing a language server. The servers run on the computer of the owner, beside those of the owner's own window, so a large project needs the memory twice there. They start when a guest opens a file, and stop ten minutes after the last one is closed.
 
-They only run if the owner trusts the folder, as they can run code from it, also what a guest has written. `room_servers = false` turns them off for guests. Guests can't run commands of a server, and don't get to see files outside of the room: a definition in a library, for example, isn't found. Linters and formatters that are not language servers don't run for guests.
+They only run if the owner trusts the folder, as they can run code from it, also what a guest has written. `room_servers = false` turns them off for guests. Guests can't run commands of a server, and don't get to see files outside of the room: a definition in a library, for example, isn't found.
+
+Linters and formatters run there as well, under the same rules. A file is checked when a guest opens it and when it is saved. Guests don't have to install any of these programs, and the owner's settings for languages count.
 
 #### Rooms that stay
 

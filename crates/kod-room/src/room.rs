@@ -17,9 +17,10 @@ use crate::asks::{Asks, Done};
 use crate::crypt::{self, Channel, Handshake, Keys};
 use crate::files::{self, Files, Left, Verdict};
 use crate::invite::{self, Invite};
-use crate::message::{OWNER, Person, Rights, ToGuest, ToHost};
+use crate::message::{self, OWNER, Person, Rights, ToGuest, ToHost};
 use crate::net::{self, Net};
 use crate::servers::{Question, Servers};
+use crate::tools::{self, Tools};
 
 /// What the server says about a message for the owner, see `kod-server`.
 const JOINED: u8 = 0;
@@ -149,6 +150,7 @@ struct Host<F> {
     files: Files,
     servers: Servers,
     asks: Asks,
+    tools: Tools,
     keys: Keys,
     invite: Invite,
     guests: HashMap<u32, Guest>,
@@ -208,9 +210,11 @@ fn open(
         let link = tokio::spawn(net::keep(invite.socket(true), Some(token), sender));
         let (events, happened) = unbounded_channel();
         let (done, finished) = unbounded_channel();
+        let (ran, programs) = unbounded_channel();
         let mut host = Host {
             servers: Servers::new(root.clone(), languages, events),
             asks: Asks::new(root.clone(), done),
+            tools: Tools::new(root.clone(), ran),
             files: Files::new(root, rights, alone),
             keys,
             invite,
@@ -218,7 +222,7 @@ fn open(
             net: None,
             on_event: tell,
         };
-        let reason = host.run(orders, net, happened, finished).await;
+        let reason = host.run(orders, net, happened, finished, programs).await;
         host.files.finish();
         host.flush();
         if !alone {
@@ -261,6 +265,7 @@ impl<F: Fn(Event)> Host<F> {
         mut net: Receiver<Net>,
         mut happened: UnboundedReceiver<(u32, kod_lsp::Event)>,
         mut finished: UnboundedReceiver<Done>,
+        mut programs: UnboundedReceiver<tools::Done>,
     ) -> String {
         let (found, mut results) = unbounded_channel();
         let (listed, mut listings) = unbounded_channel();
@@ -295,6 +300,10 @@ impl<F: Fn(Event)> Host<F> {
                     self.asks.finished(&self.files, done);
                     None
                 }
+                Some(done) = programs.recv() => {
+                    self.tools.finished(&self.files, done);
+                    None
+                }
                 Some((who, message)) = results.recv() => {
                     self.files.out.push((who, message));
                     None
@@ -326,6 +335,7 @@ impl<F: Fn(Event)> Host<F> {
             let saved = std::mem::take(&mut self.files.saved);
             self.servers.tell_saved(&self.files, &saved);
             self.servers.sync(&self.files);
+            self.tools.sync(&self.files, &self.servers);
             if !saved.is_empty() {
                 self.asks.look_again(false);
             }
@@ -340,6 +350,14 @@ impl<F: Fn(Event)> Host<F> {
         match message {
             ToHost::Programs(on) if who == OWNER => self.servers.on = on,
             ToHost::Git(on) if who == OWNER => self.asks.allow_git(on),
+            ToHost::Tell {
+                id,
+                question: message::Question::Format { path, text },
+            } if is_here => {
+                let asked = (who, id);
+                self.tools
+                    .format(&self.files, &self.servers, asked, &path, text);
+            }
             ToHost::Tell { id, question } if is_here => {
                 self.asks.ask(&self.files, who, id, question);
             }
@@ -468,6 +486,7 @@ impl<F: Fn(Event)> Host<F> {
         out.append(&mut self.files.out);
         out.append(&mut self.servers.out);
         out.append(&mut self.asks.out);
+        out.append(&mut self.tools.out);
         for (who, message) in out {
             if who == OWNER {
                 (self.on_event)(Event::Message(message));

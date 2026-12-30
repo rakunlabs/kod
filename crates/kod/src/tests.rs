@@ -5575,6 +5575,86 @@ fn a_room_without_a_window_can_start_again() {
     );
 }
 
+/// Both windows with `a.checked`, for which the owner has programs. There, where `bad` is a problem and formatting makes small letters large.
+#[cfg(unix)]
+fn meet_with_programs(text: &str) -> (Meeting, tempfile::TempDir) {
+    let packs = tempfile::tempdir().unwrap();
+    let pack = r#"
+name = "Checked"
+extensions = ["checked"]
+formatter = { command = "tr", args = ["a-z", "A-Z"] }
+[[linter]]
+command = "grep"
+args = ["-Hn", "bad", "${file}"]
+pattern = '^(?P<file>.+?):(?P<line>\d+):(?P<message>.+)$'
+[[linter]]
+command = "ls"
+args = ["${file}/x"]
+pattern = '^(?P<line>)(?P<message>)$'
+"#;
+    fs::write(packs.path().join("checked.toml"), pack).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("a.checked"), text).unwrap();
+    let mut owner = App::new(vec![root], Some(packs.path()));
+    owner.trust.folders.push("/".into());
+    // The guest doesn't know the language.
+    let mut room = meet_with(dir, start(owner), open(&[]), true);
+    room.open("a.checked");
+    (room, packs)
+}
+
+#[cfg(unix)]
+#[test]
+fn guests_use_the_linters_and_formatters_of_the_room() {
+    use kod_core::command::Command;
+    let (mut room, _packs) = meet_with_programs("x\n  bad one\n");
+    let marks = |app: &App| -> Vec<_> {
+        let marks = app.docs[0].marks.iter();
+        marks.map(|own| (own.range.start, own.range.end)).collect()
+    };
+    let is = |app: &App, wanted: &[(usize, usize)]| marks(app) == wanted;
+    room.wait("the problem", |_, guest| is(guest, &[(4, 11)]));
+    room.wait("the reason", |_, guest| {
+        let linked = guest.docs[0].linked.as_ref().unwrap();
+        linked.failed.len() == 1
+    });
+    let linked = room.guest.state.docs[0].linked.as_ref().unwrap();
+    let (name, reason) = &linked.failed[0];
+    let root = room.dir.path().display().to_string();
+    assert!(name == "ls" && reason.contains("a.checked/x") && !reason.contains(&root));
+
+    type_text(&mut room.guest, "bad");
+    command(&mut room.guest, 's');
+    room.wait("the new problem", |_, guest| is(guest, &[(0, 4), (7, 14)]));
+
+    assert!(room.guest.state.can_format());
+    room.guest.update(|app, tx| app.run(Command::Format, tx));
+    room.wait("the format", |_, guest| {
+        guest.docs[0].edit.text == "BADX\n  BAD ONE\n"
+    });
+    command(&mut room.guest, 's');
+    room.wait("no problem", |_, guest| is(guest, &[]));
+    // Also before it is saved.
+    room.guest.state.config.settings.format_on_save = true;
+    type_text(&mut room.guest, "b");
+    command(&mut room.guest, 's');
+    let file = room.dir.path().join("a.checked");
+    room.wait("the save", |_, _| {
+        fs::read_to_string(&file).unwrap() == "BADBX\n  BAD ONE\n"
+    });
+
+    type_text(&mut room.guest, "bad");
+    room.guest.state.config.settings.format_on_save = false;
+    command(&mut room.guest, 's');
+    room.wait("a problem", |_, guest| marks(guest).len() == 1);
+    room.owner
+        .update(|app, _| app.config.settings.room_servers = false);
+    room.wait("the end of it", |_, guest| {
+        is(guest, &[]) && !guest.can_format()
+    });
+}
+
 /// Both windows with `a.fake` and `other.fake`, for which `fake_server.py` runs in the room.
 #[cfg(unix)]
 fn meet_with_server(text: &str) -> Meeting {

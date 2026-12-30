@@ -1,32 +1,18 @@
 //! Runs linters on files when they are opened and saved.
 
 use std::collections::{HashMap, HashSet};
-use std::io;
 use std::path::{Path, PathBuf};
 
 use kod_core::git::follow_lines;
-use kod_core::lint::{self, Level, Problem};
-use kod_lang::Linter;
+use kod_core::lint::{Level, Problem};
 use kod_lsp::Severity;
-use kod_rpc::{Launch, Paths};
+use kod_room::{Linted, checks_folder, linter_key, problems_of, run_linter};
 use serde_json::Value;
 
 use crate::app::{App, Doc, DocId, Message};
 use crate::lsp::{Mark, Origin, word_at};
 
-/// What a shell says when there is no such command.
-pub const NOT_FOUND: i32 = 127;
-
-/// Tells linters apart. Some have the same command, such as `npx`.
-pub fn key(linter: &Linter) -> String {
-    let args = linter.args.iter().map(String::as_str);
-    let words: Vec<_> = std::iter::once(linter.command.as_str())
-        .chain(args)
-        .collect();
-    words.join(" ")
-}
-
-/// The [`key`] of a linter and the file or folder it checks.
+/// The [`linter_key`] of a linter and the file or folder it checks.
 type Job = (String, PathBuf);
 
 #[derive(Default)]
@@ -34,7 +20,7 @@ pub struct Linters {
     running: HashSet<Job>,
     /// To run once more, because a file was saved in the meantime.
     again: HashMap<Job, DocId>,
-    /// Why linters have failed, by their [`key`].
+    /// Why linters have failed, by their [`linter_key`].
     pub failed: HashMap<String, String>,
 }
 
@@ -44,34 +30,6 @@ pub struct Report {
     checked: Vec<(DocId, String)>,
     /// `None` when the linter is not installed.
     result: Result<Option<Vec<Problem>>, String>,
-}
-
-/// Runs a linter. `file` is what it is asked about.
-fn run(linter: &Linter, file: &Path, root: &Path) -> Result<Option<Vec<Problem>>, String> {
-    let paths = Paths::for_root(root);
-    let folder = paths.to_program(file.parent().unwrap_or(root));
-    let own = paths.to_program(file);
-    let args = linter.args.iter();
-    let args = args.map(|arg| arg.replace("${fileDir}", &folder).replace("${file}", &own));
-    let launch = Launch {
-        command: linter.command.clone(),
-        args: args.collect(),
-        root: root.to_owned(),
-    };
-    let output = match launch.run() {
-        Ok(output) if output.status.code() == Some(NOT_FOUND) => return Ok(None),
-        Ok(output) => output,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-    };
-    let found = lint::problems(&output.output, &linter.pattern)?;
-    // Linters also fail when they have found something.
-    if found.is_empty() && !output.status.success() {
-        let said = format!("{}\n{}", output.output, output.errors);
-        let last = said.lines().rev().find(|line| !line.trim().is_empty());
-        return Err(last.unwrap_or("it failed").trim().to_owned());
-    }
-    Ok(Some(found))
 }
 
 impl App {
@@ -110,11 +68,8 @@ impl App {
         let mut jobs = Vec::new();
         for linter in &language.linter {
             // Some check a whole folder, with the other open files in it.
-            let folder = file.parent().filter(|_| {
-                let mut args = linter.args.iter();
-                args.any(|arg| arg.contains("${fileDir}"))
-            });
-            let job = (key(linter), folder.unwrap_or(file).to_owned());
+            let folder = file.parent().filter(|_| checks_folder(linter));
+            let job = (linter_key(linter), folder.unwrap_or(file).to_owned());
             if only.is_some_and(|only| *only != job) {
                 continue;
             }
@@ -139,7 +94,7 @@ impl App {
                 Message::Linted(Report {
                     job,
                     checked,
-                    result: run(&linter, &file, &root),
+                    result: run_linter(&linter, &file, &root),
                 })
             });
         }
@@ -174,18 +129,7 @@ impl App {
             let (Some(path), Some(root)) = (&doc.path, &doc.project) else {
                 continue;
             };
-            let paths = Paths::for_root(root);
-            let own: Vec<_> = found
-                .iter()
-                .filter(|problem| match &problem.file {
-                    None => true,
-                    // A relative one starts at the project.
-                    Some(file) if Path::new(file).is_relative() && !file.starts_with('/') => {
-                        paths.same(&root.join(file), path)
-                    }
-                    Some(file) => paths.same(&paths.from_program(file), path),
-                })
-                .collect();
+            let own = problems_of(&found, root, path);
             // The text may have changed since then.
             let lines: Vec<_> = own.iter().map(|problem| problem.line).collect();
             let lines = if doc.edit.text == text {
@@ -200,6 +144,35 @@ impl App {
             }
             doc.marks
                 .sort_by_key(|mark| (mark.range.start, mark.severity));
+        }
+    }
+
+    /// Takes what the programs of a room have said about a file.
+    pub fn room_tools(&mut self, file: u32, formatter: bool, linters: Vec<Linted>) {
+        let shows = self.config.settings.lint;
+        let mut docs = self.docs.iter_mut();
+        let doc = docs.find(|doc| doc.linked.as_ref().and_then(|own| own.file()) == Some(file));
+        let Some(doc) = doc else { return };
+        doc.marks
+            .retain(|mark| !matches!(mark.origin, Origin::Linter(_)));
+        let lines = doc.edit.text.matches('\n').count() + 1;
+        let mut failed = Vec::new();
+        for Linted { name, result } in linters.into_iter().filter(|_| shows) {
+            match result {
+                Ok(found) => {
+                    let origin = Origin::Linter(name);
+                    for problem in found.iter().filter(|problem| problem.line < lines) {
+                        let mark = mark(doc, problem, problem.line, origin.clone());
+                        doc.marks.push(mark);
+                    }
+                }
+                Err(e) => failed.push((name, e)),
+            }
+        }
+        doc.marks
+            .sort_by_key(|mark| (mark.range.start, mark.severity));
+        if let Some(linked) = &mut doc.linked {
+            (linked.formatter, linked.failed) = (formatter, failed);
         }
     }
 

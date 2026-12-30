@@ -1,6 +1,6 @@
 # Working together
 
-This is a plan, of which the first eight steps are there. See [AI agents](../README.md#ai-agents) and [Working together](../README.md#working-together).
+This is a plan, of which the first nine steps are there. See [AI agents](../README.md#ai-agents) and [Working together](../README.md#working-together).
 
 ## Ideas
 
@@ -86,5 +86,6 @@ Messages are encrypted between the participants. The key is in the part of the l
 5. Agents in rooms, and permissions. *Done.*
 6. `kod host` and rooms that stay. *Done*. `kod host --remove` removes one person, see `host/desk.rs`, and there is a page in the browser for that and for permissions, see `host/page.rs`. Nobody can commit from a window there yet.
 7. Language servers for guests. *Done.*
-8. Git to look at, and images, for guests. *Done*, without the graph. See `asks.rs`.
-9. Accounts on `kod.cafe`.
+8. Linters and formatters for guests, see `tools.rs`. *Done.*
+9. Git to look at, and images, for guests. *Done*, without the graph. See `asks.rs`.
+10. Accounts on `kod.cafe`.

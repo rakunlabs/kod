@@ -209,7 +209,9 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
     println!("The room of {} is at:\n\n{invite}\n", root.display());
     println!("Whoever has the link can come in. Ctrl+C ends it.");
     if !trusted {
-        println!("Language servers are off, as the folder is not trusted. --trust turns them on.");
+        println!(
+            "Language servers, linters and git are off, as the folder is not trusted. --trust turns them on."
+        );
     }
     let state = config.join("state.json");
     let room = Arc::new(room);

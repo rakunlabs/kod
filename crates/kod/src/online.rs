@@ -143,6 +143,10 @@ pub struct Linked {
     /// The text when the connection broke.
     base: Option<String>,
     out: Rc<RefCell<Vec<Vec<u8>>>>,
+    /// Whether the room can run a formatter for it.
+    pub formatter: bool,
+    /// The linters of the room that have failed, and why.
+    pub failed: Vec<(String, String)>,
     /// What [`Doc::seen`] was made from.
     seen_at: (u64, u64),
 }
@@ -160,6 +164,8 @@ impl Linked {
             history: 0,
             base: None,
             out,
+            formatter: false,
+            failed: Vec::new(),
             seen_at: (0, 0),
         }
     }
@@ -525,6 +531,7 @@ impl App {
                         let is_saving = doc.is_saving();
                         if let Some(linked) = &mut doc.linked {
                             linked.file = None;
+                            linked.formatter = false;
                             if linked.base.is_none() {
                                 linked.base = Some(doc.edit.text.clone());
                             }
@@ -599,6 +606,11 @@ impl App {
                 result,
                 texts,
             } => self.remote_answer(server, id, result, texts, tx),
+            ToGuest::Tools {
+                file,
+                formatter,
+                linters,
+            } => self.room_tools(file, formatter, linters),
             ToGuest::AskAgain { server } => self.remote_refresh(server, tx),
             ToGuest::Git(status) => {
                 if let Some(root) = self.root.clone().filter(|_| !room.owns) {

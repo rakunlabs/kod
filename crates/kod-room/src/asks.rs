@@ -303,14 +303,18 @@ impl Asks {
                 Answer::Copied(place.and_then(|full| copy(&full, None, from, length)))
             }));
         }
+        if let Question::Format { .. } = question {
+            return Err("not asked here".into());
+        }
         if !self.git {
             return Err("git is off in this room".into());
         }
         let root = self.root.clone();
         Ok(match question {
-            Question::Bytes(_) | Question::Copy { .. } | Question::Piece { .. } => {
-                return Err("not reached".into());
-            }
+            Question::Bytes(_)
+            | Question::Copy { .. }
+            | Question::Piece { .. }
+            | Question::Format { .. } => return Err("not reached".into()),
             Question::Base(name) => {
                 let full = files.place(&name)?;
                 Box::new(move || {

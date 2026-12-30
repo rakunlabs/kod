@@ -6,6 +6,7 @@ use kod_core::command::Command;
 use kod_core::wsl;
 use kod_lang::{IndentStyle, Language};
 use kod_lsp::Severity;
+use kod_room::linter_key;
 use rune::{
     Align, CloseResponse, Color, Cx, El, LineFill, MultiCaretClick, PointerButton, ScrollSpec,
     Side, Span, TextDecoration, TextHighlight, TextStyle, Tx, col, el, icon, row, text,
@@ -32,7 +33,6 @@ use crate::folds;
 use crate::git;
 use crate::guides;
 use crate::keys;
-use crate::lint;
 use crate::long;
 use crate::lsp::{Origin, Show, What};
 use crate::menu;
@@ -1550,10 +1550,15 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         }
         let linters = doc.language.iter().flat_map(|language| &language.linter);
         for linter in linters {
-            if let Some(reason) = app.linters.failed.get(&lint::key(linter)) {
+            if let Some(reason) = app.linters.failed.get(&linter_key(linter)) {
                 let name = label(linter.command.clone()).color(k.c.warning.icon);
                 right = right.child(name.help(reason));
             }
+        }
+        let failed = doc.linked.iter().flat_map(|linked| &linked.failed);
+        for (name, reason) in failed {
+            let name = label(name.clone()).color(k.c.warning.icon);
+            right = right.child(name.help(reason));
         }
         let count = |severity| {
             doc.marks

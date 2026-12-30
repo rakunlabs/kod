@@ -92,6 +92,9 @@ pub struct OpenText<'a> {
     pub text: &'a str,
     pub revision: u64,
     pub readers: &'a HashSet<u32>,
+    /// What is on the disk is another text.
+    pub dirty: bool,
+    pub stamp: Option<Stamp>,
 }
 
 impl OpenText<'_> {
@@ -304,6 +307,8 @@ impl Files {
             text: &shared.text,
             revision: shared.revision,
             readers: &shared.readers,
+            dirty: shared.is_dirty(),
+            stamp: shared.stamp,
         })
     }
 

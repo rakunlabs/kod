@@ -179,12 +179,8 @@ impl Desk {
     pub fn link_changed(&mut self, invite: &Invite) {
         self.identity.take(invite);
         let kept = self.place.write("json", &self.identity);
-        if let Some(ask) = &self.asked {
-            println!(
-                "{} was removed. The link is another one now:\n\n{invite}\n",
-                ask.name
-            );
-        }
+        let who = self.asked.as_ref().map_or("Somebody", |ask| &ask.name);
+        println!("{who} was removed. The link is another one now:\n\n{invite}\n");
         let result = kept.map(|()| invite.to_string()).map_err(|e| {
             format!("They were removed, but the new link could not be kept, so they can come back after the next start: {e}")
         });

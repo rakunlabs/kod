@@ -15,8 +15,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 mod desk;
+mod page;
 
 use desk::{Desk, LOOK_EVERY, Place};
+use page::{Act, Page, Shown};
 
 use crate::helpers::remember;
 use crate::scm::full_path;
@@ -32,6 +34,9 @@ Usage: kod host [OPTIONS] [FOLDER]
 It prints the link to the room, which stays the same the next time. Changes are saved by themselves.
 End it with Ctrl+C. Guests wait for it to come back.
 
+It also prints the address of a page for the browser, which shows who is in the room, removes people
+and changes what guests may do. Only this computer can open it.
+
 Options:
       --read-only       Guests can only read
       --agents ACCESS   What AI agents of guests may do: write, read or off
@@ -39,6 +44,8 @@ Options:
       --server ADDRESS  The server to use, in place of the one in the settings
       --trust           Trust the folder, as in the window. Language servers only run then, as
                         they can run code from it
+      --port PORT       The port of the page. Otherwise it is any that is free
+      --no-page         Don't open a page
       --people          Show who is in the room that is open now, with their numbers
       --remove WHO      Remove somebody by name or number from the room that is open now. The link
                         changes, so that they can't come back. The others stay
@@ -55,6 +62,8 @@ struct Options {
     server: Option<String>,
     new_link: bool,
     trust: bool,
+    port: Option<u16>,
+    no_page: bool,
     people: bool,
     remove: Option<String>,
 }
@@ -69,6 +78,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--no-copies" => options.no_copies = true,
             "--trust" => options.trust = true,
             "--new-link" => options.new_link = true,
+            "--port" => {
+                let port = value()?;
+                let port = port.parse().map_err(|_| format!("{port} is not a port"))?;
+                options.port = Some(port);
+            }
+            "--no-page" => options.no_page = true,
             "--people" => options.people = true,
             "--remove" => options.remove = Some(value()?),
             "--server" => options.server = Some(value()?),
@@ -167,6 +182,10 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
         return Ok(());
     }
     let settings = settings::read(&config)?;
+    let listener = (!options.no_page).then(|| page::listen(options.port.unwrap_or(0)));
+    let listener = listener.transpose();
+    let listener =
+        listener.map_err(|e| format!("Could not open the page: {e}. --no-page goes without it"))?;
     let rights = Rights {
         write: !options.read_only,
         agents: options.agents.unwrap_or(settings.room_agents),
@@ -183,7 +202,8 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
     let mut desk = Desk::new(place, identity.clone());
     let (room, invite) = host_alone(root.clone(), rights, &server, languages, identity, tell)?;
     let trusted = options.trust || is_trusted(&config, &root);
-    room.send(ToHost::Copies(settings.room_copies && !options.no_copies));
+    let copies = settings.room_copies && !options.no_copies;
+    room.send(ToHost::Copies(copies));
     room.send(ToHost::Git(trusted));
     room.send(ToHost::Programs(trusted && settings.room_servers));
     println!("The room of {} is at:\n\n{invite}\n", root.display());
@@ -193,6 +213,33 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
     }
     let state = config.join("state.json");
     let room = Arc::new(room);
+    let mut page = None;
+    if let Some(listener) = listener {
+        let name = root.file_name().unwrap_or(root.as_os_str());
+        let shown = Shown {
+            project: name.to_string_lossy().into_owned(),
+            link: invite.to_string(),
+            online: false,
+            why: String::new(),
+            people: Vec::new(),
+            rights,
+            copies,
+        };
+        let own = Arc::clone(&room);
+        let act = move |act| match act {
+            Act::Remove(who) => own.remove(who),
+            Act::Rights(rights) => own.send(ToHost::Rights(rights)),
+            Act::Copies(on) => own.send(ToHost::Copies(on)),
+        };
+        let (own, address) = Page::start(listener, shown, act)?;
+        println!("Manage it in a browser on this computer:\n\n{address}\n");
+        page = Some(own);
+    }
+    let show = move |change: &dyn Fn(&mut Shown)| {
+        if let Some(page) = &page {
+            page.change(change);
+        }
+    };
     let own = Arc::clone(&room);
     let watch = thread::spawn(move || {
         let mut here = BTreeSet::new();
@@ -209,10 +256,17 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
                 }
             };
             let line = match event {
-                Event::Online => "Connected to the server".into(),
-                Event::Offline(why) => why,
+                Event::Online => {
+                    show(&|shown| (shown.online, shown.why) = (true, String::new()));
+                    "Connected to the server".into()
+                }
+                Event::Offline(why) => {
+                    show(&|shown| (shown.online, shown.why) = (false, why.clone()));
+                    why
+                }
                 Event::People(people) => {
                     desk.people_changed(&people);
+                    show(&|shown| shown.people.clone_from(&people));
                     let now: BTreeSet<_> = people.into_iter().map(|p| (p.id, p.name)).collect();
                     for (_, name) in now.difference(&here) {
                         println!("{name} is here");
@@ -233,6 +287,7 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
                 }
                 Event::Invite(invite) => {
                     desk.link_changed(&invite);
+                    show(&|shown| shown.link = invite.to_string());
                     continue;
                 }
                 Event::Message(_) => continue,
@@ -285,6 +340,7 @@ mod tests {
             &["--agents", "x"][..],
             &["--server"],
             &["--remove"],
+            &["--port", "x"],
             &["a", "b"],
             &["--x"],
         ] {

@@ -1432,7 +1432,7 @@ fn notice_bar(notice: &str, k: &Kit) -> El {
     let close = IconButton::new(k.glyph.close)
         .variant(IconButtonVariant::GhostMuted)
         .help("Dismiss")
-        .on_press(|app: &mut App| app.notice = None)
+        .on_press(App::close_notice)
         .build(k);
     row()
         .key("notice")

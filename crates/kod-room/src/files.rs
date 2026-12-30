@@ -472,13 +472,24 @@ impl Files {
             return Verdict::Fine;
         }
         // Without a window, the owner is not one of the people.
-        if let (OWNER, ToHost::Copies(on)) = (who, &message) {
-            self.copies = *on;
-            for guest in self.guests().collect::<Vec<_>>() {
-                self.tell(guest, ToGuest::Copies(*on));
+        let told = match message {
+            ToHost::Copies(on) if who == OWNER => {
+                self.copies = on;
+                ToGuest::Copies(on)
             }
-            return Verdict::Fine;
+            ToHost::Rights(rights) if who == OWNER => {
+                self.rights = rights;
+                ToGuest::Rights(rights)
+            }
+            message => return self.handle_of_person(who, message),
+        };
+        for guest in self.guests().collect::<Vec<_>>() {
+            self.tell(guest, told.clone());
         }
+        Verdict::Fine
+    }
+
+    fn handle_of_person(&mut self, who: u32, message: ToHost) -> Verdict {
         if !self.is_here(who) {
             return Verdict::Remove("no greeting");
         }
@@ -531,12 +542,6 @@ impl Files {
             ToHost::Read { id, path } => {
                 let result = self.read(&path);
                 self.tell(who, ToGuest::Read { id, result });
-            }
-            ToHost::Rights(rights) if owns => {
-                self.rights = rights;
-                for &guest in self.people.keys().filter(|who| **who != OWNER) {
-                    self.out.push((guest, ToGuest::Rights(rights)));
-                }
             }
             ToHost::Refresh if owns => {
                 self.refresh();
@@ -1356,6 +1361,12 @@ mod tests {
         files.leave(OWNER);
         files.out.clear();
         assert_eq!(files.handle(OWNER, ToHost::Copies(true)), Verdict::Fine);
+        let rights = Rights {
+            write: false,
+            agents: Access::Off,
+        };
+        files.handle(OWNER, ToHost::Rights(rights));
+        assert_eq!(files.rights, rights);
         let told = |files: &Files, who: u32| {
             let mut out = files.out.iter();
             out.any(|(to, message)| *to == who && matches!(message, ToGuest::Copies(true)))

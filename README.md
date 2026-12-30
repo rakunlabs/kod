@@ -391,7 +391,7 @@ The files stay on the computer of the owner, and so do git, language servers and
 
 - Guests see all files of the folder, except those that git ignores and those that often have secrets, such as `.env` or `*.pem`. Look at what is in the folder before you invite somebody.
 - Invite only people you trust to write. A language server or a build on your computer can run what they change.
-- Guests see images and PDFs, also in Markdown previews. As in your own folders, they can have up to 256 MB.
+- Guests see images and PDFs, also in Markdown previews.
 - Guests see the branch, what has changed, and the past of each file, if the owner trusts the folder. This also shows what was in the files before, such as a password that somebody has deleted from one. Only the owner can commit, stage, switch branches and so on. The graph, the author of a line and links to the web are not there for guests.
 
 `Save a Copy` in the panel puts all files of the room, as they are now, into a new folder on the computer of a guest. It has no git history, and is not connected to the room any more. The hidden files are left out. Large files come in small pieces, so that the others can go on typing in the meantime. The owner can turn this off in the panel, or for new rooms with `room_copies = false`. That only stops this button: whoever can read a file can also copy it.
@@ -422,7 +422,11 @@ kod host ~/projects/shop
 
 It prints the link, which stays the same the next time. Changes are saved a second after somebody has typed, and what other programs change on the disk, such as `git pull`, is merged with what people are writing. When it stops, guests can go on in the files that they have open, and their changes are merged when it is back. `--read-only`, `--agents`, `--no-copies`, `--server`, `--trust` and `--new-link` are its options. Language servers and git only run if you have trusted the folder in a window, or with `--trust`.
 
-Anybody who has the link can come in as long as it runs. There is no list of people who may join yet. `kod host --people ~/projects/shop` shows who is in the room that is open, and `kod host --remove Bob ~/projects/shop` removes somebody. That changes the link, also for the next start, so that they can't come back. The others who are in the room stay, but whoever is not there at that moment needs the new link. `--new-link` makes a new room instead, and keeps everybody out who only has the old link. On Windows, run it in WSL, as kod for Windows doesn't write to the terminal.
+Anybody who has the link can come in as long as it runs. There is no list of people who may join yet.
+
+`kod host` also prints the address of a page for the browser, such as `http://127.0.0.1:41873/#...`. It shows who is in the room and the link, removes people, and changes what guests may do until `kod host` ends. Only the same computer can open it, and only with the whole address. To open it from another one, choose a port and go through SSH: run `kod host --port 4480` there and `ssh -L 4480:127.0.0.1:4480 SERVER` here, and open the address that it has printed. `--no-page` goes without the page.
+
+In a terminal, `kod host --people ~/projects/shop` shows who is in the room that is open, and `kod host --remove Bob ~/projects/shop` removes somebody. That changes the link, also for the next start, so that they can't come back. The others who are in the room stay, but whoever is not there at that moment needs the new link. `--new-link` makes a new room instead, and keeps everybody out who only has the old link. On Windows, run it in WSL, as kod for Windows doesn't write to the terminal.
 
 Everybody in a room needs a kod that understands the others. A newer one works with an older one unless the messages have changed too much. Then kod says who has to update.
 

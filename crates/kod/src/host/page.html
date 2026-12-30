@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Room - kod</title>
+<link rel="stylesheet" href="page.css">
+<script src="page.js" defer></script>
+<noscript>This page needs JavaScript.</noscript>
+<p id="problem" role="alert" hidden></p>
+<main id="room" hidden>
+  <header>
+    <h1 id="project"></h1>
+    <p id="state" role="status"><span id="dot"></span><span id="state-text"></span></p>
+  </header>
+  <section>
+    <h2>Invitation</h2>
+    <p class="note">Whoever has this link can come in.</p>
+    <div class="link">
+      <input id="link" type="password" readonly aria-label="Invitation">
+      <button id="show">Show</button>
+      <button id="copy">Copy</button>
+    </div>
+  </section>
+  <section>
+    <h2>People</h2>
+    <p id="nobody" class="note">Nobody is here</p>
+    <ul id="people"></ul>
+  </section>
+  <section>
+    <h2>Guests</h2>
+    <label><input id="write" type="checkbox"> Can write</label>
+    <label><input id="copies" type="checkbox"> Can save a copy</label>
+    <fieldset>
+      <legend>Their agents</legend>
+      <label><input type="radio" name="agents" value="write"> Can write</label>
+      <label><input type="radio" name="agents" value="read"> Only read</label>
+      <label><input type="radio" name="agents" value="off"> Stay out</label>
+    </fieldset>
+    <p class="note">This holds until <code>kod host</code> ends. Its options and the settings decide how it starts.</p>
+  </section>
+</main>
+<dialog id="ask" aria-labelledby="ask-title">
+  <form method="dialog">
+    <h2 id="ask-title"></h2>
+    <p>The link changes, so that they can't come back with it. The others stay, but whoever is not here now needs the new link.</p>
+    <menu>
+      <button value="">Cancel</button>
+      <button value="remove" class="danger">Remove</button>
+    </menu>
+  </form>
+</dialog>
+</html>

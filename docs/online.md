@@ -84,7 +84,7 @@ Messages are encrypted between the participants. The key is in the part of the l
 3. The part that owns the files, separate from the window. *Done*, for reading, writing and searching files. The owner's window still has its own language servers and git.
 4. The server, rooms with invitation links, and carets. *Done.*
 5. Agents in rooms, and permissions. *Done.*
-6. `kod host` and rooms that stay. *Done*. `kod host --remove` removes one person, see `host/desk.rs`. Nobody can commit from a window there yet.
+6. `kod host` and rooms that stay. *Done*. `kod host --remove` removes one person, see `host/desk.rs`, and there is a page in the browser for that and for permissions, see `host/page.rs`. Nobody can commit from a window there yet.
 7. Language servers for guests. *Done.*
 8. Git to look at, and images, for guests. *Done*, without the graph. See `asks.rs`.
 9. Accounts on `kod.cafe`.

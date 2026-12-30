@@ -1,8 +1,9 @@
 //! Shows files that are not text.
 
+mod body;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::fs;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -16,9 +17,14 @@ use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use kod_room::{Answer, Copied, Digest, Question};
-use rune::{Color, El, Image, ImageCache, ImageError, Pixels, ScrollPos, ScrollSpec, Tx, col};
+use rune::{
+    Color, El, Image, ImageCache, ImageError, ImageLimits, Pixels, ScrollPos, ScrollSpec,
+    SurfaceFit, Tx, col,
+};
 use rune_kit::Kit;
 use rune_kit::syntax::SyntaxTheme;
+
+use body::{Body, Parts};
 
 use crate::app::{App, Doc, DocId, Message};
 use crate::copies::{PIECE, TRIES, next_length};
@@ -29,7 +35,14 @@ use crate::preview;
 use crate::rebase;
 use crate::settings;
 
-const MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Pictures in Markdown files are not larger than this. Rune also has this limit for them.
+const MAX_PICTURE: u64 = 256 * 1024 * 1024;
+/// Images with more pixels on a side are drawn smaller than they are.
+const MAX_SIDE: f32 = 8192.0;
+/// Others would need more memory than most computers have.
+const MAX_PIXELS: u64 = 500_000_000;
+/// Animations keep no more than this in memory.
+const MAX_FRAMES: u64 = 128 * 1024 * 1024;
 /// Files of a room that take longer say how far they are.
 const PATIENCE: Duration = Duration::from_secs(1);
 /// Pages are drawn at this many pixels for each point.
@@ -92,7 +105,7 @@ pub struct Pictures {
 }
 
 type Fetched = Result<Vec<u8>, String>;
-type OnFetched = Box<dyn FnOnce(&mut App, Fetched)>;
+type OnFetched = Box<dyn FnOnce(&mut App, Result<Body, String>)>;
 
 /// How what the user is told while a file of a room comes starts.
 pub const LOADING: &str = "Loading ";
@@ -223,7 +236,9 @@ impl App {
         };
         let wanted = std::mem::take(&mut *pictures.wanted.borrow_mut());
         for (path, sender) in wanted {
-            let done = move |_: &mut App, bytes| drop(sender.send(bytes));
+            let done = move |_: &mut App, body: Result<Body, String>| {
+                drop(sender.send(body.map(Body::into_vec)));
+            };
             self.fetch_from_room(&path, false, done);
         }
     }
@@ -240,7 +255,7 @@ impl App {
         &mut self,
         path: &Path,
         show: bool,
-        done: impl FnOnce(&mut App, Fetched) + 'static,
+        done: impl FnOnce(&mut App, Result<Body, String>) + 'static,
     ) {
         let Some(room) = &mut self.online.room else {
             return;
@@ -251,7 +266,7 @@ impl App {
         let fetch = Fetch {
             path: path.to_owned(),
             show,
-            bytes: Vec::new(),
+            parts: Parts::new(),
             version: None,
             tries: 0,
             length: PIECE.0,
@@ -262,8 +277,18 @@ impl App {
             fetch.ask(self);
         } else {
             self.ask_room(path, Question::Bytes, move |app, answer| {
-                fetch.finish(app, bytes_of(answer));
+                fetch.finish(app, bytes_of(answer).map(Body::Memory));
             });
+        }
+    }
+
+    /// Closes the bar at the bottom. For a file that is on its way, that also stops it.
+    pub fn close_notice(&mut self) {
+        let notice = self.notice.take();
+        if notice.is_some_and(|own| own.starts_with(LOADING))
+            && let Some(room) = &mut self.online.room
+        {
+            room.loading.clear();
         }
     }
 
@@ -273,13 +298,21 @@ impl App {
         let id = self.take_id();
         if is_remote(&path) {
             let own = path.clone();
-            self.fetch_from_room(&path, true, move |_, bytes| {
-                thread::spawn(move || show(id, own, kind, || bytes, deliver));
+            self.fetch_from_room(&path, true, move |_, body| {
+                thread::spawn(move || show(id, own, kind, || body, deliver));
             });
             return;
         }
         let own = path.clone();
-        thread::spawn(move || show(id, path, kind, || read(&own), deliver));
+        thread::spawn(move || {
+            show(
+                id,
+                path,
+                kind,
+                || Body::read(&own).map_err(|e| e.to_string()),
+                deliver,
+            )
+        });
     }
 
     pub fn viewed(
@@ -379,8 +412,8 @@ pub fn clean(joined: &Path) -> PathBuf {
 struct Fetch {
     path: PathBuf,
     show: bool,
-    bytes: Vec<u8>,
-    /// That of the pieces in `bytes`.
+    parts: Parts,
+    /// That of the pieces in `parts`.
     version: Option<Digest>,
     tries: usize,
     /// How large a piece to ask for.
@@ -392,7 +425,7 @@ struct Fetch {
 impl Fetch {
     fn ask(self, app: &mut App) {
         let (path, asked) = (self.path.clone(), Instant::now());
-        let (from, length) = (self.bytes.len() as u64, self.length);
+        let (from, length) = (self.parts.len, self.length);
         let ask = |path| Question::Piece { path, from, length };
         app.ask_room(&path, ask, move |app, answer| {
             let copied = match answer {
@@ -404,38 +437,54 @@ impl Fetch {
         });
     }
 
-    fn take(mut self, app: &mut App, copied: Result<Copied, String>, took: Duration) {
-        let copied = match copied {
-            Ok(copied) => copied,
-            Err(e) => return self.finish(app, Err(e)),
-        };
-        if copied.size > MAX_BYTES {
-            return self.finish(app, Err(too_large()));
+    fn take(self, app: &mut App, copied: Result<Copied, String>, took: Duration) {
+        let room = app.online.room.as_ref();
+        if self.show && !room.is_some_and(|room| room.loading.contains(&self.path)) {
+            // The user has stopped it.
+            return;
         }
-        if self.version.is_some_and(|own| own != copied.version) {
-            // The file has changed, so what is there doesn't belong to the rest.
+        match copied.map(|copied| (copied.size, copied)) {
+            Err(e) => self.finish(app, Err(e)),
+            Ok((size, _)) if !self.show && size > MAX_PICTURE => {
+                let most = MAX_PICTURE / 1024 / 1024;
+                self.finish(app, Err(format!("larger than {most} MB")));
+            }
+            Ok((size, copied)) => self.add(app, size, &copied, took),
+        }
+    }
+
+    fn add(mut self, app: &mut App, size: u64, copied: &Copied, took: Duration) {
+        let came = copied.bytes.len() as u64;
+        let changed = self.version.is_some_and(|own| own != copied.version);
+        let added = match changed {
+            // What is there doesn't belong to the rest.
+            true => self.parts.clear(),
+            false => self.parts.push(&copied.bytes),
+        };
+        if let Err(e) = added {
+            return self.finish(app, Err(e.to_string()));
+        }
+        if changed {
             (self.version, self.tries) = (None, self.tries + 1);
-            self.bytes.clear();
             return match self.tries < TRIES {
                 true => self.ask(app),
                 false => self.finish(app, Err("it changes all the time".into())),
             };
         }
-        let came = copied.bytes.len() as u64;
         self.version = Some(copied.version);
-        self.bytes.extend(copied.bytes);
         self.length = next_length(self.length, came, took);
-        let have = self.bytes.len() as u64;
-        if have >= copied.size {
-            let bytes = std::mem::take(&mut self.bytes);
-            return self.finish(app, Ok(bytes));
+        let have = self.parts.len;
+        if have >= size {
+            let parts = std::mem::replace(&mut self.parts, Parts::new());
+            let body = parts.finish().map_err(|e| e.to_string());
+            return self.finish(app, body);
         }
         if came == 0 {
             return self.finish(app, Err("the room has not sent all of it".into()));
         }
         if self.show && self.started.elapsed() >= PATIENCE {
             let megabytes = |bytes: u64| bytes as f64 / 1024.0 / 1024.0;
-            let (have, size) = (megabytes(have), megabytes(copied.size));
+            let (have, size) = (megabytes(have), megabytes(size));
             app.notice = Some(format!("{}{have:.0} of {size:.0} MB", self.note()));
         }
         self.ask(app);
@@ -446,7 +495,7 @@ impl Fetch {
         format!("{LOADING}{}: ", shown_path(&self.path))
     }
 
-    fn finish(self, app: &mut App, bytes: Fetched) {
+    fn finish(self, app: &mut App, body: Result<Body, String>) {
         if self.show {
             if let Some(room) = &mut app.online.room {
                 room.loading.remove(&self.path);
@@ -454,7 +503,7 @@ impl Fetch {
             let note = self.note();
             app.notice.take_if(|own| own.starts_with(&note));
         }
-        (self.done)(app, bytes);
+        (self.done)(app, body);
     }
 }
 
@@ -472,7 +521,7 @@ fn show(
     id: DocId,
     path: PathBuf,
     kind: Kind,
-    read: impl FnOnce() -> Result<Vec<u8>, String>,
+    read: impl FnOnce() -> Result<Body, String>,
     deliver: impl Fn(Message),
 ) {
     let opened = |result| Message::Viewed {
@@ -480,15 +529,15 @@ fn show(
         path: path.clone(),
         result,
     };
-    let bytes = match read() {
-        Ok(bytes) => bytes,
+    let body = match read() {
+        Ok(body) => body,
         Err(e) => return deliver(opened(Err(e))),
     };
     if kind == Kind::Image {
-        return deliver(opened(open_image(bytes)));
+        return deliver(opened(open_image(body)));
     }
     // A damaged file must not take the editor down.
-    let work = AssertUnwindSafe(|| show_pdf(id, bytes, &deliver, &opened));
+    let work = AssertUnwindSafe(|| show_pdf(id, body, &deliver, &opened));
     let failed = match catch_unwind(work) {
         Ok(Ok(())) => return,
         Ok(Err(e)) => e,
@@ -497,21 +546,25 @@ fn show(
     deliver(opened(Err(failed)));
 }
 
-fn too_large() -> String {
-    format!("larger than {} MB", MAX_BYTES / 1024 / 1024)
-}
-
-fn read(path: &Path) -> Result<Vec<u8>, String> {
-    let size = fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if size > MAX_BYTES {
-        return Err(too_large());
+fn open_image(body: Body) -> Result<Viewer, String> {
+    let large = ImageLimits::new()
+        .with_max_source_side(u32::MAX)
+        .with_max_source_pixels(MAX_PIXELS)
+        .with_max_source_alloc(MAX_PIXELS * 4)
+        .with_stream_animations_over(MAX_FRAMES);
+    if matches!(body, Body::Disk(..)) {
+        // Something else with the name of an image doesn't have to go into memory.
+        rune::probe_raster(body.as_ref(), large).map_err(|e| e.0)?;
     }
-    fs::read(path).map_err(|e| e.to_string())
-}
-
-fn open_image(bytes: Vec<u8>) -> Result<Viewer, String> {
-    let image = ImageCache::new(Arc::new(|| {})).load(bytes);
-    image.wait().map_err(|e| format!("{e:?}"))?;
+    let bytes: Arc<[u8]> = body.into_vec().into();
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let mut image = cache.load(Arc::clone(&bytes));
+    if image.wait().is_err() {
+        // It may only be too large to be drawn as it is.
+        let most = [MAX_SIDE; 2];
+        image = cache.load_resized_with_limits(bytes, most, 1.0, SurfaceFit::Fit, large);
+    }
+    image.wait().map_err(|e| e.0.clone())?;
     let size = image.intrinsic_size().ok_or("the image is empty")?;
     Ok(Viewer::Image { image, size })
 }
@@ -519,11 +572,11 @@ fn open_image(bytes: Vec<u8>) -> Result<Viewer, String> {
 /// Draws the pages that are asked for until the tab closes.
 fn show_pdf(
     id: DocId,
-    bytes: Vec<u8>,
+    body: Body,
     deliver: &impl Fn(Message),
     opened: &impl Fn(Result<Viewer, String>) -> Message,
 ) -> Result<(), String> {
-    let pdf = Pdf::new(bytes).map_err(|_| "it is damaged or needs a password")?;
+    let pdf = Pdf::new(Arc::new(body)).map_err(|_| "it is damaged or needs a password")?;
     let pages = pdf.pages();
     let sizes = pages.iter().map(|page| page.render_dimensions().into());
     let sizes: Vec<[f32; 2]> = sizes.collect();
@@ -575,6 +628,12 @@ fn show_pdf(
 }
 
 impl Pages {
+    /// Whether the user has scrolled, and what is there now was drawn.
+    #[cfg(test)]
+    pub fn shows_later_page(&self) -> bool {
+        self.current > PAGES_AROUND && self.drawn.contains_key(&self.current)
+    }
+
     /// The size of a page on screen: its real size, or less to fit the width.
     fn shown(&self, index: usize, room: f32) -> [f32; 2] {
         let [width, height] = self.sizes[index];

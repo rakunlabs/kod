@@ -814,6 +814,11 @@ fn the_minimap_scrolls_the_text() {
 
 /// A PDF with one red page of 200 by 100 points for each of `pages`.
 fn red_pdf(pages: usize) -> Vec<u8> {
+    padded_pdf(pages, 0)
+}
+
+/// With so many bytes that nothing needs.
+fn padded_pdf(pages: usize, padding: usize) -> Vec<u8> {
     let kids: Vec<_> = (0..pages).map(|n| format!("{} 0 R", n + 4)).collect();
     let paint = "1 0 0 rg 0 0 200 100 re f";
     let mut objects = vec![
@@ -823,7 +828,7 @@ fn red_pdf(pages: usize) -> Vec<u8> {
     ];
     let page = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Contents 3 0 R>>";
     objects.extend(std::iter::repeat_n(page.to_owned(), pages));
-    let mut pdf = String::from("%PDF-1.4\n");
+    let mut pdf = format!("%PDF-1.4\n%{}\n", "x".repeat(padding));
     let mut table = String::from("0000000000 65535 f \n");
     for (n, object) in objects.iter().enumerate() {
         table += &format!("{:010} 00000 n \n", pdf.len());
@@ -5027,6 +5032,41 @@ fn huge_png(width: u32, height: u32) -> Vec<u8> {
     chunk(b"IDAT", &data);
     chunk(b"IEND", &[]);
     out
+}
+
+#[test]
+fn large_pdfs_and_images_can_be_opened() {
+    use crate::viewer::Viewer;
+    let (dir, owner) = folder_with("one\n");
+    let pdf = dir.path().join("large.pdf");
+    fs::write(&pdf, padded_pdf(30, 40 << 20)).unwrap();
+    // More than the 8192 pixels that can be drawn.
+    fs::write(dir.path().join("wide.png"), huge_png(9000, 10)).unwrap();
+    let mut room = meet_with(dir, owner, open(&[]), true);
+    room.wait("the files", |_, guest| guest.paths.len() == 4);
+    let sees = |app: &App, name: &str| {
+        app.active_doc().is_some_and(|doc| match &doc.viewer {
+            Some(Viewer::Image { size, .. }) => doc.name() == name && *size == [9000.0, 10.0],
+            Some(viewer @ Viewer::Pdf(_)) => {
+                doc.name() == name && viewer.details() == "Page 1 of 30"
+            }
+            _ => false,
+        })
+    };
+    for name in ["wide.png", "large.pdf"] {
+        room.owner.update(|app, tx| app.open_entry(name, None, tx));
+        room.guest.update(|app, tx| app.open_entry(name, None, tx));
+        room.wait(name, |owner, guest| sees(owner, name) && sees(guest, name));
+    }
+    // Such as LaTeX does it when it writes the file again.
+    fs::write(&pdf, "").unwrap();
+    for rt in [&mut room.owner, &mut room.guest] {
+        rt.wheel_event(rune::WheelEvent::new(0.0, -2000.0).at(500.0, 400.0));
+        wait(rt, "another page", |app| {
+            let doc = app.active_doc().unwrap();
+            matches!(&doc.viewer, Some(Viewer::Pdf(pages)) if pages.shows_later_page())
+        });
+    }
 }
 
 #[test]

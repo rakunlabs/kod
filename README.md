@@ -447,6 +447,12 @@ It keeps nothing. Whoever knows its address can open rooms of their own there, u
 - `--password-file FILE` asks for a password to open a room. Guests still only need the link.
 - `--accounts ADDRESS` only lets people in who have an account somewhere, such as at `https://kod.cafe`. [`docs/protocol.md`](docs/protocol.md) says what such a server has to do.
 
+With `--admin-key-file FILE`, whoever has the key in that file can see which rooms are open and how much goes through them, close rooms and remove accounts. They still can't read anything. `kod.cafe` has a page for that, and it works without one too:
+
+```sh
+curl -H "Authorization: Bearer $(cat admin.key)" http://127.0.0.1:4455/admin/v1/rooms
+```
+
 kod asks for the password when you open a room, or opens your browser to sign in. With accounts, the owner chooses in the panel who can join: everybody with the link, everybody with an account, or a list of users. The panel shows the account of each guest behind an `@`, and removing somebody also keeps their account out. For `kod host`, run `kod login` first.
 
 Passwords and accounts are in `online/servers.json` next to the settings file, which only you can read.

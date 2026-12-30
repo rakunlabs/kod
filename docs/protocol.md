@@ -22,7 +22,7 @@ The link is always needed, as it has the key of the room after its `#`. Nobody m
 
 ## How the relay and the accounts work together
 
-They never talk to each other. kod gets a ticket from the accounts and shows it to the relay, which checks the signature with a public key that it was started with. It is like a cinema: the ticket office sells the ticket, and the person at the door only looks at it.
+They don't need to talk to each other. kod gets a ticket from the accounts and shows it to the relay, which checks the signature with a public key that it was started with. It is like a cinema: the ticket office sells the ticket, and the person at the door only looks at it.
 
 ```mermaid
 sequenceDiagram
@@ -66,7 +66,7 @@ When something is missing or changes:
 
 - **The accounts are down.** Whoever is connected stays, and nothing changes in the room. Nobody can sign in or connect again until they are back.
 - **The relay is down.** All connections break. kod tries again by itself, and gets a new ticket for that. Nothing is lost, as the files are with the owner.
-- **Somebody is blocked.** They get no new ticket. The accounts can't end a connection, so the owner's kod removes them from the room as well.
+- **Somebody is blocked.** They get no new ticket, and the owner's kod removes them from the room. If the accounts have the [admin key](#administrators) of the relay, they also end the connection there.
 - **The key changes.** Start the relay with both public keys, change `ticket_key`, and start the relay without the old key a few minutes later.
 - **The clocks differ.** More than half a minute is too much, as tickets hold only for a short time.
 
@@ -114,7 +114,7 @@ Instead of a connection, the relay can answer with:
 | Status | Reason |
 |---|---|
 | 401 | The password or the ticket is missing, wrong or too old |
-| 403 | The token doesn't belong to the room |
+| 403 | The token doesn't belong to the room, or an administrator has closed it |
 | 404 | The room is not open |
 | 426 | `v` is another version |
 | 429 | The room is full |
@@ -123,6 +123,35 @@ Instead of a connection, the relay can answer with:
 A relay can also answer with 307 and a `Location` such as `https://r2.kod.cafe/r/ROOM`, without the end that says how to connect. Then kod connects there, with a new ticket for that address. It only does so if the host is the same or below the one in the link, and goes back to the first address after a break. `kod-server` doesn't do this yet. It is for several relays behind one address.
 
 The relay looks at a ticket only when somebody connects. Each new connection needs a ticket that still holds.
+
+## Administrators
+
+`kod-server --admin-key-file FILE` turns this on. The file has a key of at least 24 characters, which goes into `Authorization: Bearer KEY`. Without the option, all of it answers with 404. Accounts can use it to show the open rooms, and so can `curl`.
+
+| Request | |
+|---|---|
+| `GET /admin/v1/rooms` | What is open now |
+| `DELETE /admin/v1/rooms/ROOM?seconds=N` | Closes a room, and keeps it closed for that long |
+| `DELETE /admin/v1/people/ID?room=ROOM&seconds=N` | Ends the connections of an account, and keeps it out for that long. Without `room`, in all rooms. If it owns a room, that closes |
+
+```json
+{
+  "version": "0.1.0",
+  "rooms": [{
+    "room": "6sUPmEmdTVIN9BVN3e2oLQ",
+    "owner": { "id": "7", "name": "ada" },
+    "since": 1798650000,
+    "bytes": 2500000,
+    "guests": [{ "account": null, "since": 1798650100 }]
+  }]
+}
+```
+
+- `owner` and `account` come from the tickets, and are `null` without one. `since` is in seconds since 1970, and `bytes` is what was passed on.
+- Both `DELETE` requests answer with `{"ended": N}`, the number of rooms or connections. It is fine if there are none.
+- Without `seconds`, nobody is kept out, and kod connects again by itself. The most is 30 days. The relay forgets it when it stops, so for good is something for the accounts.
+- To take it back, send the same request without `seconds`.
+- Administrators can't see what is in a room, what the project is called, or the link.
 
 ## Tickets
 

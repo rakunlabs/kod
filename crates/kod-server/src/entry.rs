@@ -139,22 +139,23 @@ impl Entry {
         }
     }
 
-    /// Whether somebody may open a room. Returns whether guests need no ticket.
+    /// Whether somebody may open a room. Returns who it is if that is known, and whether guests need no
+    /// ticket.
     pub fn may_open(
         &self,
         room: &str,
         password: Option<&str>,
         ticket: Option<&str>,
-    ) -> Option<bool> {
+    ) -> Option<(Option<Person>, bool)> {
         match self {
-            Self::Anyone => Some(true),
+            Self::Anyone => Some((None, true)),
             Self::Password(hash) => {
                 let given: [u8; 32] = Sha256::digest(password?).into();
-                (given == *hash).then_some(true)
+                (given == *hash).then_some((None, true))
             }
             Self::Tickets(accounts) => {
-                let (_, anyone) = accounts.check(ticket?, room, Role::Host)?;
-                Some(anyone)
+                let (person, anyone) = accounts.check(ticket?, room, Role::Host)?;
+                Some((Some(person), anyone))
             }
         }
     }
@@ -230,7 +231,7 @@ pub mod tests {
             id: "7".into(),
             name: "Bob".into(),
         };
-        assert_eq!(join(&ticket), Some(Some(bob)));
+        assert_eq!(join(&ticket), Some(Some(bob.clone())));
         assert_eq!(entry.may_open("x", None, Some(&ticket)), None);
 
         let now = good["exp"].as_u64().unwrap();
@@ -267,12 +268,12 @@ pub mod tests {
         let mut own = claims("x", "host");
         assert_eq!(
             entry.may_open("x", None, Some(&sign(&key, &head, &own))),
-            Some(false)
+            Some((Some(bob.clone()), false))
         );
         own["anyone"] = json!(true);
         assert_eq!(
             entry.may_open("x", None, Some(&sign(&key, &head, &own))),
-            Some(true)
+            Some((Some(bob), true))
         );
     }
 
@@ -282,7 +283,7 @@ pub mod tests {
         let entry = Entry::password("a long password").unwrap();
         assert_eq!(
             entry.may_open("x", Some("a long password"), None),
-            Some(true)
+            Some((None, true))
         );
         for bad in [None, Some(""), Some("a long passwore")] {
             assert_eq!(entry.may_open("x", bad, None), None);

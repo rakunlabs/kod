@@ -8,15 +8,19 @@
 
 #![deny(unsafe_code)]
 
+mod admin;
 mod entry;
 mod web;
 
+pub use admin::AdminKey;
 pub use entry::{Accounts, Entry, Person};
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use admin::KeptOut;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::{SinkExt, StreamExt};
@@ -69,42 +73,93 @@ impl Default for Limits {
 pub struct Config {
     pub limits: Limits,
     pub entry: Entry,
+    /// Without it, there are no administrators.
+    pub admin: Option<AdminKey>,
+}
+
+struct Guest {
+    sender: Sender<Message>,
+    who: Option<Person>,
+    since: SystemTime,
 }
 
 struct Room {
     /// Tells it from one with the same name whose owner has connected again.
     number: u64,
     host: Sender<Message>,
-    guests: HashMap<u32, Sender<Message>>,
+    guests: HashMap<u32, Guest>,
     next_guest: u32,
     /// Guests need no ticket.
     anyone: bool,
+    owner: Option<Person>,
+    since: SystemTime,
+    /// How much was passed on.
+    bytes: Arc<AtomicU64>,
+}
+
+impl Room {
+    fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Default)]
 struct Rooms {
     open: HashMap<String, Room>,
     next: u64,
+    kept_out: KeptOut,
+}
+
+impl Rooms {
+    /// Whether no administrator keeps them out.
+    fn lets_in(&self, room: &str, who: Option<&Person>) -> bool {
+        let is_out = who.is_some_and(|who| self.kept_out.is_out(who, room));
+        !is_out && !self.kept_out.is_closed(room)
+    }
+
+    /// Ends the connections of an account, in one room or in all. Without the owner, a room ends too.
+    fn remove(&mut self, id: &str, only: Option<&str>) -> usize {
+        let is_them = |who: &Option<Person>| who.as_ref().is_some_and(|who| who.id == id);
+        let mut ended = 0;
+        self.open.retain(|name, room| {
+            if only.is_some_and(|only| only != name) {
+                return true;
+            }
+            let before = room.guests.len();
+            room.guests.retain(|_, guest| !is_them(&guest.who));
+            let is_own = is_them(&room.owner);
+            ended += before - room.guests.len() + usize::from(is_own);
+            !is_own
+        });
+        ended
+    }
 }
 
 struct Server {
     rooms: Mutex<Rooms>,
     limits: Limits,
     entry: Entry,
+    admin: Option<AdminKey>,
 }
 
 enum Way {
-    /// Whether guests need no ticket.
-    Host(bool),
+    /// Who it is, and whether guests need no ticket.
+    Host(Option<Person>, bool),
     Guest(Option<Person>),
 }
 
 /// Takes connections for as long as the program runs.
-pub async fn serve(listener: TcpListener, Config { limits, entry }: Config) {
+pub async fn serve(listener: TcpListener, config: Config) {
+    let Config {
+        limits,
+        entry,
+        admin,
+    } = config;
     let server = Arc::new(Server {
         rooms: Mutex::default(),
         limits,
         entry,
+        admin,
     });
     loop {
         match listener.accept().await {
@@ -143,9 +198,9 @@ impl Server {
             return;
         };
         if !web::wants_socket(&head) {
-            timeout(PATIENCE, web::answer(&mut stream, &head, &self.entry))
-                .await
-                .ok();
+            let answer = self.answer(&head);
+            let answer = web::answer(&mut stream, &head, &self.entry, answer);
+            timeout(PATIENCE, answer).await.ok();
             return;
         }
         let mut way = None;
@@ -168,10 +223,20 @@ impl Server {
             return;
         };
         match way {
-            Some((Way::Host(anyone), room)) => self.host(socket, room, anyone).await,
+            Some((Way::Host(who, anyone), room)) => self.host(socket, room, who, anyone).await,
             Some((Way::Guest(who), room)) => self.guest(socket, room, who).await,
             None => {}
         }
+    }
+
+    /// What an administrator gets.
+    fn answer(&self, head: &str) -> Option<(&'static str, String)> {
+        let (method, path) = web::asked(head);
+        let given = web::header(head, "authorization");
+        let answer = admin::answer(self.admin.as_ref(), method, path, given, |go| {
+            go(&mut self.rooms());
+        });
+        answer.map(|(status, body)| (status, body.to_string()))
     }
 
     fn check(&self, request: &Request) -> Result<(Way, String), StatusCode> {
@@ -189,14 +254,18 @@ impl Server {
                 return Err(StatusCode::FORBIDDEN);
             }
             let anyone = self.entry.may_open(room, header("kod-password"), ticket);
-            let anyone = anyone.ok_or(StatusCode::UNAUTHORIZED)?;
+            let (who, anyone) = anyone.ok_or(StatusCode::UNAUTHORIZED)?;
+            if !rooms.lets_in(room, who.as_ref()) {
+                return Err(StatusCode::FORBIDDEN);
+            }
             if rooms.open.len() >= self.limits.rooms && !rooms.open.contains_key(room) {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
-            return Ok((Way::Host(anyone), room.to_owned()));
+            return Ok((Way::Host(who, anyone), room.to_owned()));
         }
         let room = rooms.open.get(rest).ok_or(StatusCode::NOT_FOUND)?;
         let who = self.entry.may_join(rest, room.anyone, ticket);
+        let who = who.filter(|who| rooms.lets_in(rest, who.as_ref()));
         let who = who.ok_or(StatusCode::UNAUTHORIZED)?;
         match room.guests.len() >= self.limits.guests {
             true => Err(StatusCode::TOO_MANY_REQUESTS),
@@ -204,10 +273,21 @@ impl Server {
         }
     }
 
-    async fn host(&self, socket: WebSocketStream<TcpStream>, name: String, anyone: bool) {
+    async fn host(
+        &self,
+        socket: WebSocketStream<TcpStream>,
+        name: String,
+        who: Option<Person>,
+        anyone: bool,
+    ) {
         let (sender, waiting) = channel(WAITING);
+        let bytes = Arc::new(AtomicU64::new(0));
         let number = {
             let mut rooms = self.rooms();
+            // An administrator can have closed it since the check.
+            if !rooms.lets_in(&name, who.as_ref()) {
+                return;
+            }
             rooms.next += 1;
             let room = Room {
                 number: rooms.next,
@@ -215,6 +295,9 @@ impl Server {
                 guests: HashMap::new(),
                 next_guest: 1,
                 anyone,
+                owner: who,
+                since: SystemTime::now(),
+                bytes: Arc::clone(&bytes),
             };
             // This ends the connections of a room that was there. Its owner has come back.
             rooms.open.insert(name.clone(), room);
@@ -225,8 +308,8 @@ impl Server {
             let room = rooms.open.get_mut(&name);
             let room = room.filter(|room| room.number == number)?;
             match remove {
-                true => room.guests.remove(&guest),
-                false => room.guests.get(&guest).cloned(),
+                true => room.guests.remove(&guest).map(|guest| guest.sender),
+                false => room.guests.get(&guest).map(|guest| guest.sender.clone()),
             }
         };
         let next = |message: Vec<u8>| {
@@ -237,6 +320,7 @@ impl Server {
             let guest = u32::from_be_bytes(guest);
             match own(guest, kind == LEFT) {
                 Some(to) if kind == MESSAGE => {
+                    bytes.fetch_add(message.len() as u64, Ordering::Relaxed);
                     Next::Send(guest, to, Message::binary(message.to_vec()))
                 }
                 _ => Next::Go,
@@ -259,9 +343,12 @@ impl Server {
 
     async fn guest(&self, socket: WebSocketStream<TcpStream>, name: String, who: Option<Person>) {
         let (sender, waiting) = channel(WAITING);
-        let (host, number, guest) = {
+        let (host, number, guest, bytes) = {
             let mut rooms = self.rooms();
-            // It can have closed since the check.
+            // Anything can have changed since the check.
+            if !rooms.lets_in(&name, who.as_ref()) {
+                return;
+            }
             let Some(room) = rooms.open.get_mut(&name) else {
                 return;
             };
@@ -271,13 +358,20 @@ impl Server {
             }
             let guest = room.next_guest;
             room.next_guest += 1;
-            room.guests.insert(guest, sender);
-            (room.host.clone(), room.number, guest)
+            let own = Guest {
+                sender,
+                who: who.clone(),
+                since: SystemTime::now(),
+            };
+            room.guests.insert(guest, own);
+            let bytes = Arc::clone(&room.bytes);
+            (room.host.clone(), room.number, guest, bytes)
         };
         let who = who.and_then(|who| serde_json::to_vec(&who).ok());
         let joined = framed(JOINED, guest, &who.unwrap_or_default());
         if host.send_timeout(joined, PATIENCE).await.is_ok() {
             let next = |message: Vec<u8>| {
+                bytes.fetch_add(message.len() as u64, Ordering::Relaxed);
                 Next::Send(guest, host.clone(), framed(MESSAGE, guest, &message))
             };
             run(socket, waiting, next, |_| false).await;
@@ -352,10 +446,13 @@ async fn run(
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::{MaybeTlsStream, connect_async};
 
     use super::*;
+
+    const ADMIN: &str = "the key of the administrators";
 
     type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -363,7 +460,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = listener.local_addr().unwrap();
         let entry = Entry::default();
-        tokio::spawn(serve(listener, Config { limits, entry }));
+        let config = Config {
+            limits,
+            entry,
+            admin: None,
+        };
+        tokio::spawn(serve(listener, config));
         format!("ws://{at}/r/")
     }
 
@@ -458,8 +560,12 @@ mod tests {
         let (key, entry) = accounts();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("ws://{}/r/", listener.local_addr().unwrap());
-        let limits = Limits::default();
-        tokio::spawn(serve(listener, Config { limits, entry }));
+        let config = Config {
+            entry,
+            admin: AdminKey::new(ADMIN).ok(),
+            ..Config::default()
+        };
+        tokio::spawn(serve(listener, config));
         let token = URL_SAFE_NO_PAD.encode([7; 32]);
         let room = room_of(&token).unwrap();
         let ticket = |role: &str| {
@@ -496,10 +602,57 @@ mod tests {
         assert_eq!(wrong.await.err(), Some(403));
         let mut host = connect("/host", own, Some(ticket("host"))).await.unwrap();
         assert_eq!(connect("", None, None).await.err(), Some(401));
-        let _guest = connect("", None, Some(ticket("guest"))).await.unwrap();
+        let mut guest = connect("", None, Some(ticket("guest"))).await.unwrap();
         let came = next(&mut host).await.unwrap();
         assert_eq!(came[..HEAD], [JOINED, 0, 0, 0, 1]);
         let who: Person = serde_json::from_slice(&came[HEAD..]).unwrap();
         assert_eq!((who.id.as_str(), who.name.as_str()), ("7", "Bob"));
+
+        // An administrator sees that, but neither names of projects nor links.
+        let web = at.strip_prefix("ws://").unwrap().strip_suffix("/r/");
+        let ask = async |method: &str, path: &str| {
+            let mut stream = TcpStream::connect(web.unwrap()).await.unwrap();
+            let head = format!(
+                "{method} /admin/v1/{path} HTTP/1.1\r\nAuthorization: Bearer {ADMIN}\r\n\r\n"
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            let body = answer.split_once("\r\n\r\n").unwrap().1;
+            serde_json::from_str::<serde_json::Value>(body).unwrap()
+        };
+        host.send(framed(MESSAGE, 1, &[1, 2, 3])).await.unwrap();
+        assert_eq!(next(&mut guest).await.unwrap(), [1, 2, 3]);
+        let bob = json!({ "id": "7", "name": "Bob" });
+        let list = ask("GET", "rooms").await;
+        let open = &list["rooms"][0];
+        assert_eq!((&open["room"], &open["bytes"]), (&json!(room), &json!(3)));
+        assert_eq!(
+            (&open["owner"], &open["guests"][0]["account"]),
+            (&bob, &bob)
+        );
+
+        // Only elsewhere, and nobody else.
+        assert_eq!(ask("DELETE", "people/7?room=x").await["ended"], 0);
+        assert_eq!(ask("DELETE", "people/8").await["ended"], 0);
+        let path = format!("people/7?room={room}&seconds=60");
+        assert_eq!(ask("DELETE", &path).await["ended"], 2);
+        assert_eq!(next(&mut guest).await, None);
+        while next(&mut host).await.is_some() {}
+        // The tickets still hold.
+        let wrong = connect("/host", own, Some(ticket("host")));
+        assert_eq!(wrong.await.err(), Some(403));
+
+        let path = format!("people/7?room={room}");
+        ask("DELETE", &path).await;
+        let mut host = connect("/host", own, Some(ticket("host"))).await.unwrap();
+        let path = format!("rooms/{room}?seconds=60");
+        assert_eq!(ask("DELETE", &path).await["ended"], 1);
+        assert_eq!(next(&mut host).await, None);
+        let wrong = connect("/host", own, Some(ticket("host")));
+        assert_eq!(wrong.await.err(), Some(403));
+        ask("DELETE", &format!("rooms/{room}")).await;
+        let again = connect("/host", own, Some(ticket("host"))).await;
+        assert!(again.is_ok());
     }
 }

@@ -89,4 +89,5 @@ Messages are encrypted between the participants. The key is in the part of the l
 8. Linters and formatters for guests, see `tools.rs`. *Done.*
 9. Git to look at, and images, for guests. *Done*, without the graph. See `asks.rs`.
 10. Passwords and accounts, see [Servers and accounts](protocol.md). *Done*, see `accounts.rs`. The accounts are in the repository [kod-cafe](https://github.com/rakunlabs/kod-cafe).
-11. An API for administrators of `kod-server`, and several of them behind one address.
+11. An API for administrators of `kod-server`, see `admin.rs`. *Done.* `kod.cafe` has a page for it.
+12. A test of how much one `kod-server` can take, and several of them behind one address if that is needed.

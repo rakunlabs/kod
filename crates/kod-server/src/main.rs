@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use kod_server::{Accounts, Config, Entry, serve};
+use kod_server::{Accounts, AdminKey, Config, Entry, serve};
 use tokio::net::TcpListener;
 
 const HELP: &str = "\
@@ -19,12 +19,21 @@ Options:
       --key KEY            A public key of the accounts. Can be there more than once
       --address ADDRESS    The address of this server, for which the tickets are. Without it, it is the
                            one of the accounts
+      --admin-key-file FILE
+                           Who has the key in this file can see which rooms are open, and close them
   -h, --help               Show this help
   -V, --version            Show the version";
 
 enum Wanted {
     Text(String),
     Serve(String, Config),
+}
+
+/// Reads a secret.
+fn read(file: &str) -> Result<String, String> {
+    let text = std::fs::read_to_string(file);
+    let text = text.map_err(|e| format!("could not read {file}: {e}"))?;
+    Ok(text.trim().to_owned())
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Wanted, String> {
@@ -47,6 +56,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Wanted, String> {
             "--max-rooms" => config.limits.rooms = number(value()?)?,
             "--max-guests" => config.limits.guests = number(value()?)?,
             "--password-file" => password = Some(value()?),
+            "--admin-key-file" => config.admin = Some(AdminKey::new(&read(&value()?)?)?),
             "--accounts" => accounts = Some(value()?),
             "--key" => keys.push(value()?),
             "--address" => address = Some(value()?),
@@ -60,11 +70,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Wanted, String> {
         (_, None) if address.is_some() || !keys.is_empty() => {
             return Err("--key and --address need --accounts".into());
         }
-        (Some(file), None) => {
-            let text = std::fs::read_to_string(&file);
-            let text = text.map_err(|e| format!("could not read {file}: {e}"))?;
-            Entry::password(text.trim())?
-        }
+        (Some(file), None) => Entry::password(&read(&file)?)?,
         (None, Some(accounts)) => {
             let own = address.as_deref().unwrap_or(&accounts);
             Entry::Tickets(Accounts::new(&accounts, own, &keys)?)
@@ -119,6 +125,7 @@ mod tests {
             &["--key", "x"],
             &["--accounts", "https://a"],
             &["--password-file", "/no/such"],
+            &["--admin-key-file", "/no/such"],
         ] {
             assert!(of(bad).is_err(), "{bad:?}");
         }

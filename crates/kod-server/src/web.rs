@@ -32,28 +32,45 @@ pub async fn head(stream: &TcpStream) -> Option<String> {
     }
 }
 
-pub fn wants_socket(head: &str) -> bool {
+pub fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     let mut lines = head.lines().filter_map(|line| line.split_once(':'));
-    lines.any(|(name, value)| {
-        name.eq_ignore_ascii_case("upgrade") && value.trim().eq_ignore_ascii_case("websocket")
-    })
+    let found = lines.find(|(own, _)| own.eq_ignore_ascii_case(name))?;
+    Some(found.1.trim())
 }
 
-pub async fn answer(stream: &mut TcpStream, head: &str, entry: &Entry) -> io::Result<()> {
-    let path = head.split(' ').nth(1).unwrap_or_default();
+pub fn wants_socket(head: &str) -> bool {
+    header(head, "upgrade").is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+/// The method and the path.
+pub fn asked(head: &str) -> (&str, &str) {
+    let mut words = head.split(' ');
+    let method = words.next().unwrap_or_default();
+    (method, words.next().unwrap_or_default())
+}
+
+/// `admin` is a status and JSON for an administrator, who gets that instead of a page.
+pub async fn answer(
+    stream: &mut TcpStream,
+    head: &str,
+    entry: &Entry,
+    admin: Option<(&str, String)>,
+) -> io::Result<()> {
+    let (method, path) = asked(head);
     let about = entry.about();
     let (status, kind, body) = match path {
+        _ if let Some((status, body)) = &admin => (*status, "application/json", body.as_str()),
         "/.well-known/kod.json" => ("200 OK", "application/json", about.as_str()),
         "/health" => ("200 OK", "text/plain", "ok\n"),
         "/" => ("200 OK", "text/html", PAGE),
         _ if path.starts_with("/r/") => ("200 OK", "text/html", PAGE),
         _ => ("404 Not Found", "text/plain", "Not found\n"),
     };
-    let body = if head.starts_with("HEAD ") { "" } else { body };
+    let body = if method == "HEAD" { "" } else { body };
     let answer = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\n\
          Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n\
-         Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n\
          Connection: close\r\n\r\n{body}",
         body.len()
     );

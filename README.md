@@ -385,7 +385,7 @@ Several people can work on the same files at the same time. This is off until yo
 2. Choose `Copy Invitation` and send the link. Whoever has it can come in.
 3. The others choose `Join Room` and paste it, or run `kod join "LINK"`.
 
-You see the cursors and selections of the others, with their names. The number of people in the status bar opens a list: click a name to go there. As the owner, you can also remove people there, which changes the link. `Ctrl+Z` only takes back what you have done yourself.
+You see the cursors and selections of the others, with their names. The button at the right of the title bar is green while you are connected, and yellow while kod is connecting. It opens a panel with the people and their agents: click one to go to where they are. As the owner, you can also remove people there, which changes the link. `Ctrl+Z` only takes back what you have done yourself.
 
 The files stay on the computer of the owner, and so do git, language servers and the terminal. A guest has no copy, and what they write goes into the owner's files. When the room closes, the owner keeps all changes, also those that nobody has saved. If the connection breaks, everybody can go on in the open files, and the changes are merged later.
 
@@ -393,7 +393,7 @@ The files stay on the computer of the owner, and so do git, language servers and
 - Invite only people you trust to write. A language server or a build on your computer can run what they change.
 - Guests don't have images or git yet.
 
-The list of people is also where the owner decides, while the room is open, whether guests can write and what their agents may do.
+The panel is also where the owner decides, while the room is open, whether guests can write and what their agents may do.
 
 #### Agents in a room
 
@@ -418,6 +418,8 @@ kod host ~/projects/shop
 It prints the link, which stays the same the next time. Changes are saved a second after somebody has typed, and what other programs change on the disk, such as `git pull`, is merged with what people are writing. When it stops, guests can go on in the files that they have open, and their changes are merged when it is back. `--read-only`, `--agents`, `--server`, `--trust` and `--new-link` are its options. Language servers only run if you have trusted the folder in a window, or with `--trust`.
 
 Anybody who has the link can come in as long as it runs. There is no list of people who may join yet, and no way to remove a single one: `--new-link` keeps everybody out who only has the old link. On Windows, run it in WSL, as kod for Windows doesn't write to the terminal.
+
+Everybody in a room needs a kod that understands the others. A newer one works with an older one unless the messages have changed too much. Then kod says who has to update.
 
 #### The server
 

@@ -473,6 +473,19 @@ fn shows_a_card_under_the_pointer() {
             .is_some_and(|card| card.text.is_some())
     });
     rt.settle_all();
+    // What it says can be selected and copied, and a press doesn't reach the editor under it.
+    let caret = selected(&rt);
+    let (middle, line) = rt.find("hover-text").unwrap();
+    rt.pointer_move(middle + 60.0, line);
+    rt.pointer_down(middle + 60.0, line);
+    rt.pointer_move(middle - 75.0, line);
+    rt.pointer_up(middle - 75.0, line);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("about this"));
+    assert_eq!(selected(&rt), caret);
+    command(&mut rt, 'c');
+    let copied = rt.take_copy_request().unwrap();
+    assert_eq!(copied.content().text(), "about this");
     rt.pointer_move(x + 400.0, y + 300.0);
     wait(&mut rt, "the card to close", |app| app.lsp.card.is_none());
 }
@@ -4679,6 +4692,25 @@ fn a_shared_text_stays_the_same_whatever_happens() {
         }
         rt.frame(1.0 / 60.0);
     }
+}
+
+#[test]
+fn the_panel_shows_who_is_in_the_room() {
+    let mut room = meet("one\n", true);
+    room.open("a.txt");
+    room.wait("the place", |owner, _| !owner.docs[0].seen.is_empty());
+    room.owner.settle_all();
+    assert!(room.owner.find("room-1").is_some(), "it opens by itself");
+    click(&mut room.owner, "room-write");
+    room.wait("the rights", |_, guest| {
+        !guest.online.room.as_ref().unwrap().writes
+    });
+    click(&mut room.owner, "online");
+    room.owner.settle_all();
+    assert!(!room.owner.state.online.pane.is_open());
+    click(&mut room.owner, "online");
+    click(&mut room.owner, "room-remove-1");
+    room.wait("the guest to go", |_, guest| guest.online.room.is_none());
 }
 
 /// A server for rooms, which stops when it is dropped.

@@ -9,8 +9,11 @@ use crate::invite::Invite;
 
 /// The guest knows the key of the owner, and both know the secret of the link.
 const PATTERN: &str = "Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s";
-/// The version of the messages. Both sides have to have the same.
-const VERSION: u8 = 3;
+/// The version of the messages, and the oldest one that this one still understands. New messages go
+/// to the end of their lists, and leave the others as they are. Then only [`VERSION`] changes, and
+/// whoever is older ignores them. After other changes, both have to be the same.
+const VERSION: u8 = 4;
+const OLDEST: u8 = 4;
 const MAX_FRAME: usize = 65_535;
 const TAG: usize = 16;
 /// The largest message in all of its parts.
@@ -38,6 +41,30 @@ impl Keys {
     }
 }
 
+/// What both sides say about their versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// `newer` is whether the other one can say things that are not known here.
+    Fine {
+        newer: bool,
+    },
+    OtherIsOld,
+    OtherIsNew,
+}
+
+fn fit(other: &[u8], own: [u8; 2]) -> Fit {
+    // Before version 4, there was only the first number.
+    let version = other.first().copied().unwrap_or(0);
+    let oldest = other.get(1).copied().unwrap_or(version);
+    match own {
+        [_, own_oldest] if version < own_oldest => Fit::OtherIsOld,
+        [own, _] if oldest > own => Fit::OtherIsNew,
+        [own, _] => Fit::Fine {
+            newer: version > own,
+        },
+    }
+}
+
 pub struct Handshake(Box<HandshakeState>);
 
 impl Handshake {
@@ -52,7 +79,7 @@ impl Handshake {
         };
         let mut state = build()?;
         let mut out = vec![0; 256];
-        let len = state.write_message(&[VERSION], &mut out);
+        let len = state.write_message(&[VERSION, OLDEST], &mut out);
         out.truncate(len.map_err(|e| e.to_string())?);
         Ok((Self(Box::new(state)), out))
     }
@@ -63,11 +90,15 @@ impl Handshake {
         let mut version = vec![0; MAX_FRAME];
         let read = self.0.read_message(answer, &mut version);
         let len = read.map_err(|_| wrong)?;
-        if version[..len] != [VERSION] {
-            return Err("The owner of the room has another version of kod".into());
-        }
+        let newer = match fit(&version[..len], [VERSION, OLDEST]) {
+            Fit::Fine { newer } => newer,
+            Fit::OtherIsOld => {
+                return Err("The kod of the room's owner is too old for yours".into());
+            }
+            Fit::OtherIsNew => return Err("Update kod to join this room".into()),
+        };
         let state = self.0.into_transport_mode();
-        Ok(Channel::new(state.map_err(|_| wrong)?))
+        Ok(Channel::new(state.map_err(|_| wrong)?, newer))
     }
 }
 
@@ -79,23 +110,31 @@ pub fn accept(keys: &Keys, invite: &Invite, hello: &[u8]) -> Option<(Channel, Ve
     let mut state = builder.build_responder().ok()?;
     let mut version = vec![0; MAX_FRAME];
     let len = state.read_message(hello, &mut version).ok()?;
-    let same = version[..len] == [VERSION];
+    let fit = fit(&version[..len], [VERSION, OLDEST]);
+    let newer = fit == Fit::Fine { newer: true };
     let mut out = vec![0; 256];
-    let len = state.write_message(&[VERSION], &mut out).ok()?;
+    let len = state.write_message(&[VERSION, OLDEST], &mut out).ok()?;
     out.truncate(len);
-    Some((Channel::new(state.into_transport_mode().ok()?), out, same))
+    Some((
+        Channel::new(state.into_transport_mode().ok()?, newer),
+        out,
+        matches!(fit, Fit::Fine { .. }),
+    ))
 }
 
 pub struct Channel {
     state: TransportState,
     /// The parts of a message that is not complete.
     partial: Vec<u8>,
+    /// The other side can say things that are not known here.
+    newer: bool,
 }
 
 impl Channel {
-    fn new(state: TransportState) -> Self {
+    fn new(state: TransportState, newer: bool) -> Self {
         Self {
             state,
+            newer,
             partial: Vec::new(),
         }
     }
@@ -134,7 +173,11 @@ impl Channel {
             return Ok(None);
         }
         let message = postcard::from_bytes(&std::mem::take(&mut self.partial));
-        message.map(Some).map_err(|e| e.to_string())
+        match message {
+            Ok(message) => Ok(Some(message)),
+            Err(_) if self.newer => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     }
 }
 
@@ -148,6 +191,18 @@ mod tests {
             room: "room".into(),
             secret: [1; 32],
             owner: keys.public,
+        }
+    }
+
+    #[test]
+    fn versions_can_differ() {
+        let own = [5, 4];
+        assert_eq!(fit(&[5, 4], own), Fit::Fine { newer: false });
+        assert_eq!(fit(&[4, 3], own), Fit::Fine { newer: false });
+        assert_eq!(fit(&[9, 5], own), Fit::Fine { newer: true });
+        assert_eq!(fit(&[9, 6], own), Fit::OtherIsNew);
+        for old in [&[3][..], &[3, 1], &[]] {
+            assert_eq!(fit(old, own), Fit::OtherIsOld);
         }
     }
 

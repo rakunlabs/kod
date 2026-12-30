@@ -120,6 +120,14 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         );
     }
 
+    if app.shows_people() {
+        body = body.inspector(
+            &app.online.pane,
+            |app: &mut App| &mut app.online.pane,
+            online::panel(app, &k),
+        );
+    }
+
     let mut window = col()
         .on_wheel(|app: &mut App, wheel, _| app.zoom_wheel(wheel))
         .on_button(|app: &mut App, button, tx| {
@@ -219,7 +227,10 @@ fn title_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .window_drag();
     let space = el().grow(1.0);
     if cfg!(target_os = "macos") {
-        return bar.child(space).children(updates::button(app, k));
+        return bar
+            .child(space)
+            .children(online::button(app, k))
+            .children(updates::button(app, k));
     }
     let items = menu::items(|command| app.can_run(command));
     let menus = Menubar::from_menu_items("menu", &items, &app.menu, |app: &mut App| &mut app.menu)
@@ -237,7 +248,9 @@ fn title_bar(app: &App, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::About, tx))
         .child(icon(&theme::LOGO, 18.0).color(k.c.text_base));
     let bar = bar.child(logo).child(menus).child(space);
-    let bar = bar.children(updates::button(app, k));
+    let bar = bar
+        .children(online::button(app, k))
+        .children(updates::button(app, k));
     // Without a height, the system draws a title bar of its own.
     if OWN_WINDOW_BUTTONS && insets.height > 0.0 {
         bar.pr(0.0).child(window_buttons(cx.is_maximized(), k))
@@ -854,7 +867,7 @@ fn completion_menu(app: &App, doc: &Doc, syntax: SyntaxTheme, k: &Kit, layer: &m
     };
     let mut body = col().w_full().gap(8.0).padding(10.0);
     if let Some(detail) = detail {
-        body = body.child(text(detail.clone()).font(k.ty.mono).wrap());
+        body = body.child(text(detail.clone()).font(k.ty.mono).wrap().selectable(true));
     }
     body = body.child(card_text(about, doc, syntax, k).key("item-text"));
     HoverCard::new("completion-doc")
@@ -864,6 +877,7 @@ fn completion_menu(app: &App, doc: &Doc, syntax: SyntaxTheme, k: &Kit, layer: &m
         .open(true)
         .child(scrolled("completion-doc-content", 260.0, body))
         .build_overlay(k, layer);
+    solid(layer);
 }
 
 /// A letter for what a completion is. The numbers are the protocol's.
@@ -883,6 +897,14 @@ pub fn completion_kind(kind: u64, k: &Kit) -> El {
     };
     let letter = text(letter).font(k.ty.mono).color(color);
     row().w(14.0).justify_center().child(letter).a11y_hidden()
+}
+
+/// Keeps presses on the card that was added last from reaching the text under it, and lets the user
+/// select what it says.
+fn solid(layer: &mut Vec<El>) {
+    if let Some(card) = layer.pop() {
+        layer.push(card.no_window_drag().selection_group(true));
+    }
 }
 
 fn scrolled(key: &str, height: f32, body: El) -> El {
@@ -938,6 +960,7 @@ fn card_text(about: &str, doc: &Doc, syntax: SyntaxTheme, k: &Kit) -> El {
         let part = Markdown::new(part)
             .style(style.clone())
             .wrap_code(true)
+            .selectable(true)
             .on_link_tx(move |app: &mut App, link, tx| app.open_link(id, link, tx))
             .build(k);
         body = body.child(part.key(format!("part-{index}")));
@@ -957,6 +980,7 @@ fn call_card(app: &App, doc: &Doc, syntax: SyntaxTheme, k: &Kit, layer: &mut Vec
         .font(k.ty.mono)
         .color(k.c.text_muted)
         .wrap()
+        .selectable(true)
         .key("call-label");
     if let Some(parameter) = &signature.parameter {
         let span = Span::new(parameter.start, parameter.end);
@@ -977,6 +1001,7 @@ fn call_card(app: &App, doc: &Doc, syntax: SyntaxTheme, k: &Kit, layer: &mut Vec
         .open(true)
         .child(scrolled("call-content", CALL_HEIGHT, body))
         .build_overlay(k, layer);
+    solid(layer);
 }
 
 /// Marks the places of a completion that are still to be filled in.
@@ -1032,7 +1057,8 @@ fn hover_card(app: &App, doc: &Doc, syntax: SyntaxTheme, k: &Kit, layer: &mut Ve
         let message = text(mark.message.clone())
             .font(k.ty.body)
             .color(k.c.text_base)
-            .wrap();
+            .wrap()
+            .selectable(true);
         let source = source.map(|source| {
             text(source.to_owned())
                 .font(k.ty.small)
@@ -1059,6 +1085,7 @@ fn hover_card(app: &App, doc: &Doc, syntax: SyntaxTheme, k: &Kit, layer: &mut Ve
         .on_hover(|app: &mut App, on_card| app.hovered_card(on_card))
         .child(content)
         .build_overlay(k, layer);
+    solid(layer);
 }
 
 /// The colors that a server gave. As highlights they change no layout, so that typing in a large
@@ -1579,7 +1606,6 @@ fn status_bar(app: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 );
         }
     }
-    right = right.children(online::status(app, k, layer));
     right = right.child(status::zoom_menu(app, k, layer));
     row()
         .key("status")

@@ -305,6 +305,7 @@ commands! {
     ClearHighlights, "agent.clear_highlights", "Clear Agent's Highlights", [];
     CreateRoom, "room.create", "Create Room", [];
     JoinRoom, "room.join", "Join Room", [];
+    ToggleRoom, "room.toggle", "Toggle Room Panel", [];
     CopyInvitation, "room.copy_invitation", "Copy Invitation", [];
     LeaveRoom, "room.leave", "Leave or Close Room", [];
     ToggleTerminal, "terminal.toggle", "Toggle Terminal", ["ctrl+`", "mod+j"];

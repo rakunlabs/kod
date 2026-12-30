@@ -209,6 +209,7 @@ const ROOM: Entries = &[
     Some(Command::CreateRoom),
     Some(Command::JoinRoom),
     None,
+    Some(Command::ToggleRoom),
     Some(Command::CopyInvitation),
     Some(Command::LeaveRoom),
 ];

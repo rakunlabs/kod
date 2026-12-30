@@ -18,13 +18,18 @@ use kod_room::{
     Access, CaretAt, Closed, Connection, Event, Invite, Known, Left, OWNER, Opened, Person, Rights,
     ToGuest, ToHost,
 };
-use rune::{Color, El, TextHighlight, Tx, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement};
+use rune::{Color, El, ScrollSpec, TextHighlight, Tx, col, el, row, text};
+use rune_kit::shell::PaneState;
+use rune_kit::{
+    Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit,
+    SegmentedControl,
+};
 
 use crate::app::{App, Doc, DocId, Message, Place, Prompt};
 use crate::guides::{PAD_X, PAD_Y};
 use crate::picker::{PickerKind, Source};
 use crate::shared::Shared;
+use crate::view::TAB_BAR_HEIGHT;
 
 /// Where the files of a guest are. No real folder has this name.
 const NOWHERE: &str = "\u{e000}room";
@@ -46,8 +51,9 @@ type Who = (u32, Option<String>);
 type OnText = Box<dyn FnOnce(Result<String, String>)>;
 type OnMatches = Box<dyn FnOnce(&Matches)>;
 
-#[derive(Default)]
 pub struct Online {
+    /// The people, at the right side of the window.
+    pub pane: PaneState,
     pub room: Option<Room>,
     /// Counts the rooms, so that what comes from an old one can be told.
     number: u64,
@@ -175,6 +181,19 @@ fn color_of(person: &Person) -> Color {
     Color::srgb_u8(r, g, b)
 }
 
+impl Default for Online {
+    fn default() -> Self {
+        Self {
+            pane: PaneState::new(220.0).range(160.0, 480.0).collapsed(),
+            room: None,
+            number: 0,
+            asked: None,
+            quitting: false,
+            hovered: None,
+        }
+    }
+}
+
 impl Online {
     pub fn connection(&self) -> Option<&Connection> {
         Some(&self.room.as_ref()?.connection)
@@ -206,15 +225,16 @@ impl Room {
         self.search = None;
     }
 
+    /// Whether there is a connection to the server, and for a guest, to the owner.
+    fn is_ready(&self) -> bool {
+        self.online && self.me.is_some()
+    }
+
     fn state(&self) -> String {
-        if !self.online {
-            let doing = if self.owns { "offline" } else { "connecting" };
-            return format!("Room: {doing}");
-        }
         match self.people.len() {
-            0 | 1 => "Room: only you".into(),
-            count if self.writes => format!("Room: {count} people"),
-            count => format!("Room: {count} people, read only"),
+            _ if !self.is_ready() => "Connecting…".into(),
+            0 | 1 => "Only you are here".into(),
+            count => format!("{count} people are here"),
         }
     }
 }
@@ -263,9 +283,15 @@ impl App {
         }
     }
 
+    /// Whether the panel with the people can be there.
+    pub fn shows_people(&self) -> bool {
+        self.config.settings.online || self.online.room.is_some()
+    }
+
     pub fn can_run_room(&self, command: Command) -> bool {
         let room = self.online.room.as_ref();
         match command {
+            Command::ToggleRoom => self.shows_people(),
             Command::CreateRoom => room.is_none() && self.local_root().is_some(),
             Command::JoinRoom => room.is_none(),
             _ => room.is_some(),
@@ -275,6 +301,7 @@ impl App {
     pub fn run_room(&mut self, command: Command, tx: &mut Tx) {
         if !self.can_run_room(command) {
             self.notice = Some(match command {
+                Command::ToggleRoom => "Turn on Online in the settings first".into(),
                 Command::CreateRoom if self.root.is_none() => "Open a folder first".into(),
                 Command::CreateRoom | Command::JoinRoom => "This window is in a room".into(),
                 _ => "This window is not in a room".into(),
@@ -282,6 +309,7 @@ impl App {
             return;
         }
         match command {
+            Command::ToggleRoom => self.online.pane.toggle(),
             Command::CreateRoom => self.prompt = Some(Prompt::CreateRoom),
             Command::JoinRoom => {
                 self.open_picker_with(PickerKind::JoinRoom, Source::None, "", tx);
@@ -391,6 +419,7 @@ impl App {
     }
 
     fn enter(&mut self, connection: Connection, invite: Invite, owns: bool, rights: Rights) {
+        self.online.pane.set_open(true);
         self.online.room = Some(Room {
             connection,
             owns,
@@ -1517,108 +1546,254 @@ pub fn carets(app: &App, doc: &Doc, lines: &[usize], k: &Kit) -> Vec<El> {
     carets.collect()
 }
 
-/// Who is in the room, in the status bar.
-pub fn status(app: &App, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
-    let room = app.online.room.as_ref()?;
-    let help = match room.why.as_str() {
-        "" if room.owns => "The people in your room",
-        "" => "The people in the room",
-        why => why,
+fn dot(color: Color, size: f32) -> El {
+    el().size(size, size).radius(size / 2.0).fill(color)
+}
+
+/// Shows in the title bar whether there is a connection. A click opens the panel.
+pub fn button(app: &App, k: &Kit) -> Option<El> {
+    if !app.shows_people() {
+        return None;
+    }
+    let (color, label, help) = match &app.online.room {
+        None => (k.c.text_faint, "Not in a room".to_owned(), String::new()),
+        Some(room) if room.is_ready() => {
+            let count = room.people.len().max(1);
+            (k.c.success.fg, count.to_string(), room.state())
+        }
+        Some(room) => (k.c.warning.icon, "Connecting…".into(), room.why.clone()),
     };
-    let trigger = Button::new(room.state())
-        .variant(ButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .build(k)
-        .key("room-button")
-        .help(help);
-    let mut menu = Menu::new("room")
-        .label("Room")
-        .trigger(trigger)
-        .placement(Placement::TopEnd)
-        .open_state(&app.status_menus.room, |app: &mut App| {
-            &mut app.status_menus.room
-        });
-    let others = |person: &&Person| Some(person.id) != room.me;
+    let help = match help.is_empty() {
+        true => Command::ToggleRoom.title().to_owned(),
+        false => format!("{help}\n{}", Command::ToggleRoom.title()),
+    };
+    let open = app.online.pane.is_open();
+    Some(
+        row()
+            .key("online")
+            .role("button")
+            .label(Command::ToggleRoom.title())
+            .help(help)
+            .h(24.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .fill(if open {
+                k.c.pressed
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(k.c.hover)
+            .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::ToggleRoom, tx))
+            .child(dot(color, 8.0))
+            .child(text(label).font(k.ty.small).color(k.c.text_muted)),
+    )
+}
+
+fn person_row(room: &Room, who: Who, k: &Kit) -> Option<El> {
+    let person = room.person(who.0)?;
+    let is_me = Some(who.0) == room.me && who.1.is_none();
+    let is_agent = who.1.is_some();
+    let (name, key) = match &who.1 {
+        Some(agent) => (agent.clone(), format!("room-{}-{agent}", who.0)),
+        None => (person.name.clone(), format!("room-{}", who.0)),
+    };
+    let role = match who.0 {
+        _ if is_agent => "",
+        _ if is_me => "you",
+        OWNER => "owner",
+        _ => "",
+    };
+    let place = room.places.get(&who).map(|place| place.path.clone());
+    let color = color_of(person).alpha(if is_agent { 0.5 } else { 1.0 });
+    let small = |label: String| text(label).font(k.ty.small).truncate().min_w(0.0);
+    let name = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(small(name).color(k.c.text_base))
+        .child(small(role.to_owned()).color(k.c.text_faint));
+    let place = place.filter(|_| !is_me).map(|place| {
+        let file = place.rsplit('/').next().unwrap_or_default().to_owned();
+        small(file).color(k.c.text_faint).help(place)
+    });
+    let goes = place.is_some();
+    let words = col().grow(1.0).min_w(0.0).child(name).children(place);
+    let remove = (room.owns && !is_me && !is_agent).then(|| {
+        let id = who.0;
+        IconButton::new(k.glyph.close)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help(format!(
+                "Remove {}. They can't come back with the link that they have",
+                person.name
+            ))
+            .on_press(move |app: &mut App| app.remove_person(id))
+            .build(k)
+            .key(format!("room-remove-{id}"))
+    });
+    let line = row()
+        .key(key)
+        .w_full()
+        .pl(if is_agent { 28.0 } else { 12.0 })
+        .pr(6.0)
+        .py(5.0)
+        .gap(8.0)
+        .center_y()
+        .child(dot(color, 8.0))
+        .child(words)
+        .children(remove);
+    Some(match goes {
+        true => line
+            .role("button")
+            .hover(k.c.hover)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |app: &mut App, _: &mut Tx| app.go_to_person(who.clone())),
+        false => line,
+    })
+}
+
+/// Who is in the room, and what they may do.
+pub fn panel(app: &App, k: &Kit) -> El {
+    let small = |label: String| text(label).font(k.ty.small).color(k.c.text_faint).wrap();
+    let button = |command: Command, label: &str| {
+        Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .disabled(!app.can_run_room(command))
+            .on_press(move |app: &mut App, tx: &mut Tx| app.run(command, tx))
+            .build(k)
+            .key(format!("panel-{}", command.id()))
+            .w_full()
+    };
+    let title = text("Room").font(k.ty.small_medium).color(k.c.text_muted);
+    let line = || el().fill(k.c.border_base).a11y_hidden();
+    // As high as the tabs, so that the lines under both are one.
+    let header = row()
+        .key("people-header")
+        .w_full()
+        .h(TAB_BAR_HEIGHT)
+        .px(12.0)
+        .center_y()
+        .child(title)
+        .child(
+            line()
+                .key("people-line")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .h(1.0),
+        );
+    let page = col()
+        .key("people")
+        .w_full()
+        .h_full()
+        .fill(k.c.bg_deep)
+        .child(header);
+    let edge = line()
+        .key("people-edge")
+        .pin(Some(0.0), Some(0.0), None, Some(0.0))
+        .w(1.0);
+    let Some(room) = &app.online.room else {
+        let about = "In a room, several people work on the same files.";
+        let body = col()
+            .key("people-start")
+            .w_full()
+            .padding(12.0)
+            .gap(8.0)
+            .child(small(about.into()))
+            .child(button(Command::CreateRoom, "Create Room"))
+            .child(button(Command::JoinRoom, "Join Room"));
+        return page.child(body).child(edge);
+    };
+    let mut state = col()
+        .key("people-state")
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(2.0)
+        .child(small(room.state()));
+    if !room.is_ready() && !room.why.is_empty() {
+        state = state.child(small(room.why.clone()).color(k.c.warning.fg));
+    }
+    if room.me.is_some() && !room.writes {
+        state = state.child(small("You can only read here".into()));
+    }
+    let mut people = col().w_full();
     for person in &room.people {
-        let who = person.id;
-        let role = match who {
-            _ if Some(who) == room.me => " (you)",
-            OWNER => " (owner)",
-            _ => "",
-        };
-        let item = MenuItem::new(format!("{}{role}", person.name))
-            .key(format!("room-{who}"))
-            .lead(el().size(8.0, 8.0).fill(color_of(person)));
-        menu = menu.item(match Some(who) == room.me {
-            true => item,
-            false => item
-                .help("Go to where they are")
-                .on_select(move |app: &mut App| app.go_to_person((who, None))),
-        });
-        let agents = room.places.keys().filter(|own| own.0 == who);
-        let mut agents: Vec<_> = agents.filter_map(|own| own.1.clone()).collect();
+        people = people.children(person_row(room, (person.id, None), k));
+        let agents = room.places.keys().filter(|own| own.0 == person.id);
+        let mut agents: Vec<_> = agents.filter(|own| own.1.is_some()).cloned().collect();
         agents.sort();
-        for agent in agents {
-            menu = menu.item(
-                MenuItem::new(format!("{} / {agent}", person.name))
-                    .key(format!("room-{who}-{agent}"))
-                    .lead(el().size(8.0, 8.0).fill(color_of(person).alpha(0.5)))
-                    .help("Go to what it has changed")
-                    .on_select(move |app: &mut App| {
-                        app.go_to_person((who, Some(agent.clone())));
-                    }),
-            );
-        }
+        people = people.children(
+            agents
+                .into_iter()
+                .filter_map(|own| person_row(room, own, k)),
+        );
     }
-    if room.owns && room.people.iter().any(|person| others(&person)) {
-        menu = menu.separator();
-        for person in room.people.iter().filter(others) {
-            let who = person.id;
-            menu = menu.item(
-                MenuItem::new(format!("Remove {}", person.name))
-                    .key(format!("room-remove-{who}"))
-                    .help("They can't come back with the link that they have")
-                    .danger(true)
-                    .on_select(move |app: &mut App| app.remove_person(who)),
-            );
-        }
-    }
+    let people = col()
+        .key("people-list")
+        .w_full()
+        .h_full()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(people);
+    let mut foot = col().key("people-foot").w_full().padding(12.0).gap(8.0);
     if room.owns {
         let rights = room.rights;
         let write = !rights.write;
-        menu = menu.separator().item(
-            MenuItem::new("Guests Can Write")
-                .key("room-write")
-                .checked(rights.write)
-                .on_select(move |app: &mut App| app.set_rights(Rights { write, ..rights })),
-        );
-        for (agents, title) in [
-            (Access::Write, "Their Agents Can Write"),
-            (Access::Read, "Their Agents Only Read"),
-            (Access::Off, "Their Agents Stay Out"),
-        ] {
-            menu = menu.item(
-                MenuItem::new(title)
-                    .key(format!("room-agents-{agents:?}"))
-                    .radio(rights.agents == agents)
-                    .on_select(move |app: &mut App| app.set_rights(Rights { agents, ..rights })),
-            );
-        }
-    }
-    menu = menu.separator();
-    for command in [Command::CopyInvitation, Command::LeaveRoom] {
-        let title = match command {
-            Command::LeaveRoom if room.owns => "Close Room",
-            Command::LeaveRoom => "Leave Room",
-            _ => command.title(),
+        let guests = Checkbox::new(rights.write)
+            .label("Guests can write")
+            .on_toggle(move |app: &mut App| app.set_rights(Rights { write, ..rights }))
+            .build(k)
+            .key("room-write");
+        let choices = [Access::Write, Access::Read, Access::Off];
+        let at = choices.iter().position(|choice| *choice == rights.agents);
+        let agents = SegmentedControl::new(&["Write", "Read", "Off"], at);
+        // Its own fill is the color of the panel.
+        let agents = match at {
+            Some(at) => agents.segment_active_fill(at, k.c.layer_04),
+            None => agents,
         };
-        menu = menu.item(
-            MenuItem::new(title)
-                .key(command.id())
-                .on_select_tx(move |app: &mut App, tx| app.run(command, tx)),
-        );
+        let agents = agents
+            .label("What agents of guests may do")
+            .fit()
+            .flat()
+            .on_pick(move |app: &mut App, index, _| {
+                let agents = choices[index];
+                app.set_rights(Rights { agents, ..rights });
+            })
+            .build(k)
+            .key("room-agents");
+        foot = foot
+            .child(guests)
+            .child(small("Agents of guests".into()))
+            .child(agents);
     }
-    Some(menu.build(k, layer))
+    let leave = if room.owns {
+        "Close Room"
+    } else {
+        "Leave Room"
+    };
+    foot = foot
+        .child(button(Command::CopyInvitation, "Copy Invitation"))
+        .child(button(Command::LeaveRoom, leave));
+    page.child(state)
+        .child(
+            col()
+                .key("people-area")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(k.scroll_bar(people)),
+        )
+        .child(
+            el().key("people-end")
+                .w_full()
+                .h(1.0)
+                .fill(k.c.border_muted),
+        )
+        .child(foot)
+        .child(edge)
 }
 
 /// Reads a place that somebody else has sent.

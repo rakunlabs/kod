@@ -74,6 +74,7 @@ Messages are encrypted between the participants. The key is in the part of the l
 - The windows of guests see to what their agents may do. The owner's side can only see to what the guest as a whole may do.
 - Removing somebody changes the secret. Those who stay get the new one.
 - `yrs` trusts what it reads, and damaged changes could stop it. So `check.rs` reads each change first, and only lets through what a plain text can have.
+- Both sides say which version of the messages they have, and the oldest one that they understand, see `crypt.rs`. New kinds of messages go to the end of their lists.
 - The name of a room is the hash of a token that only the owner has, so nobody else can open it on the server.
 
 ## Steps

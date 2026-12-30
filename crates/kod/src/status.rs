@@ -50,12 +50,11 @@ pub struct StatusMenus {
     indent: MenuState,
     ending: MenuState,
     zoom: MenuState,
-    pub room: MenuState,
 }
 
 impl StatusMenus {
     pub fn is_open(&self) -> bool {
-        let menus = [&self.indent, &self.ending, &self.zoom, &self.room];
+        let menus = [&self.indent, &self.ending, &self.zoom];
         menus.into_iter().any(MenuState::is_open)
     }
 

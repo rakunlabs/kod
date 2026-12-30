@@ -1045,6 +1045,15 @@ impl App {
             let types = matches!(&event.key, Key::Text(text) if text == " ");
             return types && !tx.text_focused() && self.prompt == Some(Prompt::Trust);
         }
+        // The editor keeps the focus while text in a card is selected.
+        if event.is_command('c')
+            && let Some(selected) = tx.text_selection()
+            && !selected.text.is_empty()
+        {
+            let text = selected.text.clone();
+            tx.copy(text);
+            return true;
+        }
         let command = self.shortcuts.find(event, tx);
         if self.picker.is_some() {
             use Command::{GoToFile, GoToLine, ReplaceInFolder, SearchFolder, ShowCommands};

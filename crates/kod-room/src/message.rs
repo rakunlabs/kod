@@ -41,7 +41,7 @@ pub struct Rights {
 /// Tells texts apart without sending them.
 pub type Digest = [u8; 8];
 
-pub fn digest(text: &str) -> Digest {
+pub fn digest(text: impl AsRef<[u8]>) -> Digest {
     let hash = <Sha256 as sha2::Digest>::digest(text);
     std::array::from_fn(|at| hash[at])
 }
@@ -103,8 +103,13 @@ pub enum Question {
     },
     /// A file that is not text, such as an image.
     Bytes(String),
-    /// A file for a copy of the folder, with what is not saved yet.
-    Copy(String),
+    /// A piece of a file for a copy of the folder, with what is not saved yet. The whole file at once
+    /// would hold up what others type.
+    Copy {
+        path: String,
+        from: u64,
+        length: u32,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -119,6 +124,10 @@ pub enum StartAt {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Copied {
     pub bytes: Vec<u8>,
+    /// Of the whole file.
+    pub size: u64,
+    /// Pieces only belong together if this is the same.
+    pub version: Digest,
     pub executable: bool,
 }
 

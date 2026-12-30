@@ -4893,6 +4893,8 @@ fn guests_save_a_copy() {
     for number in 0..20 {
         fs::write(dir.path().join(format!("in/{number}.txt")), "text\n").unwrap();
     }
+    let large: Vec<u8> = (0..12 << 20).map(|at: u32| (at % 251) as u8).collect();
+    fs::write(dir.path().join("in/large.bin"), &large).unwrap();
     let mut room = meet_with(dir, owner, open(&[]), true);
     room.wait("the right", |_, guest| {
         guest.can_run_room(Command::SaveCopy)
@@ -4906,6 +4908,16 @@ fn guests_save_a_copy() {
     let parent = to.path().to_owned();
     room.guest.update(|app, _| app.save_copy(parent));
     let told = |app: &App| app.notice.as_ref().is_some_and(|own| own.contains("copy"));
+    // Others can go on in the meantime.
+    room.wait("some of it", |_, guest| {
+        let room = guest.online.room.as_ref().unwrap();
+        room.copying.as_ref().is_some_and(|own| own.bytes > 1 << 20)
+    });
+    type_text(&mut room.owner, "y");
+    room.wait("the text", |owner, guest| {
+        guest.docs[0].edit.text == owner.docs[0].edit.text
+    });
+    assert!(!told(&room.guest.state), "the copy was not done yet");
     room.wait("the copy", |_, guest| told(guest));
     let copy = to
         .path()
@@ -4913,8 +4925,9 @@ fn guests_save_a_copy() {
     let notice = room.guest.state.notice.take().unwrap();
     assert_eq!(notice, format!("The copy is in {}", copy.display()));
     assert_eq!(fs::read_to_string(copy.join("a.txt")).unwrap(), "xone\n");
+    assert!(fs::read(copy.join("in/large.bin")).unwrap() == large);
     assert_eq!(fs::read(copy.join("in/raw.bin")).unwrap(), [0, 255, 1]);
-    assert_eq!(fs::read_dir(copy.join("in")).unwrap().count(), 21);
+    assert_eq!(fs::read_dir(copy.join("in")).unwrap().count(), 22);
     assert!(!copy.join(".env").exists());
 
     room.owner.update(|app, _| app.set_copies(false));
@@ -4926,7 +4939,12 @@ fn guests_save_a_copy() {
     let own = Rc::clone(&answer);
     room.guest.update(|app, _| {
         let path = app.root.as_ref().unwrap().join("a.txt");
-        app.ask_room(&path, kod_room::Question::Copy, move |came| {
+        let ask = |path| kod_room::Question::Copy {
+            path,
+            from: 0,
+            length: 9,
+        };
+        app.ask_room(&path, ask, move |came| {
             *own.borrow_mut() = Some(came);
         });
     });

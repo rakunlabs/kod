@@ -31,6 +31,7 @@ use rune_kit::{FileNode, FileTree, MenubarState, TreeModel};
 use crate::agents::Agents;
 use crate::columns::Columns;
 use crate::conflicts::Conflicts;
+use crate::copies::Written;
 use crate::debug::{Debug, FoundFrame, Prepared, SessionId};
 use crate::files::{Changes, Files, TREE};
 use crate::find::{self, Find};
@@ -569,11 +570,10 @@ pub enum Message {
     Agent(kod_mcp::Call),
     /// It is time to look again at what agents wait for.
     AgentsDue,
-    /// A file for a copy of the room.
-    CopyCame {
+    /// A piece of a file for a copy of the room.
+    CopyWritten {
         id: u64,
-        name: String,
-        result: Result<kod_room::Copied, String>,
+        written: Written,
     },
     CopySaved {
         id: u64,
@@ -919,7 +919,7 @@ impl App {
                 Message::Room { number, event } => self.on_room(number, event, tx),
                 Message::Agent(call) => self.agent_called(call),
                 Message::AgentsDue => self.agents_due(),
-                Message::CopyCame { id, name, result } => self.copy_came(id, name, result),
+                Message::CopyWritten { id, written } => self.copy_written(id, written),
                 Message::CopySaved { id, note } => self.copy_saved(id, note),
                 Message::AgentOpened {
                     path,

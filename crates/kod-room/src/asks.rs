@@ -2,19 +2,26 @@
 //! from the rest of the room. Nothing here changes the repository.
 
 use std::collections::{HashSet, VecDeque};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use kod_core::file;
 use kod_core::git::{self, Commit, Comparison, Entry, FileState, Start, Status};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::files::{Files, is_visible};
-use crate::message::{Answer, Copied, Question, StartAt, ToGuest};
+use crate::message::{Answer, Copied, Question, StartAt, ToGuest, digest};
 
 /// Larger texts are not compared.
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 /// Larger files would hold up what others type.
 const MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// The largest piece of a file for a copy.
+const MAX_PIECE: u32 = 1024 * 1024;
+/// How often to read a piece again that changes at the same time.
+const TRIES: usize = 3;
 const MAX_RUNNING: usize = 4;
 /// How many questions of a guest can wait.
 const MAX_WAITING: usize = 256;
@@ -113,31 +120,53 @@ fn with_names(commits: &[Commit], prefix: &str) -> Vec<Commit> {
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
-    check_size(std::fs::metadata(path).map_err(|e| e.to_string())?.len())?;
-    std::fs::read(path).map_err(|e| e.to_string())
-}
-
-fn check_size(size: u64) -> Result<(), String> {
+    let size = fs::metadata(path).map_err(|e| e.to_string())?.len();
     if size > MAX_BYTES {
         let most = MAX_BYTES / 1024 / 1024;
         return Err(format!("it is larger than {most} MB"));
     }
-    Ok(())
+    fs::read(path).map_err(|e| e.to_string())
 }
 
-fn copy(path: &Path, unsaved: Option<Vec<u8>>) -> Result<Copied, String> {
-    let bytes = match unsaved {
-        Some(bytes) => check_size(bytes.len() as u64).map(|()| bytes)?,
-        None => read(path)?,
-    };
+/// Reads a piece of a file from the disk, or from `unsaved`.
+fn copy(path: &Path, unsaved: Option<&[u8]>, from: u64, length: u32) -> Result<Copied, String> {
+    let length = length.min(MAX_PIECE);
     #[cfg(unix)]
-    let executable = std::fs::metadata(path).is_ok_and(|meta| {
+    let executable = fs::metadata(path).is_ok_and(|meta| {
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o100 != 0
     });
     #[cfg(not(unix))]
     let executable = false;
-    Ok(Copied { bytes, executable })
+    if let Some(all) = unsaved {
+        let start = usize::try_from(from).map_or(all.len(), |from| from.min(all.len()));
+        let end = all.len().min(start + length as usize);
+        return Ok(Copied {
+            bytes: all[start..end].to_vec(),
+            size: all.len() as u64,
+            version: digest(all),
+            executable,
+        });
+    }
+    let failed = |e: io::Error| e.to_string();
+    for _ in 0..TRIES {
+        let mut file = File::open(path).map_err(failed)?;
+        let before = file::stamp(path);
+        let size = file.metadata().map_err(failed)?.len();
+        file.seek(SeekFrom::Start(from)).map_err(failed)?;
+        let mut bytes = Vec::new();
+        let mut piece = file.take(length.into());
+        piece.read_to_end(&mut bytes).map_err(failed)?;
+        if before.is_some() && before == file::stamp(path) {
+            return Ok(Copied {
+                bytes,
+                size,
+                version: digest(format!("{before:?}")),
+                executable,
+            });
+        }
+    }
+    Err("it changes all the time".into())
 }
 
 impl Asks {
@@ -257,21 +286,23 @@ impl Asks {
                 Err(e) => Answer::Failed(e),
             }));
         }
-        if let Question::Copy(name) = question {
+        if let Question::Copy { path, from, length } = question {
             let place = match files.copies {
-                true => files.place(&name),
+                true => files.place(&path),
                 false => Err("The owner doesn't let guests save a copy".into()),
             };
-            let unsaved = files.unsaved(&name);
-            let work = move || Answer::Copied(place.and_then(|full| copy(&full, unsaved)));
-            return Ok(Box::new(work));
+            let unsaved = files.unsaved(&path);
+            return Ok(Box::new(move || {
+                let copied = place.and_then(|full| copy(&full, unsaved.as_deref(), from, length));
+                Answer::Copied(copied)
+            }));
         }
         if !self.git {
             return Err("git is off in this room".into());
         }
         let root = self.root.clone();
         Ok(match question {
-            Question::Bytes(_) | Question::Copy(_) => return Err("not reached".into()),
+            Question::Bytes(_) | Question::Copy { .. } => return Err("not reached".into()),
             Question::Base(name) => {
                 let full = files.place(&name)?;
                 Box::new(move || {
@@ -326,7 +357,6 @@ impl Asks {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::process::Command;
 
     use super::*;
@@ -441,6 +471,31 @@ mod tests {
             panic!("{answer:?}");
         };
         assert_eq!(texts, ["room/gone.txt is some text\n", ""]);
+    }
+
+    #[test]
+    fn copies_come_in_pieces() {
+        let (_dir, mut files, asks) = repository();
+        files.copies = true;
+        let piece = |files: &Files, path: &str, from| {
+            let path = path.to_owned();
+            let length = 3;
+            let copied = ask(&asks, files, Question::Copy { path, from, length });
+            let Answer::Copied(copied) = copied else {
+                panic!("{copied:?}");
+            };
+            copied
+        };
+        let first = piece(&files, "a.txt", 0).unwrap();
+        let second = piece(&files, "a.txt", 3).unwrap();
+        assert_eq!((&*first.bytes, &*second.bytes), (&b"new"[..], &b"\n"[..]));
+        assert_eq!((first.size, first.version), (4, second.version));
+        assert!(piece(&files, "a.txt", 9).unwrap().bytes.is_empty());
+        fs::write(asks.root.join("a.txt"), "longer\n").unwrap();
+        assert_ne!(piece(&files, "a.txt", 3).unwrap().version, first.version);
+        assert!(piece(&files, ".env", 0).is_err());
+        files.copies = false;
+        assert!(piece(&files, "a.txt", 0).is_err());
     }
 
     #[test]

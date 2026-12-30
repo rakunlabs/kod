@@ -1916,12 +1916,26 @@ pub fn panel(app: &App, k: &Kit) -> El {
         "Leave Room"
     };
     if let Some(copying) = &room.copying {
-        let note = format!("Saving a copy: {} of {}", copying.came, copying.total);
-        foot = foot.child(small(note).key("room-copying"));
+        let megabytes = copying.bytes as f64 / 1024.0 / 1024.0;
+        let note = format!(
+            "Saving a copy: {} of {} files, {megabytes:.1} MB",
+            copying.done, copying.total
+        );
+        let stop = Button::new("Stop Copying")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(|app: &mut App, _: &mut Tx| app.stop_copy())
+            .build(k)
+            .key("stop-copying")
+            .w_full();
+        foot = foot.child(small(note).key("room-copying")).child(stop);
     }
     foot = foot
         .child(button(Command::CopyInvitation, "Copy Invitation"))
-        .children((!room.owns && room.copies).then(|| button(Command::SaveCopy, "Save a Copy")))
+        .children(
+            (!room.owns && room.copies && room.copying.is_none())
+                .then(|| button(Command::SaveCopy, "Save a Copy")),
+        )
         .child(button(Command::LeaveRoom, leave));
     page.child(state)
         .child(

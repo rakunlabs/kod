@@ -71,6 +71,7 @@ impl App {
         }
         let Some(root) = root else { return };
         self.git.running = true;
+        self.check_helpers();
         self.spawn(move || Message::GitStatus {
             status: git::status(&root),
             root,
@@ -95,6 +96,7 @@ impl App {
                 operation: status.operation,
                 stashes: status.stashes.clone(),
             });
+            self.forget_helpers();
             let status = status.unwrap_or_default();
             let moved = self.git.commit != status.commit;
             self.git.commit = status.commit;

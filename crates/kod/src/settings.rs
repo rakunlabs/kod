@@ -20,6 +20,7 @@ use crate::app::{App, Message};
 use crate::lsp::Origin;
 use crate::theme;
 
+use kod_core::git::people::is_email;
 use window::{Control, ENTRIES};
 pub use window::{ICON, SAME_FONT, SettingsPage, page};
 
@@ -123,6 +124,8 @@ pub struct Settings {
     /// Empty for the name of the user on this computer.
     pub online_name: String,
     pub online_color: PersonColor,
+    /// Where commits of others can name the user. Empty for nowhere.
+    pub commit_email: String,
     /// What agents of guests may do in new rooms.
     pub room_agents: Access,
     /// Whether language servers run for guests.
@@ -163,6 +166,7 @@ impl Default for Settings {
             online_server: "https://kod.cafe".into(),
             online_name: String::new(),
             online_color: PersonColor::Blue,
+            commit_email: String::new(),
             room_agents: Access::Write,
             room_servers: true,
         }
@@ -184,6 +188,9 @@ impl Settings {
             }
         }
         kod_room::server_address(&settings.online_server)?;
+        if !settings.commit_email.is_empty() && !is_email(&settings.commit_email) {
+            return Err("commit_email is not an email address".into());
+        }
         if theme::find(&settings.theme).is_none() {
             return Err(format!("there is no theme called {}", settings.theme));
         }
@@ -522,7 +529,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 33);
+        assert_eq!(shown.len(), 34);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()
@@ -556,6 +563,7 @@ mod tests {
             "fnt = 1",
             "theme = 'x'",
             "online_server = 'a b'",
+            "commit_email = 'a b'",
         ] {
             assert!(Settings::parse(text).is_err(), "{text}");
         }

@@ -1,7 +1,7 @@
 //! The files of a room. Everybody in it, also the owner, changes the texts here, and only this part
 //! writes them to the disk.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kod_core::file::{self, Format, Loaded, MAX_BYTES, SaveError, Stamp};
+use kod_core::git::CoAuthor;
+use kod_core::git::people::is_email;
 use kod_core::search::{Matches, Options, Query, search_folder};
 use kod_core::workspace::{self, Entry, Listing};
 use kod_core::{files, text};
@@ -58,6 +60,8 @@ struct Shared {
     due: Option<Instant>,
     /// Since when nobody has it open.
     unread: Option<Instant>,
+    /// The guests who have changed it since it was saved.
+    writers: BTreeMap<u32, CoAuthor>,
 }
 
 /// A file as it was when the room ended.
@@ -128,6 +132,10 @@ pub struct Files {
     root: PathBuf,
     rights: Rights,
     people: BTreeMap<u32, Person>,
+    /// Of the guests who have said them.
+    emails: HashMap<u32, String>,
+    /// The files that guests have changed, as the owner was told.
+    wrote: BTreeSet<(u32, String)>,
     listing: Listing,
     /// The files in `listing`.
     allowed: Arc<HashSet<String>>,
@@ -265,6 +273,8 @@ impl Files {
             root,
             rights,
             people: BTreeMap::new(),
+            emails: HashMap::new(),
+            wrote: BTreeSet::new(),
             listing: Listing::default(),
             allowed: Arc::default(),
             open: BTreeMap::new(),
@@ -421,6 +431,8 @@ impl Files {
             return;
         }
         self.changed = true;
+        self.emails.remove(&who);
+        self.wrote.retain(|(own, _)| *own != who);
         self.searches.retain(|(own, _), _| *own != who);
         self.carets.retain(|(own, _), _| *own != who);
         let ids: Vec<_> = self.open.keys().copied().collect();
@@ -511,6 +523,7 @@ impl Files {
             ToHost::Refresh if owns => {
                 self.refresh();
             }
+            ToHost::Email(email) if !owns => self.set_email(who, email),
             ToHost::Reload { file } if owns => self.reload(file),
             ToHost::Moved { from, to } if owns => self.moved(&from, &to),
             // It was on its way when the owner took the right to write back.
@@ -529,6 +542,58 @@ impl Files {
             _ => {}
         }
         Verdict::Fine
+    }
+
+    fn co_author(&self, who: u32) -> Option<CoAuthor> {
+        let person = self.people.get(&who).filter(|_| who != OWNER)?;
+        Some(CoAuthor {
+            name: person.name.clone(),
+            email: self.emails.get(&who).cloned().unwrap_or_default(),
+        })
+    }
+
+    /// Tells the owner that a file on the disk has something that a guest has written.
+    pub fn tell_wrote(&mut self, who: u32, path: String) {
+        if let Some(by) = self.co_author(who) {
+            self.wrote.insert((who, path.clone()));
+            self.tell(OWNER, ToGuest::Wrote { path, by });
+        }
+    }
+
+    fn set_email(&mut self, who: u32, email: String) {
+        if !email.is_empty() && !is_email(&email) {
+            return;
+        }
+        self.emails.insert(who, email);
+        let Some(by) = self.co_author(who) else {
+            return;
+        };
+        for shared in self.open.values_mut() {
+            if let Some(own) = shared.writers.get_mut(&who) {
+                *own = by.clone();
+            }
+        }
+        // It also counts for what they have written before.
+        let wrote = self.wrote.iter().filter(|(own, _)| *own == who);
+        for path in wrote.map(|(_, path)| path.clone()).collect::<Vec<_>>() {
+            self.tell_wrote(who, path);
+        }
+    }
+
+    /// Tells the owner whose changes in a file count now.
+    fn tell_writers(&mut self, file: u32) {
+        let Some(shared) = self.open.get_mut(&file) else {
+            return;
+        };
+        let path = shared.path.clone();
+        for (who, by) in std::mem::take(&mut shared.writers) {
+            // They may have left in the meantime.
+            if self.people.contains_key(&who) {
+                self.wrote.insert((who, path.clone()));
+            }
+            let path = path.clone();
+            self.tell(OWNER, ToGuest::Wrote { path, by });
+        }
     }
 
     fn enter(&mut self, who: u32, name: &str, color: u8) {
@@ -684,6 +749,7 @@ impl Files {
                     base: Vec::new(),
                     due: None,
                     unread: None,
+                    writers: BTreeMap::new(),
                 };
                 self.open.insert(file, shared);
                 self.set_base(file);
@@ -726,6 +792,7 @@ impl Files {
     }
 
     fn update(&mut self, who: u32, file: u32, update: &[u8]) -> Verdict {
+        let by = self.co_author(who);
         let Some(shared) = self.open.get_mut(&file) else {
             return Verdict::Fine;
         };
@@ -744,13 +811,19 @@ impl Files {
             shared.doc.transact_mut().apply_update(change).ok()?;
             Some(shared.content.get_string(&shared.doc.transact()))
         }));
-        match applied {
-            Ok(Some(text)) => shared.text = text,
-            _ => return Verdict::Broken,
+        let Ok(Some(text)) = applied else {
+            return Verdict::Broken;
+        };
+        if let Some(by) = by.filter(|_| text != shared.text) {
+            shared.writers.insert(who, by);
         }
+        shared.text = text;
         shared.revision += 1;
         let is_dirty = shared.is_dirty();
         shared.due = is_dirty.then(|| Instant::now() + SAVE_AFTER);
+        if !is_dirty {
+            shared.writers.clear();
+        }
         let update = update.to_vec();
         self.tell_readers(file, Some(who), &ToGuest::Update { file, update });
         if was_dirty != is_dirty {
@@ -878,6 +951,11 @@ impl Files {
                     self.save(HOST, file, false);
                 }
             }
+        } else {
+            // The owner gets the files as they are, and saves them later.
+            for file in self.open.keys().copied().collect::<Vec<_>>() {
+                self.tell_writers(file);
+            }
         }
     }
 
@@ -917,6 +995,7 @@ impl Files {
                     shared.stamp = Some(stamp);
                     shared.due = None;
                 }
+                self.tell_writers(file);
                 self.saved.push(file);
                 self.set_base(file);
                 self.tell_state(file);
@@ -983,6 +1062,7 @@ impl Files {
         shared.stamp = loaded.stamp;
         let update = (shared.text != loaded.text).then(|| shared.replace(&loaded.text));
         shared.saved = (loaded.text, loaded.format);
+        shared.writers.clear();
         if let Some(update) = update {
             self.tell_readers(file, None, &ToGuest::Update { file, update });
         }
@@ -1201,6 +1281,48 @@ mod tests {
         files.handle(1, ToHost::Open { path, known });
         let gitignore = files.open.values().find(|own| own.path == ".gitignore");
         assert_eq!(gitignore.unwrap().text, "out\n");
+    }
+
+    /// What the owner was told about who has written something.
+    fn told(files: &mut Files) -> Vec<[String; 3]> {
+        let told = std::mem::take(&mut files.out).into_iter();
+        let told = told.filter_map(|(to, message)| match message {
+            ToGuest::Wrote { path, by } => {
+                assert_eq!(to, OWNER);
+                Some([path, by.name, by.email])
+            }
+            _ => None,
+        });
+        told.collect()
+    }
+
+    #[test]
+    fn the_owner_knows_who_has_written_what_is_saved() {
+        let (_dir, mut files) = room(WRITE);
+        let own = |name: &str, email: &str| ["a.txt", name, email].map(str::to_owned);
+        let (opened, first) = open(&mut files, 1, "a.txt").unwrap();
+        let file = opened.file;
+        let (_, second) = open(&mut files, 2, "a.txt").unwrap();
+        let update = typed(&first, 0, "x");
+        files.handle(1, ToHost::Update { file, update });
+        assert!(told(&mut files).is_empty(), "it is not saved");
+        files.handle(OWNER, ToHost::Save { file, force: false });
+        assert_eq!(told(&mut files), [own("Guest 1", "")]);
+        files.handle(OWNER, ToHost::Save { file, force: false });
+        assert!(told(&mut files).is_empty());
+
+        // An address counts for what was written before, and a wrong one doesn't.
+        files.handle(1, ToHost::Email("a@b>\nKey: x".into()));
+        assert!(told(&mut files).is_empty());
+        files.handle(1, ToHost::Email("a@b.c".into()));
+        assert_eq!(told(&mut files), [own("Guest 1", "a@b.c")]);
+
+        // Also of somebody who has left before it was saved.
+        let update = typed(&second, 0, "y");
+        files.handle(2, ToHost::Update { file, update });
+        files.leave(2);
+        files.finish();
+        assert_eq!(told(&mut files), [own("Guest 2", "")]);
     }
 
     #[test]

@@ -4795,6 +4795,96 @@ fn guests_see_what_git_says() {
 }
 
 #[test]
+fn commits_name_those_who_have_helped() {
+    use kod_core::command::Command;
+    let (dir, mut owner) = folder_with("one\n");
+    let state = tempfile::tempdir().unwrap();
+    let state = state.path().join("state.json");
+    owner.state.load_state(state.clone());
+    let root = dir.path().canonicalize().unwrap();
+    git_in(&root, &["init", "-q", "-b", "main"]);
+    git_in(&root, &["config", "user.name", "Ada"]);
+    git_in(&root, &["config", "user.email", "ada@x.y"]);
+    git_in(&root, &["add", "-A"]);
+    git_in(&root, &["commit", "-q", "-m", "First"]);
+    owner.update(|app, _| app.refresh_git());
+    let mut room = meet_with(dir, owner, open(&[]), true);
+    room.open("b.txt");
+    type_text(&mut room.guest, "x");
+    command(&mut room.guest, 's');
+    let named = |app: &App| -> Vec<[String; 2]> {
+        let people = app.next_co_authors().into_iter();
+        people.map(|own| [own.name, own.email]).collect()
+    };
+    let bob = |email: &str| [["Bob".to_owned(), email.to_owned()]];
+    room.wait("the helper", |owner, _| named(owner) == bob(""));
+    room.owner.update(|app, tx| app.run(Command::ShowGit, tx));
+    for _ in 0..60 {
+        room.owner.frame(1.0 / 60.0);
+    }
+    assert!(room.owner.find("not-named").is_some());
+    assert!(room.owner.find("co-authors").is_none());
+
+    // The address also counts for what was written before.
+    room.guest
+        .update(|app, _| app.config.settings.commit_email = "bob@x.y".into());
+    room.wait("the address", |owner, _| named(owner) == bob("bob@x.y"));
+    for _ in 0..60 {
+        room.owner.frame(1.0 / 60.0);
+    }
+    assert!(room.owner.find("co-authors").is_some());
+    // Another window, or the next start, knows it too.
+    let mut later = open(&[&root]);
+    later.state.load_state(state.clone());
+    wait(&mut later, "the helper", |app| named(app) == bob("bob@x.y"));
+
+    // A commit of another file has nothing to do with it.
+    fs::write(root.join("a.txt"), "two\n").unwrap();
+    git_in(&root, &["add", "a.txt"]);
+    let commit = |room: &mut Meeting, title: &str| -> String {
+        room.owner.update(|app, tx| {
+            app.scm.message = rune::TextEdit::new(title);
+            app.commit(tx);
+        });
+        room.wait("the commit", |owner, _| owner.scm.message.text.is_empty());
+        kod_core::git::repo::last_message(&root).unwrap()
+    };
+    assert_eq!(commit(&mut room, "Second"), "Second");
+    room.wait("the status", |owner, _| named(owner) == bob("bob@x.y"));
+    assert_eq!(
+        commit(&mut room, "Third"),
+        "Third\n\nCo-authored-by: Bob <bob@x.y>"
+    );
+    room.wait("the end", |owner, _| owner.helpers.is_empty());
+    let kept: serde_json::Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+    assert_eq!(kept["co_authors"], serde_json::json!({}));
+
+    // What nobody has saved when the room closes is still from the guest.
+    type_text(&mut room.guest, "y");
+    for _ in 0..40 {
+        room.wait("the change", |_, _| true);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    room.owner.update(|app, tx| app.run(Command::LeaveRoom, tx));
+    room.wait("the end", |owner, _| owner.online.room.is_none());
+    room.wait("the file", |owner, _| {
+        let doc = owner.docs.iter().find(|doc| doc.name() == "b.txt");
+        doc.is_some_and(|doc| doc.dirty)
+    });
+    room.owner.update(|app, tx| {
+        let id = app
+            .docs
+            .iter()
+            .find(|doc| doc.name() == "b.txt")
+            .unwrap()
+            .id;
+        app.save(id, tx);
+    });
+    room.wait("the helper", |owner, _| named(owner) == bob("bob@x.y"));
+    assert!(commit(&mut room, "Fourth").ends_with("<bob@x.y>"));
+}
+
+#[test]
 fn a_room_keeps_what_other_programs_have_changed() {
     for typed in [false, true] {
         let (dir, mut owner) = folder_with("one\ntwo\n");

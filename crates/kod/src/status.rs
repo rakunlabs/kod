@@ -13,6 +13,7 @@ use serde_json::{Map, Value};
 
 use crate::app::{App, Doc};
 use crate::debug::Breakpoints;
+use crate::helpers::{self, Helpers};
 use crate::view::shortcut;
 
 /// How many folders to remember.
@@ -63,7 +64,7 @@ impl StatusMenus {
     }
 }
 
-fn read_state(file: &Path) -> io::Result<Map<String, Value>> {
+pub fn read_state(file: &Path) -> io::Result<Map<String, Value>> {
     match fs::read(file) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
@@ -71,7 +72,7 @@ fn read_state(file: &Path) -> io::Result<Map<String, Value>> {
     }
 }
 
-fn write_state(file: &Path, state: Map<String, Value>) -> io::Result<()> {
+pub fn write_state(file: &Path, state: Map<String, Value>) -> io::Result<()> {
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -95,6 +96,9 @@ impl App {
         }
         if let Some(breakpoints) = state.get("breakpoints") {
             self.debug.breakpoints = Breakpoints::from_state(breakpoints);
+        }
+        if let Some(people) = state.get(helpers::STATE) {
+            self.helpers = Helpers::from_state(people);
         }
         let size = |name: &str| state.get(name).and_then(Value::as_f64).map(|v| v as f32);
         self.graph.sizes.height = size("graph_height");

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use kod_core::command::Command;
+use kod_core::git::people::is_email;
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, NumberField, NumberFieldState, SegmentedControl,
@@ -288,6 +289,13 @@ pub const ENTRIES: &[Entry] = &[
         control: Control::Choice(&PEOPLE),
     },
     Entry {
+        name: "commit_email",
+        group: "Online",
+        title: "Email for commits",
+        help: "Commits of others name you with it if you have changed files in their room. Everybody who sees the commits can see it. Without one, they don't name you.",
+        control: Control::Text("name@example.com"),
+    },
+    Entry {
         name: "room_agents",
         group: "Online",
         title: "Agents of guests",
@@ -381,6 +389,10 @@ impl App {
             && let Err(e) = kod_room::server_address(new)
         {
             self.notice = Some(e);
+            return;
+        }
+        if name == "commit_email" && !new.is_empty() && !is_email(new) {
+            self.notice = Some("This is not an email address".into());
             return;
         }
         self.change_setting(name, new);

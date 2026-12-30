@@ -9,10 +9,12 @@ use std::thread;
 
 use kod_core::session::{create_private, write_private};
 use kod_lang::Registry;
-use kod_room::{Access, Event, Identity, Rights, ToHost, host_alone, wait_for_end};
+use kod_room::{Access, Event, Identity, Rights, ToGuest, ToHost, host_alone, wait_for_end};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::helpers::remember;
+use crate::scm::full_path;
 use crate::settings;
 
 const HELP: &str = "\
@@ -150,6 +152,7 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
     if !trusted {
         println!("Language servers are off, as the folder is not trusted. --trust turns them on.");
     }
+    let state = config.join("state.json");
     let watch = thread::spawn(move || {
         let mut here = BTreeSet::new();
         let mut last = String::new();
@@ -169,6 +172,13 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
                     continue;
                 }
                 Event::Closed(closed) => return closed,
+                Event::Message(ToGuest::Wrote { path, by }) if trusted => {
+                    let path = full_path(&root, &path);
+                    if let Err(e) = remember(&state, &path, by) {
+                        eprintln!("kod: could not remember who has changed a file: {e}");
+                    }
+                    continue;
+                }
                 Event::Message(_) | Event::Invite(_) => continue,
             };
             // The same reason again and again says nothing.

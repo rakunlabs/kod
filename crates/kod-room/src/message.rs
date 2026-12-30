@@ -2,7 +2,7 @@
 //! in [`crate::crypt`].
 
 use kod_core::file::{Format, Stamp};
-use kod_core::git::{At, Commit, Status};
+use kod_core::git::{At, CoAuthor, Commit, Status};
 use kod_core::search::{Matches, Options};
 use kod_core::workspace::Listing;
 use kod_lsp::{Capabilities, Encoding, Failure, RequestId, TextEdit};
@@ -218,6 +218,8 @@ pub enum ToHost {
         id: u64,
         question: Question,
     },
+    /// Where the person can be named in commits. Only the owner's window gets to know it.
+    Email(String),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -327,5 +329,10 @@ pub enum ToGuest {
     Told {
         id: u64,
         answer: Answer,
+    },
+    /// Only for the owner: what a guest has written in a file was saved.
+    Wrote {
+        path: String,
+        by: CoAuthor,
     },
 }

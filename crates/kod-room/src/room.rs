@@ -358,12 +358,18 @@ impl<F: Fn(Event)> Host<F> {
             }
             ToHost::Cancel { server, id } => self.servers.cancel(who, server, id),
             ToHost::Change { encoding, files } if is_here => {
+                let names: Vec<_> = files.iter().map(|(name, _)| name.clone()).collect();
                 let changed = match self.files.can_write(who) {
                     true => self.servers.change(&mut self.files, who, encoding, files),
                     false => Err("Guests can only read here".into()),
                 };
-                if let Err(e) = changed {
-                    self.files.out.push((who, ToGuest::NotChanged(e)));
+                match changed {
+                    Ok(()) => {
+                        for name in names {
+                            self.files.tell_wrote(who, name);
+                        }
+                    }
+                    Err(e) => self.files.out.push((who, ToGuest::NotChanged(e))),
                 }
             }
             other => return Some((who, other)),

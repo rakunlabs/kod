@@ -2,6 +2,7 @@
 
 mod compare;
 pub mod graph;
+pub mod people;
 pub mod plan;
 pub mod repo;
 
@@ -22,6 +23,7 @@ use crate::file::{BOM, Format, encode};
 use crate::wsl;
 
 pub use compare::{At, Comparison, Start, compare};
+pub use people::CoAuthor;
 pub use repo::{Operation, Stash};
 
 const MAX_COMMITS: usize = 500;

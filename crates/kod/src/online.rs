@@ -106,6 +106,8 @@ pub struct Room {
     programs: bool,
     /// The same for git.
     git: bool,
+    /// The address for commits that the owner was told.
+    email: String,
 }
 
 struct Opening {
@@ -451,6 +453,7 @@ impl App {
             search: None,
             programs: false,
             git: false,
+            email: String::new(),
         });
     }
 
@@ -469,6 +472,7 @@ impl App {
                 if !room.owns {
                     // The owner greets again after the break, and the files are opened again.
                     room.me = None;
+                    room.email.clear();
                     room.open.clear();
                     let mut saving = Vec::new();
                     for doc in &mut self.docs {
@@ -564,6 +568,14 @@ impl App {
                 }
                 if let Some(on_answer) = room.asked.remove(&id) {
                     on_answer(answer);
+                }
+            }
+            ToGuest::Wrote { path, by } => {
+                // Without trust, git is off, so nothing says when to forget it.
+                let path = self.path_in_room(&path);
+                if let Some(path) = path.filter(|path| self.is_trusted(path)) {
+                    self.helped(path, by);
+                    self.refresh_git();
                 }
             }
             ToGuest::NotChanged(reason) => self.notice = Some(reason),
@@ -1130,6 +1142,7 @@ impl App {
         self.forget_remote(|_| true);
         if room.owns {
             self.take_back(closed.left);
+            self.helpers.keep_all();
         } else {
             let linked = self
                 .docs
@@ -1309,6 +1322,12 @@ impl App {
                 room.connection.send(ToHost::Git(trusted));
             }
             self.link_files();
+        } else if let Some(room) = &mut self.online.room
+            && room.me.is_some()
+            && room.email != self.config.settings.commit_email
+        {
+            room.email.clone_from(&self.config.settings.commit_email);
+            room.connection.send(ToHost::Email(room.email.clone()));
         }
         for id in self.docs.iter().map(|doc| doc.id).collect::<Vec<_>>() {
             self.send_changes(id);

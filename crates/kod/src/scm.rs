@@ -8,6 +8,7 @@ use std::rc::Rc;
 use kod_core::command::Command;
 use kod_core::file::{LoadError, Loaded};
 use kod_core::git::graph::Touched;
+use kod_core::git::people::{self, CoAuthor};
 use kod_core::git::plan::{self, Plan, Step};
 use kod_core::git::repo::{self, Branch};
 use kod_core::git::{Commit, Entry, FileState, Operation, Stash, with_change};
@@ -19,6 +20,7 @@ use rune_kit::{
 
 use crate::app::{App, Doc, DocId, Message, Prompt};
 use crate::git::{self, Repo};
+use crate::helpers::people_of;
 use crate::history::Start;
 use crate::picker::{PickerKind, Source};
 
@@ -95,6 +97,8 @@ pub struct Scm {
     pub side: Side,
     pub message: TextEdit,
     pub amend: bool,
+    /// Whether the next commit names those who have changed its files in a room.
+    names_others: bool,
     /// What [`Prompt::Discard`] is about.
     pub asked: Vec<Entry>,
     /// What [`Prompt::Rebase`] is about: a branch or a commit.
@@ -124,6 +128,7 @@ impl Default for Scm {
             side: Side::Files,
             message: TextEdit::new(""),
             amend: false,
+            names_others: true,
             asked: Vec::new(),
             onto: None,
             asked_stash: None,
@@ -380,6 +385,7 @@ impl App {
                         self.scm.message = TextEdit::new("");
                     }
                     self.scm.amend = false;
+                    self.scm.names_others = true;
                 }
                 Then::CloseRebase => self.close_rebase(tx),
             },
@@ -486,9 +492,28 @@ impl App {
         // This is asked again when it is its turn, as staging may still run.
         let all = !amend;
         self.scm.committing.clone_from(&message);
+        let helpers = self.scm.names_others.then(|| self.helpers.files());
+        let helpers = helpers.unwrap_or_default();
         self.add_job("Committing", false, Then::ClearMessage, move |top| {
+            if helpers.is_empty() {
+                return repo::commit(top, &message, all, amend);
+            }
+            let named = people_of(&helpers, top, &people::next_commit(top, all));
+            let message = people::name_co_authors(top, &message, &named);
             repo::commit(top, &message, all, amend)
         });
+    }
+
+    /// Who has changed the files of the next commit in a room, besides the user.
+    pub fn next_co_authors(&self) -> Vec<CoAuthor> {
+        let Some(repo) = self.git.repo.as_ref().filter(|_| !self.helpers.is_empty()) else {
+            return Vec::new();
+        };
+        let entries = match self.commits_all() {
+            true => [&*repo.changes.changed, &*repo.changes.untracked].concat(),
+            false => repo.changes.staged.clone(),
+        };
+        self.helpers.of(&repo.top, &entries)
     }
 
     /// Without anything staged, a commit takes everything, but not when it changes the last one.
@@ -926,6 +951,28 @@ pub fn panel(app: &App, k: &Kit) -> El {
         .on_toggle(App::toggle_amend)
         .build(k)
         .key("amend");
+    let (named, unnamed): (Vec<_>, Vec<_>) = app
+        .next_co_authors()
+        .into_iter()
+        .partition(|person| !person.email.is_empty());
+    let names = |people: Vec<CoAuthor>| {
+        let names: Vec<_> = people.into_iter().map(|person| person.name).collect();
+        names.join(", ")
+    };
+    let others = (!named.is_empty()).then(|| {
+        let emails: Vec<_> = named.iter().map(|person| person.email.clone()).collect();
+        Checkbox::new(app.scm.names_others)
+            .label(format!("Co-authors: {}", names(named)))
+            .on_toggle(|app: &mut App| app.scm.names_others = !app.scm.names_others)
+            .build(k)
+            .key("co-authors")
+            .help(emails.join(", "))
+    });
+    let unnamed = (!unnamed.is_empty()).then(|| {
+        let names = names(unnamed);
+        let note = format!("Can't be named, without an email for commits in the settings: {names}");
+        faint(&note).key("not-named")
+    });
     let stash = small_button(&STASH, Command::Stash.title())
         .disabled(!app.can_run_scm(Command::Stash))
         .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::Stash, tx))
@@ -980,6 +1027,8 @@ pub fn panel(app: &App, k: &Kit) -> El {
                 .child(el().grow(1.0))
                 .child(stash),
         )
+        .children(others)
+        .children(unnamed)
         .children(unsaved.map(|note| faint(&note).color(k.c.warning.fg)));
 
     changes_page(app, repo, top, k)

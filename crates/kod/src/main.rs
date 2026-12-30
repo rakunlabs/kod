@@ -16,6 +16,7 @@ mod folds;
 mod git;
 mod graph;
 mod guides;
+mod helpers;
 mod history;
 mod host;
 mod keys;

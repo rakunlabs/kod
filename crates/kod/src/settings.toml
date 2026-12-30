@@ -102,6 +102,10 @@
 # another one if somebody in the room has it already.
 # online_color = "blue"
 
+# If you change files in a room, commits of the owner name you as a co-author with this email address.
+# Everybody who can see those commits can see it. Without one, they don't name you.
+# commit_email = ""
+
 # What the AI agents of guests may do in rooms that you create: "write", "read", or "off" to keep them out.
 # You can also change it while a room is open.
 # room_agents = "write"

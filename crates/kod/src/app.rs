@@ -38,6 +38,7 @@ use crate::folds::Folds;
 use crate::git::{Base, Git};
 use crate::graph::Graph;
 use crate::guides::Outline;
+use crate::helpers::Helpers;
 use crate::history::{Authors, Compared, Diffs};
 use crate::keys::Shortcuts;
 use crate::lines::Steps;
@@ -688,6 +689,7 @@ pub struct App {
     pub online: Online,
     pub linters: Linters,
     pub git: Git,
+    pub helpers: Helpers,
     pub scm: Scm,
     pub graph: Graph,
     pub scrolls: Scrolls,
@@ -761,6 +763,7 @@ impl App {
             online: Online::default(),
             linters: Linters::default(),
             git: Git::default(),
+            helpers: Helpers::default(),
             scm: Scm::default(),
             graph: Graph::default(),
             scrolls: Scrolls::default(),

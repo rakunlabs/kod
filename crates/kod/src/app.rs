@@ -429,6 +429,9 @@ pub enum Prompt {
     JoinRoom,
 }
 
+/// Something to do in the window.
+pub type GoOn = Box<dyn FnOnce(&mut App, &mut Tx) + Send>;
+
 pub enum Message {
     /// One that is only good while the same folder is open.
     OfFolder {
@@ -570,6 +573,8 @@ pub enum Message {
     Agent(kod_mcp::Call),
     /// It is time to look again at what agents wait for.
     AgentsDue,
+    /// Goes on in the window after some work elsewhere.
+    Then(GoOn),
     /// A piece of a file for a copy of the room.
     CopyWritten {
         id: u64,
@@ -919,6 +924,7 @@ impl App {
                 Message::Room { number, event } => self.on_room(number, event, tx),
                 Message::Agent(call) => self.agent_called(call),
                 Message::AgentsDue => self.agents_due(),
+                Message::Then(go_on) => go_on(self, tx),
                 Message::CopyWritten { id, written } => self.copy_written(id, written),
                 Message::CopySaved { id, note } => self.copy_saved(id, note),
                 Message::AgentOpened {

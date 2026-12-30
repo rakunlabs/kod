@@ -2,8 +2,6 @@
 
 This is what kod, `kod-server` and a server with accounts such as `kod.cafe` say to each other. Anyone can write another one of each. See [Working together](online.md) for what happens in a room.
 
-*`kod-server` has all of its part. kod doesn't have passwords and accounts yet.*
-
 ## Who does what
 
 | Part | Knows | Does |
@@ -121,6 +119,8 @@ Instead of a connection, the relay can answer with:
 | 426 | `v` is another version |
 | 429 | The room is full |
 | 503 | There are too many rooms |
+
+A relay can also answer with 307 and a `Location` such as `https://r2.kod.cafe/r/ROOM`, without the end that says how to connect. Then kod connects there, with a new ticket for that address. It only does so if the host is the same or below the one in the link, and goes back to the first address after a break. `kod-server` doesn't do this yet. It is for several relays behind one address.
 
 The relay looks at a ticket only when somebody connects. Each new connection needs a ticket that still holds.
 

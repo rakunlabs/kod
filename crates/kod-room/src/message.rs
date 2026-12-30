@@ -32,6 +32,14 @@ pub enum Access {
     Off,
 }
 
+/// Who somebody is for the accounts of the server. Others can't choose it, but the server has to be
+/// believed.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Account {
+    pub id: String,
+    pub name: String,
+}
+
 /// What guests may do.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Rights {
@@ -390,4 +398,6 @@ pub enum ToGuest {
         formatter: bool,
         linters: Vec<Linted>,
     },
+    /// Those in the room who have an account, by their numbers.
+    Accounts(Vec<(u32, Account)>),
 }

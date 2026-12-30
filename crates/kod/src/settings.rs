@@ -311,6 +311,7 @@ impl App {
         self.config.dir = Some(dir);
         self.reload_settings();
         self.reload_shortcuts();
+        self.load_accounts();
     }
 
     /// Reads the settings again. Settings with a mistake leave the ones in use alone.

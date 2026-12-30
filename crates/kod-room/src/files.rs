@@ -167,7 +167,7 @@ pub struct Files {
 }
 
 /// A name from somebody else, fit to be shown.
-fn clean(name: &str) -> String {
+pub fn clean(name: &str) -> String {
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     let name = name.chars().filter(|char| !char.is_control());
     name.take(MAX_NAME).collect()

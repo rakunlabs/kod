@@ -4,13 +4,15 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use kod_core::session::{create_private, write_private};
 use kod_lang::Registry;
-use kod_room::{Access, Event, Identity, Rights, ToGuest, ToHost, host_alone, wait_for_end};
+use kod_room::{
+    Access, Account, Event, Identity, Rights, ToGuest, ToHost, host_alone, wait_for_end,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -20,6 +22,7 @@ mod page;
 use desk::{Desk, LOOK_EVERY, Place};
 use page::{Act, Page, Shown};
 
+use crate::accounts::{Accounts, Way};
 use crate::helpers::remember;
 use crate::scm::full_path;
 use crate::settings;
@@ -33,6 +36,8 @@ Usage: kod host [OPTIONS] [FOLDER]
 
 It prints the link to the room, which stays the same the next time. Changes are saved by themselves.
 End it with Ctrl+C. Guests wait for it to come back.
+
+If the server needs a password or an account, run kod login first.
 
 It also prints the address of a page for the browser, which shows who is in the room, removes people
 and changes what guests may do. Only this computer can open it.
@@ -200,7 +205,18 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
     let (sender, events) = channel();
     let tell = move |event| drop(sender.send(event));
     let mut desk = Desk::new(place, identity.clone());
-    let (room, invite) = host_alone(root.clone(), rights, &server, languages, identity, tell)?;
+    let way = Way::new(Some(Accounts::new(&config)), &server);
+    let access = way.clone();
+    let (room, invite) = host_alone(
+        root.clone(),
+        rights,
+        &server,
+        languages,
+        identity,
+        access,
+        tell,
+    )?;
+    let known = Arc::new(Mutex::new(Vec::<(u32, Account)>::new()));
     let trusted = options.trust || is_trusted(&config, &root);
     let copies = settings.room_copies && !options.no_copies;
     room.send(ToHost::Copies(copies));
@@ -215,6 +231,22 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
     }
     let state = config.join("state.json");
     let room = Arc::new(room);
+    let remove = {
+        let (room, known) = (Arc::clone(&room), Arc::clone(&known));
+        Arc::new(move |who: u32| {
+            room.remove(who);
+            let known = known.lock().unwrap_or_else(PoisonError::into_inner);
+            let account = known.iter().find(|(own, _)| *own == who);
+            if let Some((_, account)) = account {
+                let (id, way) = (account.id.clone(), way.clone());
+                thread::spawn(move || {
+                    if let Err(e) = way.block(&id, true) {
+                        eprintln!("kod: could not keep the account out: {e}");
+                    }
+                });
+            }
+        })
+    };
     let mut page = None;
     if let Some(listener) = listener {
         let name = root.file_name().unwrap_or(root.as_os_str());
@@ -227,9 +259,9 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
             rights,
             copies,
         };
-        let own = Arc::clone(&room);
+        let (own, remove) = (Arc::clone(&room), Arc::clone(&remove));
         let act = move |act| match act {
-            Act::Remove(who) => own.remove(who),
+            Act::Remove(who) => remove(who),
             Act::Rights(rights) => own.send(ToHost::Rights(rights)),
             Act::Copies(on) => own.send(ToHost::Copies(on)),
         };
@@ -242,13 +274,12 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
             page.change(change);
         }
     };
-    let own = Arc::clone(&room);
     let watch = thread::spawn(move || {
         let mut here = BTreeSet::new();
         let mut last = String::new();
         loop {
             if let Some(who) = desk.look() {
-                own.remove(who);
+                remove(who);
             }
             let event = match events.recv_timeout(LOOK_EVERY) {
                 Ok(event) => event,
@@ -290,6 +321,10 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
                 Event::Invite(invite) => {
                     desk.link_changed(&invite);
                     show(&|shown| shown.link = invite.to_string());
+                    continue;
+                }
+                Event::Message(ToGuest::Accounts(accounts)) => {
+                    *known.lock().unwrap_or_else(PoisonError::into_inner) = accounts;
                     continue;
                 }
                 Event::Message(_) => continue,

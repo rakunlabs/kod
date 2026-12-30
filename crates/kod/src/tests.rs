@@ -5132,6 +5132,11 @@ struct RoomServer {
 
 impl RoomServer {
     fn start(at: std::net::SocketAddr) -> Self {
+        Self::start_with(at, |_| kod_server::Entry::Anyone)
+    }
+
+    /// `entry` gets the address of the server.
+    fn start_with(at: std::net::SocketAddr, entry: impl FnOnce(&str) -> kod_server::Entry) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -5144,7 +5149,11 @@ impl RoomServer {
             socket.listen(16).unwrap()
         });
         let at = listener.local_addr().unwrap();
-        runtime.spawn(kod_server::serve(listener, kod_server::Config::default()));
+        let config = kod_server::Config {
+            entry: entry(&format!("http://{at}")),
+            ..Default::default()
+        };
+        runtime.spawn(kod_server::serve(listener, config));
         Self {
             at,
             _runtime: runtime,
@@ -5529,7 +5538,17 @@ fn a_room_without_a_window_can_start_again() {
         };
         let own = identity.clone();
         let languages = kod_lang::Registry::builtin();
-        kod_room::host_alone(dir.path().into(), rights, &at, languages, own, |_| {}).unwrap()
+        let access = std::sync::Arc::new(kod_room::NoAccess);
+        kod_room::host_alone(
+            dir.path().into(),
+            rights,
+            &at,
+            languages,
+            own,
+            access,
+            |_| {},
+        )
+        .unwrap()
     };
     let (room, invite) = start();
     let mut guest = open(&[]);
@@ -5761,5 +5780,144 @@ fn the_owner_decides_whether_servers_run_for_guests() {
         .update(|app, _| app.config.settings.room_servers = false);
     room.wait("the servers to stop", |_, guest| {
         guest.lsp.servers.is_empty() && guest.docs[0].marks.is_empty()
+    });
+}
+
+/// A window with its own folder for settings that uses a server for rooms.
+fn window_for(
+    mut rt: Runtime<App>,
+    server: &RoomServer,
+    name: &str,
+) -> (tempfile::TempDir, Runtime<App>) {
+    let dir = tempfile::tempdir().unwrap();
+    rt.state.load_settings(dir.path().into());
+    let settings = &mut rt.state.config.settings;
+    settings.online = true;
+    settings.online_server = format!("http://{}", server.at);
+    settings.online_name = name.into();
+    (dir, rt)
+}
+
+fn in_room(app: &App) -> Option<usize> {
+    let room = app.online.room.as_ref().filter(|room| room.online)?;
+    Some(room.people.len())
+}
+
+fn settle(rt: &mut Runtime<App>) {
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+#[test]
+fn a_server_can_want_a_password() {
+    let server = RoomServer::start_with("127.0.0.1:0".parse().unwrap(), |_| {
+        kod_server::Entry::password("open sesame now").unwrap()
+    });
+    let (_dir, owner) = folder_with("one\n");
+    let (config, mut owner) = window_for(owner, &server, "Ada");
+    owner.update(|app, _| app.create_room(true));
+    let asks = |app: &App| app.online.needs();
+    use crate::accounts::Need;
+    wait(&mut owner, "the question", |app| {
+        asks(app) == Some(Need::Password { wrong: false })
+    });
+    settle(&mut owner);
+    for (password, wrong) in [("wrong", true), ("open sesame now", false)] {
+        click(&mut owner, "room-typed");
+        type_text(&mut owner, password);
+        click(&mut owner, "use-password");
+        match wrong {
+            true => wait(&mut owner, "no", |app| {
+                asks(app) == Some(Need::Password { wrong: true })
+            }),
+            false => wait(&mut owner, "the room", |app| in_room(app) == Some(1)),
+        }
+        settle(&mut owner);
+    }
+    assert!(owner.find("room-typed").is_none());
+    // Guests only need the link.
+    let (_guest_dir, mut guest) = window_for(open(&[]), &server, "Bob");
+    let link = owner.state.invitation().unwrap();
+    guest.update(|app, _| app.ask_join(&link));
+    click(&mut guest, "prompt-accept");
+    wait_both(&mut owner, &mut guest, "the guest", |a, b| {
+        in_room(a) == Some(2) && in_room(b) == Some(2)
+    });
+    let kept = fs::read_to_string(config.path().join("online/servers.json")).unwrap();
+    assert!(kept.contains("open sesame now") && !kept.contains("wrong"));
+}
+
+#[test]
+fn a_server_can_have_accounts() {
+    use crate::accounts::{Accounts, Joining, Need, tests::Fake};
+    let fake = Fake::start();
+    let server = RoomServer::start_with("127.0.0.1:0".parse().unwrap(), |at| fake.entry(at));
+    let (_dir, owner) = folder_with("one\n");
+    let (ada, mut owner) = window_for(owner, &server, "Ada");
+    owner.update(|app, _| app.create_room(true));
+    let wants = Some(Need::SignIn(fake.address.clone()));
+    wait(&mut owner, "the question", |app| {
+        app.online.needs() == wants
+    });
+    settle(&mut owner);
+    assert!(owner.find("sign-in").is_some());
+    let signs_in = |rt: &mut Runtime<App>, dir: &tempfile::TempDir, name: &str| {
+        fake.sign_in(&Accounts::new(dir.path()), name);
+        rt.update(|app, _| app.has_signed_in(Ok(())));
+    };
+    signs_in(&mut owner, &ada, "ada");
+    wait(&mut owner, "the room", |app| in_room(app) == Some(1));
+    let joining = |app: &App| app.online.joining();
+    wait(&mut owner, "who can join", |app| {
+        joining(app) == Some(Joining::Accounts)
+    });
+
+    let (bob, mut guest) = window_for(open(&[]), &server, "Ada");
+    let link = owner.state.invitation().unwrap();
+    guest.update(|app, _| app.ask_join(&link));
+    click(&mut guest, "prompt-accept");
+    wait(&mut guest, "the question", |app| {
+        app.online.needs() == wants && in_room(app).is_none()
+    });
+    signs_in(&mut guest, &bob, "bob");
+    wait_both(&mut owner, &mut guest, "the guest", |a, b| {
+        in_room(a) == Some(2) && in_room(b) == Some(2)
+    });
+    // The name says something else, but the account doesn't.
+    wait_both(&mut owner, &mut guest, "the account", |a, _| {
+        a.online.account_names() == ["bob"]
+    });
+
+    // Another person without an account only gets in if the owner says so.
+    let (_eve, mut other) = window_for(open(&[]), &server, "Eve");
+    other.update(|app, _| app.ask_join(&link));
+    click(&mut other, "prompt-accept");
+    wait_both(&mut owner, &mut other, "the refusal", |_, b| {
+        b.online.needs() == wants && b.online.why().contains("account")
+    });
+    owner.update(|app, _| app.set_joining(Joining::Anyone));
+    wait(&mut owner, "the change", |app| {
+        joining(app) == Some(Joining::Anyone)
+    });
+    // It would try again by itself, but only after a while.
+    for _ in 0..50 {
+        other.update(|app, _| app.has_signed_in(Ok(())));
+        for _ in 0..40 {
+            owner.frame(1.0 / 60.0);
+            other.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if in_room(&other.state).is_some_and(|count| count >= 2) {
+            break;
+        }
+    }
+    assert!(in_room(&other.state).is_some_and(|count| count >= 2));
+
+    // Closing the room makes the accounts forget it.
+    assert_eq!(fake.count_rooms(), 1);
+    owner.update(|app, tx| app.run(kod_core::command::Command::LeaveRoom, tx));
+    wait(&mut owner, "the end", |app| {
+        app.online.room.is_none() && fake.count_rooms() == 0
     });
 }

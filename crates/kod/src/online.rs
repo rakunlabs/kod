@@ -8,6 +8,8 @@ use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use kod_core::command::Command;
@@ -16,16 +18,17 @@ use kod_core::git::Status;
 use kod_core::search::{Matches, Options};
 use kod_core::workspace::Listing;
 use kod_room::{
-    Access, Answer, CaretAt, Closed, Connection, Event, Invite, Known, Left, OWNER, Opened, Person,
-    Question, Rights, ToGuest, ToHost,
+    Access, Account, Answer, CaretAt, Closed, Connection, Event, Invite, Known, Left, OWNER,
+    Opened, Person, Question, Rights, ToGuest, ToHost,
 };
-use rune::{Color, El, ScrollSpec, TextHighlight, Tx, col, el, row, text};
+use rune::{Color, El, ScrollSpec, TextEdit, TextHighlight, Tx, col, el, row, text};
 use rune_kit::shell::PaneState;
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit,
-    SegmentedControl,
+    SegmentedControl, TextInput,
 };
 
+use crate::accounts::{Accounts, Joining, Need, RoomInfo, SignIn, Way};
 use crate::app::{App, Doc, DocId, Message, Place, Prompt};
 use crate::copies::Copying;
 use crate::guides::{PAD_X, PAD_Y};
@@ -45,6 +48,8 @@ pub const COLORS: [(&str, &str, (u8, u8, u8)); kod_room::COLORS as usize] = [
     ("purple", "Purple", (0x9a, 0x6b, 0xf0)),
     ("teal", "Teal", (0x1f, 0xa5, 0xa8)),
 ];
+/// Quitting waits no longer until the accounts have forgotten the room.
+const GOODBYE: Duration = Duration::from_secs(3);
 const NAME_HEIGHT: f32 = 16.0;
 /// How long the others see where an agent has changed something.
 const AGENT_STAYS: Duration = Duration::from_secs(20);
@@ -67,6 +72,12 @@ pub struct Online {
     quitting: bool,
     /// The person whose name the pointer is on, and the view.
     hovered: Option<(DocId, Who)>,
+    /// What is typed at the right side: a password, or whom to let in.
+    typed: TextEdit,
+    /// The addresses with an account, and the names there.
+    signed_in: Vec<(String, String)>,
+    /// The browser is open to sign in.
+    signing_in: bool,
 }
 
 pub struct Room {
@@ -117,6 +128,11 @@ pub struct Room {
     pub pieces: bool,
     /// The files to show that are on their way.
     pub loading: HashSet<PathBuf>,
+    way: Arc<Way>,
+    /// Who has which account of the server.
+    accounts: Vec<(u32, Account)>,
+    /// What the accounts know about the room, for its owner.
+    info: Option<RoomInfo>,
 }
 
 struct Opening {
@@ -213,11 +229,35 @@ impl Default for Online {
             asked: None,
             quitting: false,
             hovered: None,
+            typed: TextEdit::new(""),
+            signed_in: Vec::new(),
+            signing_in: false,
         }
     }
 }
 
 impl Online {
+    #[cfg(test)]
+    pub fn needs(&self) -> Option<Need> {
+        self.room.as_ref()?.way.need()
+    }
+
+    #[cfg(test)]
+    pub fn why(&self) -> &str {
+        self.room.as_ref().map_or("", |room| &room.why)
+    }
+
+    #[cfg(test)]
+    pub fn joining(&self) -> Option<Joining> {
+        Some(self.room.as_ref()?.info.as_ref()?.access)
+    }
+
+    #[cfg(test)]
+    pub fn account_names(&self) -> Vec<&str> {
+        let accounts = self.room.iter().flat_map(|room| &room.accounts);
+        accounts.map(|(_, account)| account.name.as_str()).collect()
+    }
+
     pub fn connection(&self) -> Option<&Connection> {
         Some(&self.room.as_ref()?.connection)
     }
@@ -445,11 +485,13 @@ impl App {
         let agents = self.config.settings.room_agents;
         let rights = Rights { write, agents };
         let on_event = self.on_event();
-        let made = kod_room::host(root, rights, &server, self.languages.clone(), on_event);
+        let way = Way::new(self.accounts(), &server);
+        let (languages, access) = (self.languages.clone(), way.clone());
+        let made = kod_room::host(root, rights, &server, languages, access, on_event);
         match made {
             Ok((connection, invite)) => {
                 connection.send(self.hello());
-                self.enter(connection, invite, true, rights);
+                self.enter((connection, way), invite, true, rights);
                 self.set_copies(self.config.settings.room_copies);
             }
             Err(e) => self.notice = Some(format!("Could not create a room: {e}")),
@@ -461,20 +503,29 @@ impl App {
             return;
         };
         self.turn_on();
-        match kod_room::join(invite.clone(), self.hello(), self.on_event()) {
+        let way = Way::new(self.accounts(), &invite.server);
+        let (hello, on_event) = (self.hello(), self.on_event());
+        match kod_room::join(invite.clone(), hello, way.clone(), on_event) {
             Ok(connection) => {
                 // Until the owner says more.
                 let rights = Rights {
                     write: false,
                     agents: Access::Off,
                 };
-                self.enter(connection, invite, false, rights);
+                self.enter((connection, way), invite, false, rights);
             }
             Err(e) => self.notice = Some(format!("Could not join the room: {e}")),
         }
     }
 
-    fn enter(&mut self, connection: Connection, invite: Invite, owns: bool, rights: Rights) {
+    fn enter(
+        &mut self,
+        (connection, way): (Connection, Arc<Way>),
+        invite: Invite,
+        owns: bool,
+        rights: Rights,
+    ) {
+        self.online.typed = TextEdit::new("");
         self.online.pane.set_open(true);
         self.online.room = Some(Room {
             connection,
@@ -505,6 +556,9 @@ impl App {
             copying: None,
             pieces: false,
             loading: HashSet::new(),
+            way,
+            accounts: Vec::new(),
+            info: None,
         });
     }
 
@@ -516,7 +570,12 @@ impl App {
             return;
         };
         match event {
-            Event::Online => (room.online, room.why) = (true, String::new()),
+            Event::Online => {
+                (room.online, room.why) = (true, String::new());
+                if room.owns && room.way.address().is_some() {
+                    self.load_info();
+                }
+            }
             Event::Offline(why) => {
                 (room.online, room.why) = (false, why);
                 room.forget_asked();
@@ -586,6 +645,7 @@ impl App {
             }
             ToGuest::Rights(rights) => (room.writes, room.rights) = (rights.write, rights),
             ToGuest::Copies(on) => room.copies = on,
+            ToGuest::Accounts(accounts) => room.accounts = accounts,
             ToGuest::Pieces => room.pieces = true,
             ToGuest::Refused { file } => {
                 if let Some(id) = doc_of(room, file) {
@@ -1208,6 +1268,14 @@ impl App {
         self.agents_left_room();
         self.forget_remote(|_| true);
         if room.owns {
+            if room.way.address().is_some() {
+                // Such a room never opens again.
+                let (way, (done, forgotten)) = (room.way.clone(), channel());
+                std::thread::spawn(move || done.send(way.forget()));
+                if self.online.quitting {
+                    forgotten.recv_timeout(GOODBYE).ok();
+                }
+            }
             self.take_back(closed.left);
             self.helpers.keep_all();
         } else {
@@ -1565,8 +1633,154 @@ impl App {
     }
 
     fn remove_person(&mut self, who: u32) {
-        if let Some(room) = &self.online.room {
-            room.connection.remove(who);
+        let Some(room) = &self.online.room else {
+            return;
+        };
+        room.connection.remove(who);
+        let account = room.accounts.iter().find(|(own, _)| *own == who);
+        if let Some((_, account)) = account.filter(|_| room.way.address().is_some()) {
+            let id = account.id.clone();
+            self.ask_accounts(move |way| way.block(&id, true));
+        }
+    }
+
+    fn accounts(&self) -> Option<Accounts> {
+        self.config.dir().map(Accounts::new)
+    }
+
+    pub fn load_accounts(&mut self) {
+        let accounts = self.accounts();
+        self.online.signed_in = accounts.map(|own| own.signed_in()).unwrap_or_default();
+    }
+
+    /// Does something elsewhere, and then goes on here.
+    fn work<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce() -> T + Send + 'static,
+        go_on: impl FnOnce(&mut App, T, &mut Tx) + Send + 'static,
+    ) {
+        self.spawn(move || {
+            let result = work();
+            Message::Then(Box::new(move |app, tx| go_on(app, result, tx)))
+        });
+    }
+
+    /// Changes what the accounts know about the room, and shows that.
+    fn ask_accounts(&mut self, change: impl FnOnce(&Way) -> Result<(), String> + Send + 'static) {
+        let number = self.online.number;
+        let Some(way) = self.online.room.as_ref().map(|room| room.way.clone()) else {
+            return;
+        };
+        let work = move || {
+            let changed = change(&way);
+            (changed, way.info())
+        };
+        self.work(work, move |app, (changed, info), _| {
+            if number != app.online.number {
+                return;
+            }
+            let Some(room) = &mut app.online.room else {
+                return;
+            };
+            let info = changed.and(info);
+            match info {
+                Ok(info) => {
+                    // The server only learns this with a new ticket.
+                    let is_open = |info: &RoomInfo| info.access == Joining::Anyone;
+                    if room
+                        .info
+                        .as_ref()
+                        .is_some_and(|old| is_open(old) != is_open(&info))
+                    {
+                        room.connection.connect_again();
+                    }
+                    room.info = Some(info);
+                }
+                Err(e) => app.notice = Some(e),
+            }
+        });
+    }
+
+    pub fn set_joining(&mut self, access: Joining) {
+        self.ask_accounts(move |way| way.set_joining(access));
+    }
+
+    fn load_info(&mut self) {
+        self.ask_accounts(|_| Ok(()));
+    }
+
+    /// Lets the user whose name was typed into the room.
+    fn choose_typed(&mut self) {
+        let name = self.online.typed.text.trim().to_owned();
+        if !name.is_empty() {
+            self.online.typed = TextEdit::new("");
+            self.ask_accounts(move |way| way.choose(&name, true));
+        }
+    }
+
+    fn use_typed_password(&mut self) {
+        let password = self.online.typed.text.trim().to_owned();
+        let Some(room) = self.online.room.as_ref().filter(|_| !password.is_empty()) else {
+            return;
+        };
+        match room.way.set_password(&password) {
+            Ok(()) => room.connection.connect_again(),
+            Err(e) => self.notice = Some(e),
+        }
+        self.online.typed = TextEdit::new("");
+    }
+
+    /// Opens the browser to sign in. `again` forgets the account that is there.
+    fn sign_in(&mut self, address: String, again: bool) {
+        let Some(accounts) = self.accounts() else {
+            self.notice = Some("There is no folder to keep an account in".into());
+            return;
+        };
+        if std::mem::replace(&mut self.online.signing_in, true) {
+            return;
+        }
+        let own = accounts.clone();
+        let start = move || {
+            if again {
+                own.sign_out(&address)?;
+            }
+            SignIn::start(&address)
+        };
+        self.work(start, move |app, started, tx| {
+            let started = started.and_then(|sign_in| match tx.open_url(&sign_in.url) {
+                Ok(_) => Ok(sign_in),
+                Err(_) => Err("Could not open the browser".into()),
+            });
+            match started {
+                Ok(sign_in) => app.work(
+                    move || sign_in.finish(&accounts),
+                    |app, done, _| app.has_signed_in(done.map(drop)),
+                ),
+                Err(e) => app.has_signed_in(Err(e)),
+            }
+        });
+    }
+
+    pub fn has_signed_in(&mut self, done: Result<(), String>) {
+        self.online.signing_in = false;
+        self.load_accounts();
+        match done {
+            Ok(()) => {
+                if let Some(room) = self.online.room.as_ref().filter(|room| !room.online) {
+                    room.connection.connect_again();
+                }
+            }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+
+    fn sign_out(&mut self, address: String) {
+        if let Some(accounts) = self.accounts() {
+            let work = move || accounts.sign_out(&address);
+            self.work(work, |app, done, _| {
+                app.load_accounts();
+                app.notice = done.err();
+            });
         }
     }
 }
@@ -1760,6 +1974,8 @@ fn person_row(room: &Room, who: Who, k: &Kit) -> Option<El> {
         OWNER => "owner",
         _ => "",
     };
+    let account = room.accounts.iter().filter(|_| !is_agent);
+    let account = account.clone().find(|(own, _)| *own == who.0);
     let place = room.places.get(&who).map(|place| place.path.clone());
     let color = color_of(person).alpha(if is_agent { 0.5 } else { 1.0 });
     let small = |label: String| text(label).font(k.ty.small).truncate().min_w(0.0);
@@ -1768,6 +1984,12 @@ fn person_row(room: &Room, who: Who, k: &Kit) -> Option<El> {
         .gap(6.0)
         .center_y()
         .child(small(name).color(k.c.text_base))
+        .children(account.map(|(_, account)| {
+            // Everybody can choose any name, but not this one.
+            small(format!("@{}", account.name))
+                .color(k.c.text_muted)
+                .help("The account, as the server says")
+        }))
         .child(small(role.to_owned()).color(k.c.text_faint));
     let place = place.filter(|_| !is_me).map(|place| {
         let file = place.rsplit('/').next().unwrap_or_default().to_owned();
@@ -1807,6 +2029,162 @@ fn person_row(room: &Room, who: Who, k: &Kit) -> Option<El> {
             .on_press(move |app: &mut App, _: &mut Tx| app.go_to_person(who.clone())),
         false => line,
     })
+}
+
+/// What the user has to do before there can be a connection.
+fn need_part(app: &App, need: Need, k: &Kit) -> El {
+    let small = |label: String| text(label).font(k.ty.small).color(k.c.text_muted).wrap();
+    let part = col().key("room-need").w_full().px(12.0).py(8.0).gap(8.0);
+    let sign_in = |label: &str, address: String, again: bool| {
+        Button::new(if app.online.signing_in {
+            "Waiting for the Browser"
+        } else {
+            label
+        })
+        .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Small)
+        .disabled(app.online.signing_in)
+        .on_press(move |app: &mut App, _: &mut Tx| app.sign_in(address.clone(), again))
+        .build(k)
+        .key("sign-in")
+        .w_full()
+    };
+    match need {
+        Need::Password { wrong } => {
+            let note = match wrong {
+                true => "The password is wrong. Others can see it while you type it.",
+                false => {
+                    "To open a room on this server, you need its password. Others can see it while you type it."
+                }
+            };
+            part.child(small(note.into()))
+                .child(typed(app, "Password", App::use_typed_password, k))
+                .child(
+                    Button::new("Open Room")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|app: &mut App, _: &mut Tx| app.use_typed_password())
+                        .build(k)
+                        .key("use-password")
+                        .w_full(),
+                )
+        }
+        Need::SignIn(address) => part
+            .child(small(format!(
+                "You need an account at {address}. You sign in there with your browser."
+            )))
+            .child(sign_in("Sign In", address, false)),
+        Need::OtherAccount(address) => part
+            .child(small(format!(
+                "Your account at {address} may not come in. The owner can change that."
+            )))
+            .child(sign_in("Use Another Account", address, true)),
+    }
+}
+
+fn typed(app: &App, label: &'static str, enter: fn(&mut App), k: &Kit) -> El {
+    TextInput::new(&app.online.typed)
+        .label(label)
+        .placeholder(label)
+        .width(None)
+        .on_edit(|app: &mut App| &mut app.online.typed)
+        .on_submit(move |app: &mut App, _| enter(app))
+        .build(k)
+        .key("room-typed")
+}
+
+/// Who may join, for the owner of a room on a server with accounts.
+fn joining_part(app: &App, info: &RoomInfo, k: &Kit) -> El {
+    let small = |label: String| text(label).font(k.ty.small).color(k.c.text_faint).wrap();
+    let choices = [Joining::Anyone, Joining::Accounts, Joining::Chosen];
+    let at = choices.iter().position(|choice| *choice == info.access);
+    let control = SegmentedControl::new(&["All", "Users", "List"], at);
+    let control = match at {
+        Some(at) => control.segment_active_fill(at, k.c.layer_04),
+        None => control,
+    };
+    let control = control
+        .label("Who can join")
+        .fit()
+        .flat()
+        .on_pick(move |app: &mut App, index, _| {
+            app.set_joining(choices[index]);
+        })
+        .build(k)
+        .key("room-joining");
+    let row_of = |name: &str,
+                  help: &str,
+                  key: String,
+                  undo: fn(&Way, &str) -> Result<(), String>,
+                  id: String| {
+        row()
+            .key(key.clone())
+            .w_full()
+            .center_y()
+            .child(
+                text(name.to_owned())
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                IconButton::new(k.glyph.close)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help(help)
+                    .on_press(move |app: &mut App| {
+                        let id = id.clone();
+                        app.ask_accounts(move |way| undo(way, &id));
+                    })
+                    .build(k)
+                    .key(format!("{key}-undo")),
+            )
+    };
+    let mut part = col()
+        .key("room-accounts")
+        .w_full()
+        .gap(6.0)
+        .child(small("Who can join".into()))
+        .child(control)
+        .child(small(
+            match info.access {
+                Joining::Anyone => "Everybody with the link",
+                Joining::Accounts => "With the link and an account",
+                Joining::Chosen => "With the link, if you let them in here",
+            }
+            .into(),
+        ));
+    if info.access == Joining::Chosen {
+        for user in &info.people {
+            let (name, key) = (&user.username, format!("chosen-{}", user.id));
+            let undo = |way: &Way, name: &str| way.choose(name, false);
+            part = part.child(row_of(
+                name,
+                "Don't let in any more",
+                key,
+                undo,
+                name.clone(),
+            ));
+        }
+        part = part.child(typed(app, "Username to let in", App::choose_typed, k));
+    }
+    if !info.blocked.is_empty() {
+        part = part.child(small("Kept out".into()));
+        for user in &info.blocked {
+            let (name, key) = (&user.username, format!("blocked-{}", user.id));
+            let undo = |way: &Way, id: &str| way.block(id, false);
+            part = part.child(row_of(
+                name,
+                "Let in again, with the new link",
+                key,
+                undo,
+                user.id.clone(),
+            ));
+        }
+    }
+    part
 }
 
 /// Who is in the room, and what they may do.
@@ -1857,7 +2235,25 @@ pub fn panel(app: &App, k: &Kit) -> El {
             .gap(8.0)
             .child(small(about.into()))
             .child(button(Command::CreateRoom, "Create Room"))
-            .child(button(Command::JoinRoom, "Join Room"));
+            .child(button(Command::JoinRoom, "Join Room"))
+            .children(app.online.signed_in.iter().map(|(address, name)| {
+                let own = address.clone();
+                col()
+                    .key(format!("account-{address}"))
+                    .w_full()
+                    .pt(8.0)
+                    .gap(6.0)
+                    .child(small(format!("You are {name} at {address}")))
+                    .child(
+                        Button::new("Sign Out")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |app: &mut App, _: &mut Tx| app.sign_out(own.clone()))
+                            .build(k)
+                            .key("sign-out")
+                            .w_full(),
+                    )
+            }));
         return page.child(body).child(edge);
     };
     let mut state = col()
@@ -1927,6 +2323,7 @@ pub fn panel(app: &App, k: &Kit) -> El {
             .build(k)
             .key("room-copies");
         foot = foot
+            .children(room.info.as_ref().map(|info| joining_part(app, info, k)))
             .child(guests)
             .child(copy)
             .child(small("Agents of guests".into()))
@@ -1959,7 +2356,9 @@ pub fn panel(app: &App, k: &Kit) -> El {
                 .then(|| button(Command::SaveCopy, "Save a Copy")),
         )
         .child(button(Command::LeaveRoom, leave));
+    let need = room.way.need().filter(|_| !room.online);
     page.child(state)
+        .children(need.map(|need| need_part(app, need, k)))
         .child(
             col()
                 .key("people-area")

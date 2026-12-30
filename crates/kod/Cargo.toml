@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 axum = { workspace = true }
+base64 = { workspace = true }
 emojis = { workspace = true }
 getrandom = { workspace = true }
 hayro = { workspace = true }
@@ -45,6 +46,7 @@ filedescriptor = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+ed25519-dalek = { workspace = true }
 kod-server = { workspace = true }
 rune-highlights = { workspace = true }
 

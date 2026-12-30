@@ -2,6 +2,7 @@
 // Without this, Windows opens a console next to the editor.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod accounts;
 mod agents;
 mod app;
 mod background;
@@ -67,6 +68,7 @@ A code editor
 Usage: kod [--foreground] [PATH]...
        kod join INVITATION
        kod host [OPTIONS] [FOLDER]
+       kod login [SERVER]
        kod mcp [FOLDER]
 
 PATH is a folder or a file to open. A file that doesn't exist is created when you save it.
@@ -77,6 +79,9 @@ kod join opens a window that goes into a room of somebody else. INVITATION is th
 quotes, as it has a # in it.
 
 kod host keeps a room for FOLDER, or the current folder, open without a window. See kod host --help.
+
+kod login signs in at a server for rooms without a window, or keeps its password. SERVER is the one in
+the settings if you leave it out.
 
 kod mcp is for AI agents. It connects them to the window that has FOLDER open, or the current folder.
 
@@ -93,6 +98,12 @@ fn main() {
         Some("mcp") => serve_agent(),
         Some("host") => {
             if let Err(e) = host::run(env::args().skip(2), config_dir()) {
+                eprintln!("kod: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("login") => {
+            if let Err(e) = login(env::args().nth(2)) {
                 eprintln!("kod: {e}");
                 std::process::exit(1);
             }
@@ -129,6 +140,12 @@ fn main() {
             build(app).run();
         }
     }
+}
+
+fn login(server: Option<String>) -> Result<(), String> {
+    let config = config_dir().ok_or("there is no folder for settings")?;
+    let settings = settings::read(&config)?;
+    accounts::login(&config, &server.unwrap_or(settings.online_server))
 }
 
 /// Connects an agent, which talks to this process, to a window.

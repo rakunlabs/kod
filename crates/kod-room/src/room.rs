@@ -1,7 +1,8 @@
 //! Runs a room, or takes part in one, on a thread of its own.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use kod_lang::Registry;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Builder;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
@@ -17,8 +19,8 @@ use crate::asks::{Asks, Done};
 use crate::crypt::{self, Channel, Handshake, Keys};
 use crate::files::{self, Files, Left, Verdict};
 use crate::invite::{self, Invite};
-use crate::message::{self, OWNER, Person, Rights, ToGuest, ToHost};
-use crate::net::{self, Net};
+use crate::message::{self, Account, OWNER, Person, Rights, ToGuest, ToHost};
+use crate::net::{self, Access, Net};
 use crate::servers::{Question, Servers};
 use crate::tools::{self, Tools};
 
@@ -64,6 +66,7 @@ enum Order {
 /// A place in a room. Dropping it leaves the room.
 pub struct Connection {
     orders: UnboundedSender<Order>,
+    again: Arc<Notify>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -75,6 +78,12 @@ impl Connection {
     /// Only does something for the owner. [`Event::Invite`] comes if the person was still there.
     pub fn remove(&self, who: u32) {
         self.orders.send(Order::Remove(who)).ok();
+    }
+
+    /// Connects to the server at once. If there is a connection, it is a new one after that, for which
+    /// the server looks again at who may come in.
+    pub fn connect_again(&self) {
+        self.again.notify_one();
     }
 
     /// Ends the room or leaves it. [`Event::Closed`] comes when that is done.
@@ -95,13 +104,15 @@ impl Drop for Connection {
 
 fn start<F: Future<Output = Closed>>(
     on_event: impl Fn(Event) + Clone + Send + 'static,
-    run: impl FnOnce(UnboundedReceiver<Order>) -> F + Send + 'static,
+    run: impl FnOnce(UnboundedReceiver<Order>, Arc<Notify>) -> F + Send + 'static,
 ) -> Result<Connection, String> {
+    let again = Arc::new(Notify::new());
+    let own = Arc::clone(&again);
     let (orders, taken) = unbounded_channel();
     let runtime = Builder::new_current_thread().enable_all().build();
     let runtime = runtime.map_err(|e| e.to_string())?;
     let work = move || {
-        let closed = runtime.block_on(run(taken));
+        let closed = runtime.block_on(run(taken, own));
         // A search may still run.
         runtime.shutdown_background();
         on_event(Event::Closed(closed));
@@ -109,6 +120,7 @@ fn start<F: Future<Output = Closed>>(
     let thread = thread::Builder::new().name("kod-room".into()).spawn(work);
     Ok(Connection {
         orders,
+        again,
         thread: Some(thread.map_err(|e| e.to_string())?),
     })
 }
@@ -154,6 +166,7 @@ struct Host<F> {
     keys: Keys,
     invite: Invite,
     guests: HashMap<u32, Guest>,
+    accounts: BTreeMap<u32, Account>,
     net: Option<UnboundedSender<Vec<u8>>>,
     on_event: F,
 }
@@ -164,10 +177,11 @@ pub fn host(
     rights: Rights,
     server: &str,
     languages: Registry,
+    access: Arc<dyn Access>,
     on_event: impl Fn(Event) + Clone + Send + 'static,
 ) -> Result<(Connection, Invite), String> {
-    let identity = Identity::new()?;
-    open(root, rights, server, languages, (identity, false), on_event)
+    let identity = (Identity::new()?, false);
+    open(root, rights, server, languages, identity, access, on_event)
 }
 
 /// Runs a room without a window of the owner. It saves by itself, and guests wait for it to come back
@@ -178,9 +192,11 @@ pub fn host_alone(
     server: &str,
     languages: Registry,
     identity: Identity,
+    access: Arc<dyn Access>,
     on_event: impl Fn(Event) + Clone + Send + 'static,
 ) -> Result<(Connection, Invite), String> {
-    open(root, rights, server, languages, (identity, true), on_event)
+    let identity = (identity, true);
+    open(root, rights, server, languages, identity, access, on_event)
 }
 
 fn open(
@@ -189,6 +205,7 @@ fn open(
     server: &str,
     languages: Registry,
     (identity, alone): (Identity, bool),
+    access: Arc<dyn Access>,
     on_event: impl Fn(Event) + Clone + Send + 'static,
 ) -> Result<(Connection, Invite), String> {
     let Identity {
@@ -204,10 +221,16 @@ fn open(
     };
     let first = invite.clone();
     let tell = on_event.clone();
-    let run = move |orders| async move {
+    let run = move |orders, again| async move {
         let (sender, net) = channel(WAITING);
         let token = URL_SAFE_NO_PAD.encode(token);
-        let link = tokio::spawn(net::keep(invite.socket(true), Some(token), sender));
+        let link = tokio::spawn(net::keep(
+            invite.clone(),
+            Some(token),
+            access,
+            again,
+            sender,
+        ));
         let (events, happened) = unbounded_channel();
         let (done, finished) = unbounded_channel();
         let (ran, programs) = unbounded_channel();
@@ -219,6 +242,7 @@ fn open(
             keys,
             invite,
             guests: HashMap::new(),
+            accounts: BTreeMap::new(),
             net: None,
             on_event: tell,
         };
@@ -313,6 +337,7 @@ impl<F: Fn(Event)> Host<F> {
             if let Some((OWNER, ToHost::Refresh)) = &from {
                 self.asks.look_again(true);
             }
+            let greets = matches!(&from, Some((_, ToHost::Hello { .. })));
             if let Some((who, message)) = from {
                 match self.files.handle(who, message) {
                     Verdict::Fine => {}
@@ -321,6 +346,9 @@ impl<F: Fn(Event)> Host<F> {
                         return "A change could not be read, so the room was closed".into();
                     }
                 }
+            }
+            if greets && !self.accounts.is_empty() {
+                self.tell_accounts();
             }
             if let Some(search) = self.files.search.take() {
                 let found = found.clone();
@@ -425,6 +453,10 @@ impl<F: Fn(Event)> Host<F> {
             // The server must not be able to speak for the owner.
             JOINED if who != OWNER => {
                 self.guests.insert(who, Guest::New);
+                if let Ok(Account { id, name }) = serde_json::from_slice(frame) {
+                    let (id, name) = (files::clean(&id), files::clean(&name));
+                    self.accounts.insert(who, Account { id, name });
+                }
             }
             LEFT => {
                 self.guests.remove(&who);
@@ -452,7 +484,21 @@ impl<F: Fn(Event)> Host<F> {
         None
     }
 
+    /// Tells everybody in the room who has an account.
+    fn tell_accounts(&mut self) {
+        let is_here = |who: &u32| self.files.is_here(*who);
+        let known = self.accounts.iter().filter(|(who, _)| is_here(who));
+        let known: Vec<_> = known
+            .map(|(who, account)| (*who, account.clone()))
+            .collect();
+        // Also without a window, as the owner may have to keep an account out.
+        for who in self.files.guests().chain([OWNER]).collect::<Vec<_>>() {
+            self.files.out.push((who, ToGuest::Accounts(known.clone())));
+        }
+    }
+
     fn leave(&mut self, who: u32) {
+        self.accounts.remove(&who);
         self.files.leave(who);
         self.servers.forget(who);
         self.asks.forget(who);
@@ -544,12 +590,13 @@ impl<F: Fn(Event)> Host<F> {
 pub fn join(
     invite: Invite,
     hello: ToHost,
+    access: Arc<dyn Access>,
     on_event: impl Fn(Event) + Clone + Send + 'static,
 ) -> Result<Connection, String> {
     let tell = on_event.clone();
-    let run = move |orders| async move {
+    let run = move |orders, again| async move {
         let (sender, net) = channel(WAITING);
-        let link = tokio::spawn(net::keep(invite.socket(false), None, sender));
+        let link = tokio::spawn(net::keep(invite.clone(), None, access, again, sender));
         let reason = visit(invite, &hello, orders, net, tell).await;
         timeout(GOODBYE, link).await.ok();
         Closed {
@@ -660,6 +707,7 @@ mod tests {
 
     use super::*;
     use crate::message::{Access, Known};
+    use crate::net::NoAccess;
 
     fn start_server() -> String {
         let (sender, at) = mpsc::channel();
@@ -713,6 +761,7 @@ mod tests {
             rights,
             &server,
             Registry::builtin(),
+            Arc::new(NoAccess),
             tell,
         )
         .unwrap();
@@ -722,7 +771,10 @@ mod tests {
         let enter = |invite: &Invite, name: &str| {
             let (sender, events) = mpsc::channel();
             let tell = move |event| drop(sender.send(event));
-            (join(invite.clone(), hello(name), tell).unwrap(), events)
+            (
+                join(invite.clone(), hello(name), Arc::new(NoAccess), tell).unwrap(),
+                events,
+            )
         };
         let (bob, bob_events) = enter(&invite, "Bob");
         assert_eq!(people(&bob_events, 2), ["Ada", "Bob"]);
@@ -777,7 +829,15 @@ mod tests {
             let tell = move |event| drop(sender.send(event));
             let languages = Registry::builtin();
             let identity = identity.clone();
-            let made = host_alone(root.clone(), rights, &server, languages, identity, tell);
+            let made = host_alone(
+                root.clone(),
+                rights,
+                &server,
+                languages,
+                identity,
+                Arc::new(NoAccess),
+                tell,
+            );
             let (room, invite) = made.unwrap();
             until(&events, |event| {
                 matches!(event, Event::Online).then_some(())
@@ -791,7 +851,10 @@ mod tests {
                 name: name.into(),
                 color: 0,
             };
-            (join(invite.clone(), hello, tell).unwrap(), events)
+            (
+                join(invite.clone(), hello, Arc::new(NoAccess), tell).unwrap(),
+                events,
+            )
         };
         let id_of = |events: &Receiver<Event>, wanted: &str| {
             until(events, |event| match event {

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use kod_core::command::Command;
 use kod_core::layout::Side;
-use rune::{El, PointerPress, Span, Tx};
+use rune::{El, PointerPress, Tx};
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem};
 
 use crate::app::{App, DocId, Place, Prompt};
@@ -280,13 +280,6 @@ impl App {
             self.save(id, tx);
         }
     }
-}
-
-/// Shows that a tab is temporary.
-pub fn slant(of: &mut El, name: &str) {
-    let span = Span::new(0, name.len()).italic();
-    *of = std::mem::replace(of, rune::el()).spans(vec![span]);
-    of.children.iter_mut().for_each(|child| slant(child, name));
 }
 
 pub fn context_menu(app: &App, k: &Kit, layer: &mut Vec<El>) {

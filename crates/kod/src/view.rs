@@ -401,8 +401,8 @@ fn tab_bar(app: &App, pane: usize, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El
     let (line, unsaved) = (k.c.border_base, k.c.danger.fg);
     let items = app.tabs_in(pane).map(|doc| {
         let (id, dirty) = (doc.id, doc.dirty);
-        let slanted = doc.temporary.then(|| doc.name());
         let item = TabItem::new(doc.id.to_string(), doc.name())
+            .italic(doc.temporary)
             .icon(if doc.is_settings() {
                 &settings::ICON
             } else if matches!(doc.viewer, Some(Viewer::Graph | Viewer::Rebase)) {
@@ -421,10 +421,7 @@ fn tab_bar(app: &App, pane: usize, cx: &mut Cx<App>, k: &Kit, layer: &mut Vec<El
                 pane == app.panes.active
                     && app.context.is_some_and(|menu| menu.on == Target::Tab(id)),
             )
-            .decorate(move |mut tab, _| {
-                if let Some(name) = &slanted {
-                    tabs::slant(&mut tab, name);
-                }
+            .decorate(move |tab, _| {
                 let edge = el().pin(None, Some(0.0), Some(0.0), Some(0.0));
                 let tab = tab.child(edge.w(1.0).fill(line).key("edge"));
                 if !dirty {

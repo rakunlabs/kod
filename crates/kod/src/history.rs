@@ -68,6 +68,8 @@ struct Diff {
     history: Option<Arc<[Commit]>>,
     /// There may be new commits, so the next answer has to have the history too.
     outdated: bool,
+    /// What was asked for, until the answer comes.
+    wanted: Option<Start>,
     /// Compares a commit with the file as it is now, not with the version before.
     with_current: bool,
     state: DiffState,
@@ -263,6 +265,7 @@ impl App {
             at: At::Unstaged,
             history: None,
             outdated: false,
+            wanted: None,
             with_current: false,
             state: DiffState::new(Vec::new()),
             texts: Default::default(),
@@ -281,6 +284,7 @@ impl App {
             return;
         };
         diff.asked += 1;
+        diff.wanted = Some(start.clone());
         let (asked, path, known) = (diff.asked, diff.path.clone(), diff.history.clone());
         let known = known.filter(|_| !diff.outdated);
         let with_current = diff.with_current;
@@ -337,6 +341,7 @@ impl App {
             diff.texts = found.texts;
         }
         diff.at = found.at;
+        diff.wanted = None;
         diff.note = found.note;
         let which = match found.at {
             At::Unstaged => "changes".to_owned(),
@@ -359,6 +364,10 @@ impl App {
     pub fn reload_diffs(&mut self, moved: bool) {
         let open = self.diffs.open.iter_mut();
         let stale = open.filter_map(|(id, diff)| {
+            if let Some(wanted) = diff.wanted.clone().filter(|_| diff.history.is_some()) {
+                diff.outdated |= moved;
+                return Some((*id, wanted));
+            }
             // There may be new commits, and what is shown can be in another place then.
             let start = match (diff.at, &diff.history) {
                 (At::Unstaged, _) => Start::Unstaged,

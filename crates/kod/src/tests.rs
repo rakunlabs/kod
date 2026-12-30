@@ -5824,7 +5824,7 @@ fn a_server_can_want_a_password() {
     });
     settle(&mut owner);
     for (password, wrong) in [("wrong", true), ("open sesame now", false)] {
-        click(&mut owner, "room-typed");
+        click(&mut owner, "room-password");
         type_text(&mut owner, password);
         click(&mut owner, "use-password");
         match wrong {
@@ -5835,7 +5835,7 @@ fn a_server_can_want_a_password() {
         }
         settle(&mut owner);
     }
-    assert!(owner.find("room-typed").is_none());
+    assert!(owner.find("room-password").is_none());
     // Guests only need the link.
     let (_guest_dir, mut guest) = window_for(open(&[]), &server, "Bob");
     let link = owner.state.invitation().unwrap();

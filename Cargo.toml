@@ -20,10 +20,10 @@ kod-rpc = { path = "crates/kod-rpc" }
 kod-server = { path = "crates/kod-server" }
 
 # Rune is pre-release: every Rune line must share the same `rev`.
-rune = { features = ["native-file-dialog", "svg-text"], git = "https://github.com/anomalyco/rune", rev = "e1186ab4c17cd2683664c19b2ee3115afd02dc18" }
-rune-kit = { features = ["markdown", "math", "mermaid"], git = "https://github.com/anomalyco/rune", rev = "e1186ab4c17cd2683664c19b2ee3115afd02dc18" }
-rune-update = { default-features = false, features = ["win-resources"], git = "https://github.com/anomalyco/rune", rev = "e1186ab4c17cd2683664c19b2ee3115afd02dc18" }
-rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "e1186ab4c17cd2683664c19b2ee3115afd02dc18" }
+rune = { features = ["native-file-dialog", "svg-text"], git = "https://github.com/anomalyco/rune", rev = "1e8b886a0770d29dbcf9d014a9925afad739d33f" }
+rune-kit = { features = ["markdown", "math", "mermaid"], git = "https://github.com/anomalyco/rune", rev = "1e8b886a0770d29dbcf9d014a9925afad739d33f" }
+rune-update = { default-features = false, features = ["win-resources"], git = "https://github.com/anomalyco/rune", rev = "1e8b886a0770d29dbcf9d014a9925afad739d33f" }
+rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "1e8b886a0770d29dbcf9d014a9925afad739d33f" }
 
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.23"

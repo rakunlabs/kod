@@ -72,8 +72,9 @@ pub struct Online {
     quitting: bool,
     /// The person whose name the pointer is on, and the view.
     hovered: Option<(DocId, Who)>,
-    /// What is typed at the right side: a password, or whom to let in.
+    /// Whom to let in, as it is typed.
     typed: TextEdit,
+    password: TextEdit,
     /// The addresses with an account, and the names there.
     signed_in: Vec<(String, String)>,
     /// The browser is open to sign in.
@@ -230,6 +231,7 @@ impl Default for Online {
             quitting: false,
             hovered: None,
             typed: TextEdit::new(""),
+            password: TextEdit::new("").secure(),
             signed_in: Vec::new(),
             signing_in: false,
         }
@@ -526,6 +528,7 @@ impl App {
         rights: Rights,
     ) {
         self.online.typed = TextEdit::new("");
+        self.online.password = TextEdit::new("").secure();
         self.online.pane.set_open(true);
         self.online.room = Some(Room {
             connection,
@@ -1719,7 +1722,7 @@ impl App {
     }
 
     fn use_typed_password(&mut self) {
-        let password = self.online.typed.text.trim().to_owned();
+        let password = self.online.password.text.trim().to_owned();
         let Some(room) = self.online.room.as_ref().filter(|_| !password.is_empty()) else {
             return;
         };
@@ -1727,7 +1730,7 @@ impl App {
             Ok(()) => room.connection.connect_again(),
             Err(e) => self.notice = Some(e),
         }
-        self.online.typed = TextEdit::new("");
+        self.online.password = TextEdit::new("").secure();
     }
 
     /// Opens the browser to sign in. `again` forgets the account that is there.
@@ -2052,13 +2055,20 @@ fn need_part(app: &App, need: Need, k: &Kit) -> El {
     match need {
         Need::Password { wrong } => {
             let note = match wrong {
-                true => "The password is wrong. Others can see it while you type it.",
-                false => {
-                    "To open a room on this server, you need its password. Others can see it while you type it."
-                }
+                true => "The password is wrong.",
+                false => "To open a room on this server, you need its password.",
             };
             part.child(small(note.into()))
-                .child(typed(app, "Password", App::use_typed_password, k))
+                .child(
+                    TextInput::new(&app.online.password)
+                        .label("Password")
+                        .placeholder("Password")
+                        .width(None)
+                        .on_edit(|app: &mut App| &mut app.online.password)
+                        .on_submit(|app: &mut App, _| app.use_typed_password())
+                        .build(k)
+                        .key("room-password"),
+                )
                 .child(
                     Button::new("Open Room")
                         .variant(ButtonVariant::Contrast)

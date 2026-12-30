@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use kod_lang::Registry;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Builder;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
@@ -17,6 +18,7 @@ use crate::files::{self, Files, Left, Verdict};
 use crate::invite::{self, Invite};
 use crate::message::{OWNER, Person, Rights, ToGuest, ToHost};
 use crate::net::{self, Net};
+use crate::servers::{Question, Servers};
 
 /// What the server says about a message for the owner, see `kod-server`.
 const JOINED: u8 = 0;
@@ -139,6 +141,7 @@ impl Identity {
 
 struct Host<F> {
     files: Files,
+    servers: Servers,
     keys: Keys,
     invite: Invite,
     guests: HashMap<u32, Guest>,
@@ -151,9 +154,11 @@ pub fn host(
     root: PathBuf,
     rights: Rights,
     server: &str,
+    languages: Registry,
     on_event: impl Fn(Event) + Clone + Send + 'static,
 ) -> Result<(Connection, Invite), String> {
-    open(root, rights, server, Identity::new()?, false, on_event)
+    let identity = Identity::new()?;
+    open(root, rights, server, languages, (identity, false), on_event)
 }
 
 /// Runs a room without a window of the owner. It saves by itself, and guests wait for it to come back
@@ -162,18 +167,19 @@ pub fn host_alone(
     root: PathBuf,
     rights: Rights,
     server: &str,
+    languages: Registry,
     identity: Identity,
     on_event: impl Fn(Event) + Clone + Send + 'static,
 ) -> Result<(Connection, Invite), String> {
-    open(root, rights, server, identity, true, on_event)
+    open(root, rights, server, languages, (identity, true), on_event)
 }
 
 fn open(
     root: PathBuf,
     rights: Rights,
     server: &str,
-    identity: Identity,
-    alone: bool,
+    languages: Registry,
+    (identity, alone): (Identity, bool),
     on_event: impl Fn(Event) + Clone + Send + 'static,
 ) -> Result<(Connection, Invite), String> {
     let Identity {
@@ -193,7 +199,9 @@ fn open(
         let (sender, net) = channel(WAITING);
         let token = URL_SAFE_NO_PAD.encode(token);
         let link = tokio::spawn(net::keep(invite.socket(true), Some(token), sender));
+        let (events, happened) = unbounded_channel();
         let mut host = Host {
+            servers: Servers::new(root.clone(), languages, events),
             files: Files::new(root, rights, alone),
             keys,
             invite,
@@ -201,7 +209,7 @@ fn open(
             net: None,
             on_event: tell,
         };
-        let reason = host.run(orders, net).await;
+        let reason = host.run(orders, net, happened).await;
         host.files.finish();
         host.flush();
         if !alone {
@@ -242,6 +250,7 @@ impl<F: Fn(Event)> Host<F> {
         &mut self,
         mut orders: UnboundedReceiver<Order>,
         mut net: Receiver<Net>,
+        mut happened: UnboundedReceiver<(u32, kod_lsp::Event)>,
     ) -> String {
         let (found, mut results) = unbounded_channel();
         let (listed, mut listings) = unbounded_channel();
@@ -268,11 +277,16 @@ impl<F: Fn(Event)> Host<F> {
                     self.files.listed(new);
                     None
                 }
+                Some((server, event)) = happened.recv() => {
+                    self.servers.happened(&self.files, server, event);
+                    None
+                }
                 Some((who, message)) = results.recv() => {
                     self.files.out.push((who, message));
                     None
                 }
             };
+            let from = from.and_then(|(who, message)| self.for_servers(who, message));
             if let Some((who, message)) = from {
                 match self.files.handle(who, message) {
                     Verdict::Fine => {}
@@ -291,8 +305,49 @@ impl<F: Fn(Event)> Host<F> {
                 let (root, listed) = (self.files.root(), listed.clone());
                 tokio::task::spawn_blocking(move || listed.send(files::list(&root)));
             }
+            let saved = std::mem::take(&mut self.files.saved);
+            self.servers.tell_saved(&self.files, &saved);
+            self.servers.sync(&self.files);
             self.flush();
         }
+    }
+
+    /// Handles what is about language servers. Returns the message if it is not.
+    fn for_servers(&mut self, who: u32, message: ToHost) -> Option<(u32, ToHost)> {
+        let is_here = self.files.is_here(who);
+        match message {
+            ToHost::Programs(on) if who == OWNER => self.servers.on = on,
+            ToHost::Ask {
+                server,
+                id,
+                file,
+                method,
+                params,
+                text,
+            } if is_here => {
+                let question = Question {
+                    server,
+                    id,
+                    file,
+                    method,
+                    params,
+                    text,
+                };
+                self.servers.ask(&self.files, who, question);
+            }
+            ToHost::Cancel { server, id } => self.servers.cancel(who, server, id),
+            ToHost::Change { encoding, files } if is_here => {
+                let changed = match self.files.can_write(who) {
+                    true => self.servers.change(&mut self.files, who, encoding, files),
+                    false => Err("Guests can only read here".into()),
+                };
+                if let Err(e) = changed {
+                    self.files.out.push((who, ToGuest::NotChanged(e)));
+                }
+            }
+            other => return Some((who, other)),
+        }
+        None
     }
 
     /// Returns a message of a guest.
@@ -306,7 +361,7 @@ impl<F: Fn(Event)> Host<F> {
             Net::Down(why) => {
                 self.net = None;
                 for who in std::mem::take(&mut self.guests).into_keys() {
-                    self.files.leave(who);
+                    self.leave(who);
                 }
                 (self.on_event)(Event::Offline(why));
                 return None;
@@ -323,7 +378,7 @@ impl<F: Fn(Event)> Host<F> {
             }
             LEFT => {
                 self.guests.remove(&who);
-                self.files.leave(who);
+                self.leave(who);
             }
             MESSAGE => match self.guests.get_mut(&who) {
                 Some(Guest::New) => match crypt::accept(&self.keys, &self.invite, frame) {
@@ -347,6 +402,11 @@ impl<F: Fn(Event)> Host<F> {
         None
     }
 
+    fn leave(&mut self, who: u32) {
+        self.files.leave(who);
+        self.servers.forget(who);
+    }
+
     fn send_as(&self, kind: u8, who: u32, frame: &[u8]) {
         if let Some(net) = &self.net {
             let mut out = Vec::with_capacity(HEAD + frame.len());
@@ -363,7 +423,7 @@ impl<F: Fn(Event)> Host<F> {
 
     fn drop_guest(&mut self, who: u32) {
         self.guests.remove(&who);
-        self.files.leave(who);
+        self.leave(who);
         self.send_as(LEFT, who, &[]);
     }
 
@@ -371,7 +431,10 @@ impl<F: Fn(Event)> Host<F> {
         if let Some(people) = self.files.people_changed() {
             (self.on_event)(Event::People(people));
         }
-        for (who, message) in std::mem::take(&mut self.files.out) {
+        let mut out = std::mem::take(&mut self.servers.first);
+        out.append(&mut self.files.out);
+        out.append(&mut self.servers.out);
+        for (who, message) in out {
             if who == OWNER {
                 (self.on_event)(Event::Message(message));
                 continue;
@@ -592,7 +655,14 @@ mod tests {
         };
         let (sender, owner_events) = mpsc::channel();
         let tell = move |event| drop(sender.send(event));
-        let (owner, invite) = host(dir.path().into(), rights, &server, tell).unwrap();
+        let (owner, invite) = host(
+            dir.path().into(),
+            rights,
+            &server,
+            Registry::builtin(),
+            tell,
+        )
+        .unwrap();
         owner.send(hello("Ada"));
         until(&owner_events, |e| matches!(e, Event::Online).then_some(()));
 

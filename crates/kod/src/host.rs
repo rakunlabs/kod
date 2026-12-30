@@ -8,7 +8,9 @@ use std::sync::mpsc::channel;
 use std::thread;
 
 use kod_core::session::{create_private, write_private};
-use kod_room::{Access, Event, Identity, Rights, host_alone, wait_for_end};
+use kod_lang::Registry;
+use kod_room::{Access, Event, Identity, Rights, ToHost, host_alone, wait_for_end};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::settings;
@@ -25,6 +27,8 @@ Options:
       --read-only       Guests can only read
       --agents ACCESS   What AI agents of guests may do: write, read or off
       --server ADDRESS  The server to use, in place of the one in the settings
+      --trust           Trust the folder, as in the window. Language servers only run then, as
+                        they can run code from it
       --new-link        Make a new room, so that nobody can come in with the old link
   -h, --help            Show this help";
 
@@ -36,6 +40,7 @@ struct Options {
     agents: Option<Access>,
     server: Option<String>,
     new_link: bool,
+    trust: bool,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -45,6 +50,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         match arg.as_str() {
             "-h" | "--help" => options.help = true,
             "--read-only" => options.read_only = true,
+            "--trust" => options.trust = true,
             "--new-link" => options.new_link = true,
             "--server" => options.server = Some(value()?),
             "--agents" => {
@@ -100,6 +106,15 @@ fn identity(dir: &Path, root: &Path, new: bool) -> Result<(Identity, File), Stri
     Ok((made, lock))
 }
 
+/// Whether the user has trusted the folder in a window.
+fn is_trusted(config: &Path, root: &Path) -> bool {
+    let state = fs::read(config.join("state.json")).unwrap_or_default();
+    let state: Value = serde_json::from_slice(&state).unwrap_or_default();
+    let folders = state["trusted"].as_array().into_iter().flatten();
+    let mut folders = folders.filter_map(Value::as_str);
+    folders.any(|folder| root.starts_with(folder))
+}
+
 pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Result<(), String> {
     let options = parse(args)?;
     if options.help {
@@ -120,11 +135,20 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
     let server = options.server.unwrap_or(settings.online_server);
     let (identity, _lock) = identity(&config.join("rooms"), &root, options.new_link)?;
 
+    let mut languages = Registry::builtin();
+    for e in languages.load_dir(&config.join("languages")) {
+        eprintln!("kod: could not load a language pack: {e}");
+    }
     let (sender, events) = channel();
     let tell = move |event| drop(sender.send(event));
-    let (room, invite) = host_alone(root.clone(), rights, &server, identity, tell)?;
+    let (room, invite) = host_alone(root.clone(), rights, &server, languages, identity, tell)?;
+    let trusted = options.trust || is_trusted(&config, &root);
+    room.send(ToHost::Programs(trusted && settings.room_servers));
     println!("The room of {} is at:\n\n{invite}\n", root.display());
     println!("Whoever has the link can come in. Ctrl+C ends it.");
+    if !trusted {
+        println!("Language servers are off, as the folder is not trusted. --trust turns them on.");
+    }
     let watch = thread::spawn(move || {
         let mut here = BTreeSet::new();
         let mut last = String::new();

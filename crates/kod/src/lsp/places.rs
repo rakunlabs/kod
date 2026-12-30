@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use kod_core::command::Command;
-use kod_core::file;
 use kod_lsp::{Capabilities, Encoding, Location, Position};
 use rune::{Cursor, Mods, Tx};
 use serde_json::{Value, json};
@@ -250,25 +249,19 @@ impl App {
             named.then(|| (path.to_owned(), Arc::from(doc.edit.text.as_str())))
         });
         let open: Vec<(PathBuf, Arc<str>)> = open.collect();
-        self.spawn(move || {
-            let mut current: Option<(PathBuf, Arc<str>)> = None;
+        let mut closed: Vec<_> = places.iter().map(|place| place.path.clone()).collect();
+        closed.dedup();
+        closed.retain(|path| !open.iter().any(|(own, _)| paths.same(own, path)));
+        let deliver = self.deliver();
+        self.read_closed(closed, move |closed| {
             let mut found = Vec::new();
             for place in places {
-                let text = match &current {
-                    Some((path, text)) if *path == place.path => Arc::clone(text),
-                    _ => {
-                        let mut open = open.iter();
-                        let text = match open.find(|(path, _)| paths.same(path, &place.path)) {
-                            Some((_, text)) => Arc::clone(text),
-                            None => {
-                                let loaded = file::load(&place.path);
-                                loaded.map_or(String::new(), |l| l.text).into()
-                            }
-                        };
-                        current = Some((place.path.clone(), Arc::clone(&text)));
-                        text
-                    }
+                let mut open = open.iter();
+                let text = match open.find(|(path, _)| paths.same(path, &place.path)) {
+                    Some((_, text)) => Some(text),
+                    None => closed.get(&place.path),
                 };
+                let text = text.map_or_else(|| Arc::from(""), Arc::clone);
                 let line = text.split('\n').nth(place.range.start.line as usize);
                 found.push(Reference {
                     path: place.path,
@@ -278,12 +271,12 @@ impl App {
                     text,
                 });
             }
-            Message::Places {
+            deliver(Message::Places {
                 doc: id,
                 what,
                 show,
                 found,
-            }
+            });
         });
     }
 

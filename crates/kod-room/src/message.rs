@@ -4,7 +4,9 @@
 use kod_core::file::{Format, Stamp};
 use kod_core::search::{Matches, Options};
 use kod_core::workspace::Listing;
+use kod_lsp::{Capabilities, Encoding, Failure, RequestId, TextEdit};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 
 /// The number of the owner among the people. Guests count from 1.
 pub const OWNER: u32 = 0;
@@ -33,6 +35,31 @@ pub enum Access {
 pub struct Rights {
     pub write: bool,
     pub agents: Access,
+}
+
+/// Tells texts apart without sending them.
+pub type Digest = [u8; 8];
+
+pub fn digest(text: &str) -> Digest {
+    let hash = <Sha256 as sha2::Digest>::digest(text);
+    std::array::from_fn(|at| hash[at])
+}
+
+/// A language server that runs where the files are.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RoomServer {
+    pub id: u32,
+    pub name: String,
+    pub state: ServerState,
+    /// The open files that it knows.
+    pub files: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum ServerState {
+    Starting,
+    Ready(Capabilities),
+    Stopped(String),
 }
 
 /// What somebody already has of a file that they open.
@@ -112,6 +139,27 @@ pub enum ToHost {
         id: u64,
         path: String,
     },
+    /// Asks a language server something. `params` is JSON, in which files have the names of
+    /// [`kod_lsp::Paths::Room`]. `text` is what the guest sees.
+    Ask {
+        server: u32,
+        id: RequestId,
+        file: u32,
+        method: String,
+        params: String,
+        text: Digest,
+    },
+    Cancel {
+        server: u32,
+        id: RequestId,
+    },
+    /// Makes changes that a server has offered, in files that the guest doesn't have open.
+    Change {
+        encoding: Encoding,
+        files: Vec<(String, Vec<TextEdit>)>,
+    },
+    /// Only from the owner: whether language servers may run for guests.
+    Programs(bool),
     /// Only from the owner.
     Rights(Rights),
     /// Only from the owner: the files on the disk may have changed.
@@ -193,6 +241,29 @@ pub enum ToGuest {
         for_agent: bool,
         matches: Matches,
     },
+    /// All that run now.
+    Servers(Vec<RoomServer>),
+    /// The problems in a file, as JSON. `text` is what they are about, if that is known.
+    Problems {
+        server: u32,
+        file: u32,
+        items: String,
+        text: Option<Digest>,
+    },
+    /// The answer to [`ToHost::Ask`], as JSON.
+    Answer {
+        server: u32,
+        id: RequestId,
+        result: Result<String, Failure>,
+        /// What the texts have to be for the changes in it.
+        texts: Vec<(String, Digest)>,
+    },
+    /// A server knows more now.
+    AskAgain {
+        server: u32,
+    },
+    /// Why [`ToHost::Change`] did not work.
+    NotChanged(String),
     Read {
         id: u64,
         result: Result<String, String>,

@@ -76,6 +76,10 @@ impl Launch {
     fn command(&self) -> io::Result<Command> {
         let paths = &Paths::for_root(&self.root);
         let mut command = match paths {
+            Paths::Room { .. } => {
+                let reason = "programs don't run in a room of somebody else";
+                return Err(io::Error::other(reason));
+            }
             Paths::Local => {
                 // Also finds the `.cmd` files that npm installs on Windows.
                 let own = self.root.join(&self.command);

@@ -500,9 +500,6 @@ impl App {
             "select_text" => self.select_for_agent(job, tx),
             "find_in_file" => self.find_for_agent(job, tx),
             "search_folder" => self.search_for_agent(job, tx),
-            _ if self.is_guest() => {
-                Err("Language servers only run in the kod of the room's owner".into())
-            }
             _ => self.ask_for_agent(job),
         }
     }

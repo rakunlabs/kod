@@ -2165,7 +2165,7 @@ impl App {
             return;
         };
         let revision = doc.edit.content_revision();
-        let waits = doc.is_large() || !doc.conflicts.is_empty();
+        let waits = doc.is_large() || !doc.conflicts.is_empty() || doc.linked.is_some();
         if waits && doc.rest.0 != Some(revision) {
             // The first look at a file doesn't have to wait.
             let delay = if doc.rest.0.is_none() {

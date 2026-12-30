@@ -299,6 +299,13 @@ pub const ENTRIES: &[Entry] = &[
         ]),
     },
     Entry {
+        name: "room_servers",
+        group: "Online",
+        title: "Language servers for guests",
+        help: "Run them here for the guests of your rooms, if you trust the folder. They can run code that guests write, such as build scripts.",
+        control: Control::Switch,
+    },
+    Entry {
         name: "check_updates",
         group: ABOUT,
         title: "Look for updates",

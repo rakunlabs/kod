@@ -125,6 +125,8 @@ pub struct Settings {
     pub online_color: PersonColor,
     /// What agents of guests may do in new rooms.
     pub room_agents: Access,
+    /// Whether language servers run for guests.
+    pub room_servers: bool,
 }
 
 impl Default for Settings {
@@ -162,6 +164,7 @@ impl Default for Settings {
             online_name: String::new(),
             online_color: PersonColor::Blue,
             room_agents: Access::Write,
+            room_servers: true,
         }
     }
 }
@@ -519,7 +522,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 32);
+        assert_eq!(shown.len(), 33);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()

@@ -5,19 +5,20 @@ mod changes;
 mod completion;
 pub mod hints;
 mod places;
+mod remote;
 mod symbols;
 mod words;
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use kod_lang::{Language, Tool};
+use kod_lang::Tool;
 use kod_lsp::{
-    Capabilities, Client, Completion, Encoding, Event, Failure, Launch, Paths, Position, RequestId,
-    Severity,
+    Capabilities, Client, Completion, Diagnostic, Encoding, Event, Failure, Launch, Paths,
+    Position, RequestId, Severity,
 };
 use rune::{TextEdit, Tx};
 use serde_json::{Value, json};
@@ -44,10 +45,17 @@ pub struct Server {
     tool: Tool,
     root: PathBuf,
     paths: Paths,
-    client: Client,
+    link: Link,
     state: State,
     /// The documents the server knows, as it last saw them.
     open: HashMap<DocId, Opened>,
+}
+
+/// The way to a server.
+enum Link {
+    Own(Client),
+    /// It runs where the files of the room are.
+    Room(remote::Remote),
 }
 
 enum State {
@@ -258,8 +266,12 @@ impl Lsp {
 impl App {
     /// Starts the servers the open documents need, and tells servers what changed.
     pub fn sync_servers(&mut self) {
+        self.sync_remote();
         for server in &mut self.lsp.servers {
-            let (client, paths) = (&server.client, &server.paths);
+            let Link::Own(client) = &server.link else {
+                continue;
+            };
+            let paths = &server.paths;
             let tool = &server.tool;
             server.open.retain(|id, opened| {
                 let same = |doc: &Doc| {
@@ -321,6 +333,9 @@ impl App {
             };
             let revision = doc.edit.content_revision();
             for server in &mut self.lsp.servers {
+                let Link::Own(client) = &server.link else {
+                    continue;
+                };
                 if server.root != *root || !language.lsp.contains(&server.tool) {
                     continue;
                 }
@@ -348,16 +363,16 @@ impl App {
                             "textDocument": { "uri": uri, "version": opened.version },
                             "contentChanges": [change],
                         });
-                        server.client.notify("textDocument/didChange", params);
+                        client.notify("textDocument/didChange", params);
                     }
                     None => {
                         let params = json!({ "textDocument": {
                             "uri": uri,
-                            "languageId": language_id(language, path),
+                            "languageId": language.id_for(path),
                             "version": 1,
                             "text": doc.edit.text,
                         }});
-                        server.client.notify("textDocument/didOpen", params);
+                        client.notify("textDocument/didOpen", params);
                         let opened = Opened {
                             path: path.clone(),
                             revision,
@@ -393,14 +408,18 @@ impl App {
             tool,
             paths: Paths::for_root(&root),
             root,
-            client,
+            link: Link::Own(client),
             state: State::Starting,
             open: HashMap::new(),
         });
     }
 
     pub fn restart_servers(&mut self) {
+        // Those of a room belong to its owner.
+        let servers = std::mem::take(&mut self.lsp.servers).into_iter();
+        let servers = servers.filter(|server| matches!(server.link, Link::Room(_)));
         self.lsp = Lsp {
+            servers: servers.collect(),
             next_id: self.lsp.next_id,
             links: std::mem::take(&mut self.lsp.links),
             ..Lsp::default()
@@ -415,7 +434,9 @@ impl App {
 
     /// Stops the servers that no document needs.
     pub fn stop_idle_servers(&mut self) {
-        self.lsp.servers.retain(|server| !server.open.is_empty());
+        self.lsp
+            .servers
+            .retain(|server| matches!(server.link, Link::Room(_)) || !server.open.is_empty());
     }
 
     /// Tells the servers about files that are not open.
@@ -426,20 +447,24 @@ impl App {
                 // 2 means changed.
                 .map(|path| json!({ "uri": server.paths.to_uri(path), "type": 2 }))
                 .collect();
-            if !changes.is_empty() {
+            if let Link::Own(client) = &server.link
+                && !changes.is_empty()
+            {
                 let method = "workspace/didChangeWatchedFiles";
                 let params = json!({ "changes": changes });
-                server.client.notify(method, params);
+                client.notify(method, params);
             }
         }
     }
 
     pub fn tell_saved(&self, id: DocId) {
         for server in self.lsp.servers.iter() {
-            if let Some(opened) = server.open.get(&id) {
+            if let Link::Own(client) = &server.link
+                && let Some(opened) = server.open.get(&id)
+            {
                 let uri = server.paths.to_uri(&opened.path);
                 let params = json!({ "textDocument": { "uri": uri } });
-                server.client.notify("textDocument/didSave", params);
+                client.notify("textDocument/didSave", params);
             }
         }
     }
@@ -486,16 +511,7 @@ impl App {
                 if let Some(opened) = server.open.get_mut(&doc.id) {
                     opened.checked |= version.is_none_or(|version| version == opened.version);
                 }
-                doc.marks.retain(|mark| mark.origin != Origin::Server(id));
-                doc.marks.extend(items.into_iter().map(|item| Mark {
-                    origin: Origin::Server(id),
-                    range: item.range.to_bytes(&doc.edit.text, encoding),
-                    severity: item.severity,
-                    message: item.message,
-                    raw: item.raw,
-                }));
-                doc.marks
-                    .sort_by_key(|mark| (mark.range.start, mark.severity));
+                doc.take_problems(id, items, encoding);
             }
             Event::Edit(edit) => {
                 self.change_files(id, &edit, None, None);
@@ -545,9 +561,11 @@ impl App {
     ) -> bool {
         // Positions only make sense to a server that has the current text.
         self.sync_servers();
+        self.send_changes(id);
         let Some(doc) = self.docs.iter().find(|doc| doc.id == id) else {
             return false;
         };
+        let connection = self.online.connection();
         let mut servers = self.lsp.servers.iter_mut();
         let Some(server) = servers.find(|server| server.serves(id) && can(server)) else {
             return false;
@@ -562,11 +580,22 @@ impl App {
             let other = agents || (formats && pending.doc != id);
             let keep = other || std::mem::discriminant(&pending.purpose) != kind;
             if !keep && pending.server == server.id {
-                server.client.cancel(pending.id);
+                match (&server.link, connection) {
+                    (Link::Own(client), _) => client.cancel(pending.id),
+                    (Link::Room(remote), Some(room)) => remote.cancel(pending.id, room),
+                    (Link::Room(_), None) => {}
+                }
             }
             keep
         });
-        let request = server.client.request(method, params);
+        let request = match (&mut server.link, connection) {
+            (Link::Own(client), _) => client.request(method, params),
+            (Link::Room(remote), Some(room)) => match remote.request(method, &params, doc, room) {
+                Some(request) => request,
+                None => return false,
+            },
+            (Link::Room(_), None) => return false,
+        };
         self.lsp.pending.push(Pending {
             server: server.id,
             id: request,
@@ -805,6 +834,20 @@ impl App {
 }
 
 impl Doc {
+    /// Shows what a server has found, in place of what it has found before.
+    fn take_problems(&mut self, id: ServerId, items: Vec<Diagnostic>, encoding: Encoding) {
+        self.marks.retain(|mark| mark.origin != Origin::Server(id));
+        self.marks.extend(items.into_iter().map(|item| Mark {
+            origin: Origin::Server(id),
+            range: item.range.to_bytes(&self.edit.text, encoding),
+            severity: item.severity,
+            message: item.message,
+            raw: item.raw,
+        }));
+        self.marks
+            .sort_by_key(|mark| (mark.range.start, mark.severity));
+    }
+
     pub fn marks_at(&self, byte: usize) -> impl Iterator<Item = &Mark> {
         self.marks.iter().filter(move |mark| {
             mark.range.contains(&byte) || (mark.range.is_empty() && mark.range.start == byte)
@@ -892,20 +935,6 @@ pub fn word_at(text: &str, byte: usize) -> Range<usize> {
     let after = rest.len() - rest.trim_start_matches(is_word_char).len();
     let start = word_start(text, byte);
     start..(byte + after).max(start + 1)
-}
-
-/// The protocol's name for a language.
-fn language_id(language: &Language, path: &Path) -> String {
-    let extension = path.extension().and_then(|extension| extension.to_str());
-    match (language.name.as_str(), extension) {
-        (_, Some("tsx")) => "typescriptreact".into(),
-        (_, Some("jsx")) => "javascriptreact".into(),
-        ("C++", _) => "cpp".into(),
-        ("Go Module", Some("work")) => "go.work".into(),
-        ("Go Module", _) => "go.mod".into(),
-        ("Shell", _) => "shellscript".into(),
-        (name, _) => name.to_lowercase(),
-    }
 }
 
 #[cfg(test)]

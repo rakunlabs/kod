@@ -92,6 +92,8 @@ pub struct Room {
     /// What agents have asked the owner's side for.
     reads: HashMap<u64, OnText>,
     search: Option<(u64, OnMatches)>,
+    /// Whether language servers may run for guests, as the room was told.
+    programs: bool,
 }
 
 struct Opening {
@@ -139,6 +141,11 @@ impl Linked {
         }
     }
 
+    /// Its number in the room, once that has answered.
+    pub fn file(&self) -> Option<u32> {
+        self.file
+    }
+
     pub fn has_changes(&self) -> bool {
         !self.out.borrow().is_empty()
     }
@@ -166,6 +173,12 @@ pub fn shown_path(path: &Path) -> String {
 fn color_of(person: &Person) -> Color {
     let (_, _, (r, g, b)) = COLORS[usize::from(person.color) % COLORS.len()];
     Color::srgb_u8(r, g, b)
+}
+
+impl Online {
+    pub fn connection(&self) -> Option<&Connection> {
+        Some(&self.room.as_ref()?.connection)
+    }
 }
 
 impl Room {
@@ -229,7 +242,7 @@ impl App {
     }
 
     /// The name that a file has in the room.
-    fn name_in_room(&self, path: &Path) -> Option<String> {
+    pub fn name_in_room(&self, path: &Path) -> Option<String> {
         let inside = path.strip_prefix(self.root.as_ref()?).ok()?;
         let name = inside.to_str()?;
         Some(name.replace(std::path::MAIN_SEPARATOR, "/"))
@@ -348,7 +361,8 @@ impl App {
         let server = self.config.settings.online_server.clone();
         let agents = self.config.settings.room_agents;
         let rights = Rights { write, agents };
-        let made = kod_room::host(root, rights, &server, self.on_event());
+        let on_event = self.on_event();
+        let made = kod_room::host(root, rights, &server, self.languages.clone(), on_event);
         match made {
             Ok((connection, invite)) => {
                 connection.send(self.hello());
@@ -398,6 +412,7 @@ impl App {
             agents: HashMap::new(),
             reads: HashMap::new(),
             search: None,
+            programs: false,
         });
     }
 
@@ -433,6 +448,7 @@ impl App {
                     for id in saving {
                         self.save_failed(id);
                     }
+                    self.forget_remote(|_| true);
                 }
             }
             Event::Invite(invite) => room.invite = invite,
@@ -480,6 +496,21 @@ impl App {
                     self.read_again(id);
                 }
             }
+            ToGuest::Servers(servers) => self.room_servers(servers, tx),
+            ToGuest::Problems {
+                server,
+                file,
+                items,
+                text,
+            } => self.remote_problems(server, file, &items, text),
+            ToGuest::Answer {
+                server,
+                id,
+                result,
+                texts,
+            } => self.remote_answer(server, id, result, texts, tx),
+            ToGuest::AskAgain { server } => self.remote_refresh(server, tx),
+            ToGuest::NotChanged(reason) => self.notice = Some(reason),
             ToGuest::Read { id, result } => {
                 if let Some(answer) = room.reads.remove(&id) {
                     answer(result);
@@ -719,7 +750,14 @@ impl App {
         if room.me.is_none() {
             return Err("There is no connection to the room now, so try again later".into());
         }
-        let writes = ["edit_file", "create_file", "save_files", "undo_edit"].contains(&tool);
+        let writes = [
+            "edit_file",
+            "create_file",
+            "save_files",
+            "undo_edit",
+            "rename_symbol",
+        ]
+        .contains(&tool);
         match room.rights.agents {
             Access::Off => Err("The owner of the room does not let agents of guests in".into()),
             Access::Read if writes => Err("Agents of guests can only read in this room".into()),
@@ -1012,6 +1050,7 @@ impl App {
         };
         self.online.hovered = None;
         self.agents_left_room();
+        self.forget_remote(|_| true);
         if room.owns {
             self.take_back(closed.left);
         } else {
@@ -1133,7 +1172,7 @@ impl App {
         true
     }
 
-    fn send_changes(&mut self, id: DocId) {
+    pub fn send_changes(&mut self, id: DocId) {
         let docs = &mut self.docs;
         let Some(doc) = docs.iter_mut().find(|doc| doc.id == id) else {
             return;
@@ -1170,6 +1209,15 @@ impl App {
             room.connection.close();
         }
         if room.owns {
+            let settings = &self.config.settings;
+            let root = self.root.as_deref();
+            let programs = settings.room_servers && root.is_some_and(|root| self.is_trusted(root));
+            if let Some(room) = &mut self.online.room
+                && room.programs != programs
+            {
+                room.programs = programs;
+                room.connection.send(ToHost::Programs(programs));
+            }
             self.link_files();
         }
         for id in self.docs.iter().map(|doc| doc.id).collect::<Vec<_>>() {

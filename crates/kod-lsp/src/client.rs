@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use kod_rpc::{Paths, read_message, tail, wait, write_message};
@@ -26,7 +27,7 @@ pub struct Launch {
 }
 
 /// Why a server did not answer a request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Failure {
     pub message: String,
     /// The server has learned something in the meantime, so the same question can have an answer

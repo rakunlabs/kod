@@ -100,6 +100,10 @@ impl App {
             return;
         }
         let (id, revision) = (doc.id, doc.edit.content_revision());
+        let quiet = self.doc(id).is_some_and(|doc| self.can_ask_much(doc));
+        let Some(doc) = self.doc(id).filter(|_| quiet) else {
+            return;
+        };
         let asked = doc.hints.asked == Some(revision);
         let mut pending = self.lsp.pending.iter();
         if asked || pending.any(|own| matches!(own.purpose, Purpose::Hints { .. })) {

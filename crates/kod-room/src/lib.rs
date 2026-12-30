@@ -12,11 +12,15 @@ mod invite;
 mod message;
 mod net;
 mod room;
+mod servers;
 
 pub use check::{read_place, read_update};
 pub use files::{Left, merge};
 pub use invite::{Invite, server as server_address};
-pub use message::{Access, CaretAt, Known, OWNER, Opened, Person, Place, Rights, ToGuest, ToHost};
+pub use message::{
+    Access, CaretAt, Digest, Known, OWNER, Opened, Person, Place, Rights, RoomServer, ServerState,
+    ToGuest, ToHost, digest,
+};
 pub use room::{Closed, Connection, Event, Identity, host, host_alone, join, wait_for_end};
 
 /// The name of the text in the CRDT of a file.

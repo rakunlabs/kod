@@ -67,6 +67,7 @@ impl App {
         let mut pending = self.lsp.pending.iter();
         if doc.symbols.asked == Some(revision)
             || pending.any(|p| waits(&p.purpose))
+            || !self.can_ask_much(doc)
             || !self.server_can(|server| server.symbols)
         {
             return;

@@ -104,6 +104,10 @@ impl App {
             Purpose::Hints { .. } => doc.hints.ask_again(),
             Purpose::SameName { .. } => doc.words.places_asked = None,
             Purpose::Symbols => doc.symbols.ask_again(),
+            // In a room, somebody else can type at the same time.
+            Purpose::Complete { .. } if doc.linked.is_some() && self.active == Some(id) => {
+                self.complete();
+            }
             _ => {}
         }
     }
@@ -116,7 +120,7 @@ impl App {
         let (id, revision, caret) = (doc.id, doc.edit.content_revision(), doc.edit.focus);
         let small = doc.edit.text.len() <= MAX_BYTES;
         let at = (caret, revision);
-        let tokens = small && doc.words.tokens_asked != Some(revision);
+        let tokens = small && self.can_ask_much(doc) && doc.words.tokens_asked != Some(revision);
         let known = !doc.words.places(&doc.edit).is_empty();
         let alone = doc.edit.anchor == caret && !doc.edit.has_extra_carets();
         let places = small && alone && !known && doc.words.places_asked != Some(at);

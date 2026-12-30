@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kod_core::file;
 use kod_lsp::{Capabilities, Encoding, Location, Severity};
 use kod_mcp::Reply;
 use serde_json::{Value, json};
@@ -343,7 +342,7 @@ impl App {
                     let place = if self.docs.iter().any(open) {
                         "not saved yet"
                     } else {
-                        "on the disk"
+                        "saved"
                     };
                     format!(
                         "{}: {} changes, {place}\n",
@@ -367,7 +366,7 @@ impl App {
     }
 
     /// Lists places with the lines that they are in.
-    fn tell_places(&self, mut places: Vec<Location>, encoding: Encoding, reply: Reply) {
+    fn tell_places(&mut self, mut places: Vec<Location>, encoding: Encoding, reply: Reply) {
         if places.is_empty() {
             let text = "None found. A language server that has just started may not know all yet";
             return reply.send(Ok(text.into()));
@@ -382,21 +381,16 @@ impl App {
             .into_iter()
             .map(|place| (self.agent_name(&place.path), place));
         let named: Vec<_> = named.collect();
-        let work = move || {
+        let mut closed: Vec<_> = named.iter().map(|(_, place)| place.path.clone()).collect();
+        closed.dedup();
+        closed.retain(|path| !open.iter().any(|(own, _)| own == path));
+        // If nothing comes, the reply tells the agent that there is no answer.
+        self.read_closed(closed, move |closed| {
             let mut out = String::new();
-            let mut current: Option<(PathBuf, Arc<str>)> = None;
             for (name, place) in named {
-                if current.as_ref().is_none_or(|(path, _)| *path != place.path) {
-                    let known = open.iter().find(|(path, _)| *path == place.path);
-                    let text = known.map(|(_, text)| Arc::clone(text));
-                    let text = text.unwrap_or_else(|| {
-                        file::load(&place.path)
-                            .map_or(String::new(), |l| l.text)
-                            .into()
-                    });
-                    current = Some((place.path.clone(), text));
-                }
-                let text = current.as_ref().map_or("", |(_, text)| text);
+                let known = open.iter().find(|(path, _)| *path == place.path);
+                let text = known.map(|(_, text)| text).or(closed.get(&place.path));
+                let text = text.map_or("", |text| text);
                 let start = place.range.start;
                 let line = text
                     .split('\n')
@@ -411,9 +405,7 @@ impl App {
                 out += &format!("and {} more\n", count - MAX_FOUND);
             }
             reply.send(Ok(out));
-        };
-        // Without a thread, the reply tells the agent that there is no answer.
-        rune::task::spawn("kod-agent", work).ok();
+        });
     }
 
     fn problems_for_agent(&mut self, job: &Job) -> Result<Outcome, String> {

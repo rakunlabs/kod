@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::Paths;
 
 /// How a server counts the characters of a line.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Encoding {
     Utf8,
     #[default]
@@ -87,7 +87,7 @@ impl Range {
 }
 
 /// What a server can do.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Capabilities {
     pub encoding: Encoding,
     pub completion: bool,
@@ -195,7 +195,8 @@ pub struct Diagnostic {
     pub raw: Value,
 }
 
-pub(crate) fn diagnostics(params: &Value) -> Vec<Diagnostic> {
+/// Reads the problems that a server has found.
+pub fn diagnostics(params: &Value) -> Vec<Diagnostic> {
     let items = params["diagnostics"].as_array().into_iter().flatten();
     items
         .filter_map(|item| {
@@ -214,7 +215,7 @@ pub(crate) fn diagnostics(params: &Value) -> Vec<Diagnostic> {
         .collect()
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct TextEdit {
     pub range: Range,
     #[serde(rename = "newText")]

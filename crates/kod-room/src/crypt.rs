@@ -10,7 +10,7 @@ use crate::invite::Invite;
 /// The guest knows the key of the owner, and both know the secret of the link.
 const PATTERN: &str = "Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s";
 /// The version of the messages. Both sides have to have the same.
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const MAX_FRAME: usize = 65_535;
 const TAG: usize = 16;
 /// The largest message in all of its parts.

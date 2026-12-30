@@ -12,7 +12,7 @@ use kod_rpc::{Launch, Paths};
 use rune::Tx;
 use serde_json::{Value, json};
 
-use super::{Purpose, Server, ServerId, apply_edits, bytes_of, word_at};
+use super::{Link, Purpose, Server, ServerId, apply_edits, bytes_of, word_at};
 use crate::app::{App, Doc, DocId, Message};
 use crate::lint::NOT_FOUND;
 use crate::picker::{PickerKind, Source};
@@ -181,6 +181,11 @@ impl App {
             return false;
         };
         let encoding = server.encoding();
+        // Those of a room name versions that are not known here.
+        let is_remote = matches!(server.link, Link::Room(_));
+        let fits = self.docs.iter();
+        let fits = fits.filter(|doc| self.fits_offer(id, doc) == Some(true));
+        let fits: Vec<_> = fits.map(|doc| doc.id).collect();
         let mut open: Vec<(DocId, FileEdit)> = Vec::new();
         let mut closed = Vec::new();
         for file in files {
@@ -195,6 +200,8 @@ impl App {
             let now = doc.edit.content_revision();
             let seen = server.open.get(&doc.id);
             let current = match (file.version, seen) {
+                _ if fits.contains(&doc.id) => true,
+                _ if is_remote => false,
                 (Some(version), Some(seen)) => (seen.version, seen.revision) == (version, now),
                 _ => revisions.is_none_or(|all| all.contains(&(doc.id, now))),
             };
@@ -216,7 +223,9 @@ impl App {
                 }
             }
         }
-        if !closed.is_empty() {
+        if is_remote && !closed.is_empty() {
+            self.change_in_room(id, closed);
+        } else if !closed.is_empty() {
             self.spawn(move || {
                 let mut written = Vec::new();
                 let result = write_files(closed, encoding, &mut written);
@@ -231,14 +240,16 @@ impl App {
     }
 
     pub fn files_changed(&mut self, id: ServerId, written: Vec<PathBuf>, error: Option<String>) {
-        if let Some(server) = self.lsp.server(id) {
+        if let Some(server) = self.lsp.server(id)
+            && let Link::Own(client) = &server.link
+        {
             let changes = written.iter().map(|path| {
                 // 2 means changed.
                 json!({ "uri": server.paths.to_uri(path), "type": 2 })
             });
             let changes = json!({ "changes": changes.collect::<Vec<_>>() });
             let method = "workspace/didChangeWatchedFiles";
-            server.client.notify(method, changes);
+            client.notify(method, changes);
         }
         self.notice = error;
         self.refresh_git();

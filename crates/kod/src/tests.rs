@@ -4739,9 +4739,18 @@ struct Meeting {
 
 /// A window with a room for a folder that has `a.txt` and `b.txt`, and one of a guest.
 fn meet(text: &str, write: bool) -> Meeting {
-    let (dir, mut owner) = folder_with(text);
+    let (dir, owner) = folder_with(text);
+    let guest = open(&[]);
+    meet_with(dir, owner, guest, write)
+}
+
+fn meet_with(
+    dir: tempfile::TempDir,
+    mut owner: Runtime<App>,
+    mut guest: Runtime<App>,
+    write: bool,
+) -> Meeting {
     fs::write(dir.path().join(".env"), "SECRET=1\n").unwrap();
-    let mut guest = open(&[]);
     let running = RoomServer::start("127.0.0.1:0".parse().unwrap());
     let server = format!("http://{}", running.at);
     for (rt, name) in [(&mut owner, "Ada"), (&mut guest, "Bob")] {
@@ -5076,7 +5085,8 @@ fn a_room_without_a_window_can_start_again() {
             agents: kod_room::Access::Write,
         };
         let own = identity.clone();
-        kod_room::host_alone(dir.path().into(), rights, &at, own, |_| {}).unwrap()
+        let languages = kod_lang::Registry::builtin();
+        kod_room::host_alone(dir.path().into(), rights, &at, languages, own, |_| {}).unwrap()
     };
     let (room, invite) = start();
     let mut guest = open(&[]);
@@ -5120,4 +5130,113 @@ fn a_room_without_a_window_can_start_again() {
         fs::read_to_string(&path).unwrap(),
         "xyone\n2\nthree!z\nfour\n"
     );
+}
+
+/// Both windows with `a.fake` and `other.fake`, for which `fake_server.py` runs in the room.
+#[cfg(unix)]
+fn meet_with_server(text: &str) -> Meeting {
+    let dir = tempfile::tempdir().unwrap();
+    let packs = tempfile::tempdir().unwrap();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/fake_server.py");
+    let pack = format!(
+        "name = \"Fake\"\nextensions = [\"fake\"]\n[[lsp]]\ncommand = \"python3\"\nargs = [{script:?}]\n"
+    );
+    fs::write(packs.path().join("fake.toml"), pack).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("a.fake"), text).unwrap();
+    fs::write(root.join("other.fake"), "bad other\n").unwrap();
+    let mut owner = App::new(vec![root], Some(packs.path()));
+    owner.trust.folders.push("/".into());
+    let owner = start(owner);
+    let guest = start(App::new(Vec::new(), Some(packs.path())));
+    let mut room = meet_with(dir, owner, guest, true);
+    room.open("a.fake");
+    room.wait("the server", |_, guest| !guest.docs[0].marks.is_empty());
+    room
+}
+
+#[cfg(unix)]
+#[test]
+fn guests_use_the_language_servers_of_the_room() {
+    use crate::lsp::{Show, What};
+    let mut room = meet_with_server("ğ bad\n target\n");
+    assert!(
+        room.owner.state.lsp.servers.is_empty(),
+        "it has nothing open"
+    );
+    let marks = |app: &App| -> Vec<_> {
+        let marks = app.docs[0].marks.iter();
+        marks
+            .map(|mark| (mark.range.start, mark.range.end))
+            .collect()
+    };
+    assert_eq!(marks(&room.guest.state), [(3, 6)]);
+    type_text(&mut room.guest, "a");
+    room.wait("the menu", |_, guest| guest.lsp.menu.is_some());
+    press(&mut room.guest, Key::Enter, Mods::NONE);
+    assert_eq!(
+        room.guest.state.docs[0].edit.text,
+        "import apple\nappleğ bad\n target\n"
+    );
+    room.wait("the problem to move", |_, guest| marks(guest) == [(21, 24)]);
+    press(&mut room.guest, Key::Function(12), Mods::NONE);
+    room.wait("the jump", |_, guest| guest.docs[0].edit.focus == 26);
+
+    // The uses of a name are also in a file that is not open.
+    room.guest
+        .update(|app, _| app.find_places_at_caret(What::References, Show::List));
+    room.wait("the uses", |_, guest| guest.picker.is_some());
+    let picker = room.guest.state.picker.as_ref().unwrap();
+    let crate::picker::Source::References(_, found) = &picker.source else {
+        panic!("no uses");
+    };
+    let found: Vec<_> = found.iter().map(|one| one.line.as_str()).collect();
+    assert_eq!(found, ["appleğ bad", "bad other"]);
+    press(&mut room.guest, Key::Escape, Mods::NONE);
+
+    room.guest.update(|app, _| app.rename("good".into()));
+    room.wait("the new name", |_, guest| {
+        guest.docs[0].edit.text == "import apple\nappleğ good\n target\n"
+    });
+    let other = room.dir.path().join("other.fake");
+    room.wait("the other file", |_, _| {
+        fs::read_to_string(&other).unwrap() == "good other\n"
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rename_in_a_room_does_not_undo_others() {
+    let mut room = meet_with_server("bad\n");
+    let other = room.dir.path().join("other.fake");
+    // The answer comes for a text that has changed since.
+    room.guest.update(|app, _| app.rename("good".into()));
+    room.guest
+        .update(|app, tx| app.edit_active(tx, |edit| edit.insert("x")));
+    room.wait("the answer", |_, guest| guest.notice.is_some());
+    assert_eq!(room.guest.state.docs[0].edit.text, "xbad\n");
+    assert_eq!(fs::read_to_string(other).unwrap(), "bad other\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn agents_of_guests_ask_language_servers() {
+    use serde_json::json;
+    let mut room = meet_with_server("bad\n");
+    let problems = ask_guest(&mut room, "problems", json!({ "path": "a.fake" })).unwrap();
+    assert_eq!(problems, "a.fake:1\terror: this is bad\n");
+    let find = json!({ "path": "a.fake", "line": 1, "symbol": "bad", "what": "references" });
+    let found = ask_guest(&mut room, "find_places", find).unwrap();
+    assert_eq!(found, "a.fake:1:1\tbad\nother.fake:1:1\tbad other\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_owner_decides_whether_servers_run_for_guests() {
+    let mut room = meet_with_server("bad\n");
+    room.owner
+        .update(|app, _| app.config.settings.room_servers = false);
+    room.wait("the servers to stop", |_, guest| {
+        guest.lsp.servers.is_empty() && guest.docs[0].marks.is_empty()
+    });
 }

@@ -12,6 +12,7 @@ use kod_core::file::{self, Format, Loaded, MAX_BYTES, SaveError, Stamp};
 use kod_core::search::{Matches, Options, Query, search_folder};
 use kod_core::workspace::{self, Entry, Listing};
 use kod_core::{files, text};
+use kod_lsp::{Encoding, TextEdit};
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
 use yrs::{GetString, ReadTxn, StateVector, Text, TextRef, Transact};
@@ -42,6 +43,8 @@ struct Shared {
     content: TextRef,
     /// What `doc` says.
     text: String,
+    /// Counts the changes of `text`.
+    revision: u64,
     format: Format,
     /// What is on the disk.
     saved: (String, Format),
@@ -76,6 +79,21 @@ pub enum Verdict {
     Remove(&'static str),
     /// The text of a file may be damaged now.
     Broken,
+}
+
+/// A file that somebody has open.
+pub struct OpenText<'a> {
+    pub file: u32,
+    pub path: &'a str,
+    pub text: &'a str,
+    pub revision: u64,
+    pub readers: &'a HashSet<u32>,
+}
+
+impl OpenText<'_> {
+    pub fn is_for_guests(&self) -> bool {
+        self.readers.iter().any(|who| *who != OWNER)
+    }
 }
 
 /// Runs elsewhere, as it takes long.
@@ -122,6 +140,8 @@ pub struct Files {
     /// What to send, and to whom.
     pub out: Vec<(u32, ToGuest)>,
     pub search: Option<Search>,
+    /// The files that were just saved.
+    pub saved: Vec<u32>,
     /// The folder has to be listed again, with [`list`].
     pub stale: bool,
     /// There is no window of an owner. So files are saved by themselves, and what other programs
@@ -194,6 +214,7 @@ impl Shared {
     fn replace(&mut self, new: &str) -> Vec<u8> {
         let update = replace(&self.doc, &self.content, &self.text, new);
         self.text = self.content.get_string(&self.doc.transact());
+        self.revision += 1;
         update
     }
 }
@@ -247,6 +268,7 @@ impl Files {
             searches: HashMap::new(),
             out: Vec::new(),
             search: None,
+            saved: Vec::new(),
             stale: false,
             alone,
             changed: false,
@@ -257,7 +279,73 @@ impl Files {
         files
     }
 
-    fn full(&self, path: &str) -> PathBuf {
+    pub fn texts(&self) -> impl Iterator<Item = OpenText<'_>> {
+        self.open.iter().map(|(&file, shared)| OpenText {
+            file,
+            path: &shared.path,
+            text: &shared.text,
+            revision: shared.revision,
+            readers: &shared.readers,
+        })
+    }
+
+    pub fn guests(&self) -> impl Iterator<Item = u32> {
+        self.people.keys().copied().filter(|who| *who != OWNER)
+    }
+
+    pub fn allowed(&self) -> &Arc<HashSet<String>> {
+        &self.allowed
+    }
+
+    pub fn is_allowed(&self, name: &str) -> bool {
+        self.allowed.contains(name)
+    }
+
+    pub fn can_write(&self, who: u32) -> bool {
+        who == OWNER || self.rights.write
+    }
+
+    /// Changes a file, also one that nobody has open. That one is saved at once.
+    pub fn edit(
+        &mut self,
+        name: &str,
+        edits: &[TextEdit],
+        encoding: Encoding,
+    ) -> Result<(), String> {
+        let edited = |text: &str| {
+            let ranges = edits
+                .iter()
+                .map(|edit| (edit.range.to_bytes(text, encoding), &edit.text));
+            let mut ranges: Vec<_> = ranges.collect();
+            ranges.sort_by_key(|(range, _)| (range.start, range.end));
+            let (mut out, mut done) = (String::with_capacity(text.len()), 0);
+            for (range, new) in ranges {
+                let before = text.get(done..range.start);
+                out += before.ok_or(format!("the changes in {name} don't fit"))?;
+                out += new;
+                done = range.end;
+            }
+            Ok::<_, String>(out + &text[done..])
+        };
+        let open = self.number_of(name);
+        if let Some((file, shared)) = open.and_then(|file| Some((file, self.open.get_mut(&file)?)))
+        {
+            let new = edited(&shared.text)?;
+            let update = shared.replace(&new);
+            shared.due = Some(Instant::now() + SAVE_AFTER);
+            self.tell_readers(file, None, &ToGuest::Update { file, update });
+            self.tell_state(file);
+            return Ok(());
+        }
+        let loaded = self.load(name)?;
+        let new = edited(&loaded.text)?;
+        let saved = file::save(&self.full(name), &new, loaded.format, loaded.stamp, false);
+        saved
+            .map(drop)
+            .map_err(|e| format!("Could not change {name}: {e}"))
+    }
+
+    pub fn full(&self, path: &str) -> PathBuf {
         // One component at a time gives the system's own separators.
         self.root.iter().chain(Path::new(path).iter()).collect()
     }
@@ -516,7 +604,7 @@ impl Files {
         file::load(&full).map_err(|e| e.to_string())
     }
 
-    fn read(&self, path: &str) -> Result<String, String> {
+    pub fn read(&self, path: &str) -> Result<String, String> {
         match self.number_of(path).and_then(|file| self.open.get(&file)) {
             Some(shared) => Ok(shared.text.clone()),
             None => Ok(self.load(path)?.text),
@@ -569,6 +657,7 @@ impl Files {
                     doc,
                     content,
                     text,
+                    revision: 0,
                     format: loaded.format,
                     saved: (loaded.text, loaded.format),
                     stamp: loaded.stamp,
@@ -641,6 +730,7 @@ impl Files {
             Ok(Some(text)) => shared.text = text,
             _ => return Verdict::Broken,
         }
+        shared.revision += 1;
         let is_dirty = shared.is_dirty();
         shared.due = is_dirty.then(|| Instant::now() + SAVE_AFTER);
         let update = update.to_vec();
@@ -714,6 +804,7 @@ impl Files {
             .apply_update(change)
             .map_err(|e| e.to_string())?;
         shared.text = shared.content.get_string(&shared.doc.transact());
+        shared.revision += 1;
         shared.base = doc
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
@@ -808,6 +899,7 @@ impl Files {
                     shared.stamp = Some(stamp);
                     shared.due = None;
                 }
+                self.saved.push(file);
                 self.set_base(file);
                 self.tell_state(file);
                 self.tell_readers(file, None, &ToGuest::Saved { file, stamp });

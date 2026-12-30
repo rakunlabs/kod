@@ -72,6 +72,22 @@ pub struct Language {
     pub run: Vec<Run>,
 }
 
+impl Language {
+    /// The name that language servers have for the language of a file.
+    pub fn id_for(&self, path: &Path) -> String {
+        let extension = path.extension().and_then(|extension| extension.to_str());
+        match (self.name.as_str(), extension) {
+            (_, Some("tsx")) => "typescriptreact".into(),
+            (_, Some("jsx")) => "javascriptreact".into(),
+            ("C++", _) => "cpp".into(),
+            ("Go Module", Some("work")) => "go.work".into(),
+            ("Go Module", _) => "go.mod".into(),
+            ("Shell", _) => "shellscript".into(),
+            (name, _) => name.to_lowercase(),
+        }
+    }
+}
+
 /// How to run a test or a program that a file has. In the command and in what the debugger gets,
 /// `${name}` is what the pattern found, `${file}`, `${fileDir}` and `${fileStem}` are the file, its
 /// folder and its name without the extension, and `${root}` is the project.
@@ -247,6 +263,7 @@ impl fmt::Display for PackError {
 impl std::error::Error for PackError {}
 
 /// Every known language, keyed by pack name.
+#[derive(Clone)]
 pub struct Registry {
     packs: BTreeMap<String, (Table, Language)>,
     /// Those that come with kod, as they were before the user changed them.

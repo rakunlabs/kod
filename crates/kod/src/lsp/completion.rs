@@ -35,6 +35,11 @@ pub struct Menu {
 }
 
 impl Menu {
+    #[cfg(all(test, unix))]
+    pub fn forget_resolved(&mut self) {
+        self.resolved.clear();
+    }
+
     pub fn active_item(&self) -> Option<(&Completion, &Resolved)> {
         let index = *self.shown.get(self.active)?;
         let item = &self.items[index];
@@ -365,8 +370,10 @@ impl App {
         let before = text[..start].to_owned();
         // Only the word has changed since the server answered, so its other places still hold.
         let extra = bytes_of(more.extra, text, encoding);
+        // The answer would have the same changes again.
+        let is_whole = resolved.is_some() || !extra.is_empty();
         doc.insert_snippet(start..caret, snippet, extra);
-        if resolved.is_none() {
+        if !is_whole {
             // An import may still follow.
             let server = menu.server;
             self.ask(

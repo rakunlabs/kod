@@ -1,5 +1,6 @@
 //! Changing a repository: what is in the next commit, commits, branches and remotes.
 
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use std::fs;
@@ -105,7 +106,7 @@ pub fn pull(top: &Path) -> Done {
 }
 
 /// Something that git goes on with after conflicts are resolved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Operation {
     Merge,
     CherryPick,
@@ -232,7 +233,7 @@ pub fn pick(top: &Path, id: &str, is_merge: bool, undo: bool) -> Done {
 }
 
 /// Changes that were put aside.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Stash {
     /// The commit that has them.
     pub id: String,

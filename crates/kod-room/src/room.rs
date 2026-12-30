@@ -13,6 +13,7 @@ use tokio::runtime::Builder;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
+use crate::asks::{Asks, Done};
 use crate::crypt::{self, Channel, Handshake, Keys};
 use crate::files::{self, Files, Left, Verdict};
 use crate::invite::{self, Invite};
@@ -142,6 +143,7 @@ impl Identity {
 struct Host<F> {
     files: Files,
     servers: Servers,
+    asks: Asks,
     keys: Keys,
     invite: Invite,
     guests: HashMap<u32, Guest>,
@@ -200,8 +202,10 @@ fn open(
         let token = URL_SAFE_NO_PAD.encode(token);
         let link = tokio::spawn(net::keep(invite.socket(true), Some(token), sender));
         let (events, happened) = unbounded_channel();
+        let (done, finished) = unbounded_channel();
         let mut host = Host {
             servers: Servers::new(root.clone(), languages, events),
+            asks: Asks::new(root.clone(), done),
             files: Files::new(root, rights, alone),
             keys,
             invite,
@@ -209,7 +213,7 @@ fn open(
             net: None,
             on_event: tell,
         };
-        let reason = host.run(orders, net, happened).await;
+        let reason = host.run(orders, net, happened, finished).await;
         host.files.finish();
         host.flush();
         if !alone {
@@ -251,6 +255,7 @@ impl<F: Fn(Event)> Host<F> {
         mut orders: UnboundedReceiver<Order>,
         mut net: Receiver<Net>,
         mut happened: UnboundedReceiver<(u32, kod_lsp::Event)>,
+        mut finished: UnboundedReceiver<Done>,
     ) -> String {
         let (found, mut results) = unbounded_channel();
         let (listed, mut listings) = unbounded_channel();
@@ -281,12 +286,19 @@ impl<F: Fn(Event)> Host<F> {
                     self.servers.happened(&self.files, server, event);
                     None
                 }
+                Some(done) = finished.recv() => {
+                    self.asks.finished(&self.files, done);
+                    None
+                }
                 Some((who, message)) = results.recv() => {
                     self.files.out.push((who, message));
                     None
                 }
             };
-            let from = from.and_then(|(who, message)| self.for_servers(who, message));
+            let from = from.and_then(|(who, message)| self.for_others(who, message));
+            if let Some((OWNER, ToHost::Refresh)) = &from {
+                self.asks.look_again(true);
+            }
             if let Some((who, message)) = from {
                 match self.files.handle(who, message) {
                     Verdict::Fine => {}
@@ -302,21 +314,30 @@ impl<F: Fn(Event)> Host<F> {
             }
             if self.files.stale && !listing {
                 (listing, self.files.stale) = (true, false);
+                self.asks.look_again(false);
                 let (root, listed) = (self.files.root(), listed.clone());
                 tokio::task::spawn_blocking(move || listed.send(files::list(&root)));
             }
             let saved = std::mem::take(&mut self.files.saved);
             self.servers.tell_saved(&self.files, &saved);
             self.servers.sync(&self.files);
+            if !saved.is_empty() {
+                self.asks.look_again(false);
+            }
+            self.asks.sync(&self.files);
             self.flush();
         }
     }
 
-    /// Handles what is about language servers. Returns the message if it is not.
-    fn for_servers(&mut self, who: u32, message: ToHost) -> Option<(u32, ToHost)> {
+    /// Handles what is not about the open files. Returns the message if it is not.
+    fn for_others(&mut self, who: u32, message: ToHost) -> Option<(u32, ToHost)> {
         let is_here = self.files.is_here(who);
         match message {
             ToHost::Programs(on) if who == OWNER => self.servers.on = on,
+            ToHost::Git(on) if who == OWNER => self.asks.allow_git(on),
+            ToHost::Tell { id, question } if is_here => {
+                self.asks.ask(&self.files, who, id, question);
+            }
             ToHost::Ask {
                 server,
                 id,
@@ -405,6 +426,7 @@ impl<F: Fn(Event)> Host<F> {
     fn leave(&mut self, who: u32) {
         self.files.leave(who);
         self.servers.forget(who);
+        self.asks.forget(who);
     }
 
     fn send_as(&self, kind: u8, who: u32, frame: &[u8]) {
@@ -434,6 +456,7 @@ impl<F: Fn(Event)> Host<F> {
         let mut out = std::mem::take(&mut self.servers.first);
         out.append(&mut self.files.out);
         out.append(&mut self.servers.out);
+        out.append(&mut self.asks.out);
         for (who, message) in out {
             if who == OWNER {
                 (self.on_event)(Event::Message(message));

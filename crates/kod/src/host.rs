@@ -143,6 +143,7 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
     let tell = move |event| drop(sender.send(event));
     let (room, invite) = host_alone(root.clone(), rights, &server, languages, identity, tell)?;
     let trusted = options.trust || is_trusted(&config, &root);
+    room.send(ToHost::Git(trusted));
     room.send(ToHost::Programs(trusted && settings.room_servers));
     println!("The room of {} is at:\n\n{invite}\n", root.display());
     println!("Whoever has the link can come in. Ctrl+C ends it.");

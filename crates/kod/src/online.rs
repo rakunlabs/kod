@@ -11,12 +11,13 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use kod_core::command::Command;
-use kod_core::file::{Format, Loaded, SaveError};
+use kod_core::file::{self, Format, Loaded, SaveError};
+use kod_core::git::Status;
 use kod_core::search::{Matches, Options};
 use kod_core::workspace::Listing;
 use kod_room::{
-    Access, CaretAt, Closed, Connection, Event, Invite, Known, Left, OWNER, Opened, Person, Rights,
-    ToGuest, ToHost,
+    Access, Answer, CaretAt, Closed, Connection, Event, Invite, Known, Left, OWNER, Opened, Person,
+    Question, Rights, ToGuest, ToHost,
 };
 use rune::{Color, El, ScrollSpec, TextHighlight, Tx, col, el, row, text};
 use rune_kit::shell::PaneState;
@@ -49,6 +50,7 @@ const AGENT_STAYS: Duration = Duration::from_secs(20);
 /// Somebody in the room, or one of their agents.
 type Who = (u32, Option<String>);
 type OnText = Box<dyn FnOnce(Result<String, String>)>;
+type OnAnswer = Box<dyn FnOnce(Answer)>;
 type OnMatches = Box<dyn FnOnce(&Matches)>;
 
 pub struct Online {
@@ -97,9 +99,13 @@ pub struct Room {
     agents: HashMap<String, (u32, Instant)>,
     /// What agents have asked the owner's side for.
     reads: HashMap<u64, OnText>,
+    /// The same for what is not an open file.
+    asked: HashMap<u64, OnAnswer>,
     search: Option<(u64, OnMatches)>,
     /// Whether language servers may run for guests, as the room was told.
     programs: bool,
+    /// The same for git.
+    git: bool,
 }
 
 struct Opening {
@@ -222,6 +228,7 @@ impl Room {
     fn forget_asked(&mut self) {
         self.agents.clear();
         self.reads.clear();
+        self.asked.clear();
         self.search = None;
     }
 
@@ -440,8 +447,10 @@ impl App {
             wanted: None,
             agents: HashMap::new(),
             reads: HashMap::new(),
+            asked: HashMap::new(),
             search: None,
             programs: false,
+            git: false,
         });
     }
 
@@ -539,6 +548,24 @@ impl App {
                 texts,
             } => self.remote_answer(server, id, result, texts, tx),
             ToGuest::AskAgain { server } => self.remote_refresh(server, tx),
+            ToGuest::Git(status) => {
+                if let Some(root) = self.root.clone().filter(|_| !room.owns) {
+                    let status = status.map(|status| Status {
+                        top: root.clone(),
+                        ..*status
+                    });
+                    self.git_status(root, status, tx);
+                    self.refresh_git();
+                }
+            }
+            ToGuest::Told { id, answer } => {
+                if let Answer::Failed(e) = &answer {
+                    self.notice = Some(format!("The room could not do this: {e}"));
+                }
+                if let Some(on_answer) = room.asked.remove(&id) {
+                    on_answer(answer);
+                }
+            }
             ToGuest::NotChanged(reason) => self.notice = Some(reason),
             ToGuest::Read { id, result } => {
                 if let Some(answer) = room.reads.remove(&id) {
@@ -852,6 +879,26 @@ impl App {
         });
     }
 
+    /// Asks for something about a file of the room. Without a connection, `on_answer` never runs.
+    pub fn ask_room(
+        &mut self,
+        path: &Path,
+        question: impl FnOnce(String) -> Question,
+        on_answer: impl FnOnce(Answer) + 'static,
+    ) {
+        let id = self.take_id();
+        let name = self.name_in_room(path);
+        let Some((name, room)) = name.zip(self.online.room.as_mut()) else {
+            return;
+        };
+        if !room.is_ready() {
+            return;
+        }
+        room.asked.insert(id, Box::new(on_answer));
+        let question = question(name);
+        room.connection.send(ToHost::Tell { id, question });
+    }
+
     /// Asks for the text of a file that is not open.
     pub fn read_in_room(
         &mut self,
@@ -991,6 +1038,7 @@ impl App {
                 self.loaded(path.clone(), project, opening.place, Ok(loaded), tx);
             } else {
                 let id = self.add_doc(Some(path.clone()), Some(project), loaded);
+                self.load_base(id);
                 if self.active.is_none() {
                     self.select(id, tx);
                 }
@@ -1088,6 +1136,12 @@ impl App {
                 .iter()
                 .filter_map(|doc| Some((doc.id, doc.linked.as_ref()?)));
             let ids: Vec<_> = linked.map(|(id, linked)| (id, linked.unsent)).collect();
+            let is_viewer =
+                |doc: &&Doc| doc.linked.is_none() && doc.path.as_deref().is_some_and(is_remote);
+            let viewers = self.docs.iter().filter(is_viewer);
+            let viewers = viewers.map(|doc| (doc.id, false));
+            let ids: Vec<_> = ids.into_iter().chain(viewers).collect();
+            self.forget_room_pictures();
             for (id, unsent) in ids {
                 match unsent {
                     true => self.keep_text(id),
@@ -1240,12 +1294,19 @@ impl App {
         if room.owns {
             let settings = &self.config.settings;
             let root = self.root.as_deref();
-            let programs = settings.room_servers && root.is_some_and(|root| self.is_trusted(root));
+            let trusted = root.is_some_and(|root| self.is_trusted(root));
+            let programs = settings.room_servers && trusted;
             if let Some(room) = &mut self.online.room
                 && room.programs != programs
             {
                 room.programs = programs;
                 room.connection.send(ToHost::Programs(programs));
+            }
+            if let Some(room) = &mut self.online.room
+                && room.git != trusted
+            {
+                room.git = trusted;
+                room.connection.send(ToHost::Git(trusted));
             }
             self.link_files();
         }
@@ -1264,6 +1325,7 @@ impl App {
             open
         });
         self.tell_caret();
+        self.sync_pictures();
         self.hide_agents();
         let changed = self.find_people();
         self.go_to_wanted(tx);
@@ -1293,7 +1355,15 @@ impl App {
             else {
                 continue;
             };
-            let known = Known::State(doc.link());
+            let on_disk = doc.path.as_deref().and_then(file::stamp);
+            let is_old = on_disk != doc.stamp;
+            let state = doc.link();
+            // If another program has changed the file, the room reads it, and what is not saved here
+            // goes into that. Otherwise the next save would undo what the program did.
+            let known = match is_old {
+                true => Known::Nothing,
+                false => Known::State(state),
+            };
             room.connection.send(ToHost::Open { path, known });
         }
     }

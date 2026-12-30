@@ -23,6 +23,7 @@ use crate::history::Start;
 use crate::picker::{PickerKind, Source};
 
 const ROW: f32 = 24.0;
+const OWNERS: &str = "Only the owner of the room can do this with git";
 pub const MESSAGE_KEY: &str = "commit-message";
 
 macro_rules! icons {
@@ -185,6 +186,9 @@ impl App {
     }
 
     pub fn can_run_scm(&self, command: Command) -> bool {
+        if self.is_guest() {
+            return false;
+        }
         let Some(repo) = &self.git.repo else {
             return false;
         };
@@ -326,6 +330,10 @@ impl App {
         then: Then,
         work: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
     ) {
+        if self.is_guest() {
+            self.notice = Some(OWNERS.into());
+            return;
+        }
         self.scm.jobs.push_back(Job {
             label,
             files,
@@ -780,15 +788,17 @@ pub fn panel(app: &App, k: &Kit) -> El {
     };
     let Some(repo) = &app.git.repo else {
         let page = col().key("scm").w_full().grow(1.0).padding(16.0).gap(12.0);
+        if app.is_guest() {
+            return page.children(app.git.known.then(|| {
+                faint("The folder of the room is in no git repository, or git is off there.")
+            }));
+        }
         if app
             .root
             .as_deref()
             .is_some_and(|root| !app.is_trusted(root))
         {
-            return page.child(faint(match app.is_guest() {
-                true => "Only the owner of the room can use git here.",
-                false => "Git is off, because the folder is not trusted.",
-            }));
+            return page.child(faint("Git is off, because the folder is not trusted."));
         }
         if !app.git.known {
             return page;
@@ -836,9 +846,40 @@ pub fn panel(app: &App, k: &Kit) -> El {
         .hover(k.c.hover)
         .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::SwitchBranch, tx))
         .child(rune::icon(&BRANCH, 16.0).color(k.c.text_muted))
-        .child(small(head).color(k.c.text_base).truncate().min_w(0.0))
+        .child(
+            small(head.clone())
+                .color(k.c.text_base)
+                .truncate()
+                .min_w(0.0),
+        )
         .children(count("↓", repo.behind))
         .children(count("↑", repo.ahead));
+    let guest = app.is_guest();
+    if guest {
+        // The buttons are for the owner.
+        let top = col()
+            .key("scm-top")
+            .w_full()
+            .px(14.0)
+            .pt(10.0)
+            .gap(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(rune::icon(&BRANCH, 16.0).color(k.c.text_muted))
+                    .child(small(head).color(k.c.text_base).truncate().min_w(0.0))
+                    .children(count("↓", repo.behind))
+                    .children(count("↑", repo.ahead)),
+            )
+            .children(
+                repo.operation
+                    .map(|own| small(own.title()).color(k.c.warning.fg)),
+            )
+            .child(faint("Only the owner of the room can commit."));
+        return changes_page(app, repo, top, k);
+    }
     let remote = row()
         .w_full()
         .gap(2.0)
@@ -941,6 +982,18 @@ pub fn panel(app: &App, k: &Kit) -> El {
         )
         .children(unsaved.map(|note| faint(&note).color(k.c.warning.fg)));
 
+    changes_page(app, repo, top, k)
+}
+
+/// The list of what has changed, under `top`.
+fn changes_page(app: &App, repo: &Repo, top: El, k: &Kit) -> El {
+    let faint = |label: &str| {
+        text(label.to_owned())
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .wrap()
+    };
+    let guest = app.is_guest();
     let rows = app.rows(repo);
     let changes = &repo.changes;
     let nothing = [
@@ -966,8 +1019,8 @@ pub fn panel(app: &App, k: &Kit) -> El {
                 Row::Stashed(_, id, file) => format!("stashed-{id}-{}", file.path).into(),
             },
             move |_: &App, at| match &rows[at] {
-                Row::Title(group, count) => title_row(*group, *count, &kit),
-                Row::File(group, entry) => file_row(*group, entry, &kit),
+                Row::Title(group, count) => title_row(*group, *count, guest, &kit),
+                Row::File(group, entry) => file_row(*group, entry, guest, &kit),
                 Row::Stashes(count) => list_title("Stashes", *count, &kit),
                 Row::Stash(stash) => stash_row(stash, &kit),
                 Row::Stashed(stash, id, file) => stashed_row(stash, id, file, &kit),
@@ -1013,7 +1066,7 @@ pub fn panel(app: &App, k: &Kit) -> El {
         .children(running)
 }
 
-fn title_row(group: Group, count: usize, k: &Kit) -> El {
+fn title_row(group: Group, count: usize, guest: bool, k: &Kit) -> El {
     let button = |glyph, label: &str, id: &str, act: fn(&mut App, Group)| {
         small_button(glyph, label)
             .on_press(move |app: &mut App, _: &mut Tx| act(app, group))
@@ -1031,6 +1084,7 @@ fn title_row(group: Group, count: usize, k: &Kit) -> El {
         })
     };
     let buttons = match group {
+        _ if guest => vec![],
         Group::Conflicts => vec![],
         Group::Staged => vec![button(&UNSTAGE, "Unstage All", "unstage", |app, group| {
             app.unstage(app.entries(group).to_vec());
@@ -1131,7 +1185,7 @@ fn list_title(title: &'static str, count: usize, k: &Kit) -> El {
         .child(el().grow(1.0))
 }
 
-fn file_row(group: Group, entry: &Entry, k: &Kit) -> El {
+fn file_row(group: Group, entry: &Entry, guest: bool, k: &Kit) -> El {
     let (folder, name) = entry.path.rsplit_once('/').unwrap_or(("", &entry.path));
     let (letter, color) = git::badge(entry.state, k);
     let button = |glyph, label: &str, id: &str, act: fn(&mut App, Group, Entry)| {
@@ -1150,7 +1204,7 @@ fn file_row(group: Group, entry: &Entry, k: &Kit) -> El {
             }
         }));
     }
-    if matches!(group, Group::Changed | Group::Untracked) {
+    if !guest && matches!(group, Group::Changed | Group::Untracked) {
         buttons.push(button(
             &DISCARD,
             "Discard Changes",
@@ -1160,15 +1214,15 @@ fn file_row(group: Group, entry: &Entry, k: &Kit) -> El {
             },
         ));
     }
-    buttons.push(if group == Group::Staged {
-        button(&UNSTAGE, "Unstage", "unstage", |app, _, entry| {
+    let stage = || match group {
+        Group::Staged => button(&UNSTAGE, "Unstage", "unstage", |app, _, entry| {
             app.unstage(vec![entry])
-        })
-    } else {
-        button(&STAGE, "Stage", "stage", |app, _, entry| {
+        }),
+        _ => button(&STAGE, "Stage", "stage", |app, _, entry| {
             app.stage(vec![entry])
-        })
-    });
+        }),
+    };
+    buttons.extend((!guest).then(stage));
     let own = entry.clone();
     let full = match &entry.from {
         Some(from) => format!("{from} → {}", entry.path),

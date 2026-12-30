@@ -14,6 +14,7 @@ use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
+use kod_room::{Answer, Question};
 use rune::{Color, El, Image, ImageCache, ImageError, Pixels, ScrollPos, ScrollSpec, Tx, col};
 use rune_kit::Kit;
 use rune_kit::syntax::SyntaxTheme;
@@ -21,6 +22,7 @@ use rune_kit::syntax::SyntaxTheme;
 use crate::app::{App, Doc, DocId, Message};
 use crate::graph;
 use crate::history;
+use crate::online::{is_remote, shown_path};
 use crate::preview;
 use crate::rebase;
 use crate::settings;
@@ -80,7 +82,12 @@ pub struct Pictures {
     /// By their addresses.
     web: RefCell<HashMap<String, Image>>,
     downloads: Cell<u64>,
+    /// Those of a room that were not asked for yet.
+    wanted: RefCell<Vec<(PathBuf, Sender<Fetched>)>>,
+    waker: rune::Waker,
 }
+
+type Fetched = Result<Vec<u8>, String>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -118,10 +125,12 @@ impl Pictures {
         // SVG files, such as badges, have no text without a font.
         ImageCache::seed_default_svg_fonts_if_unset(&[SVG_FONT], settings::SANS);
         Self {
-            cache: ImageCache::new(waker),
+            cache: ImageCache::new(waker.clone()),
             files: RefCell::default(),
             web: RefCell::default(),
             downloads: Cell::default(),
+            wanted: RefCell::default(),
+            waker,
         }
     }
 
@@ -151,55 +160,87 @@ impl Pictures {
         self.web.borrow_mut().retain(|_, image| works(image));
     }
 
+    /// Forgets the files of a room.
+    fn forget_room(&self) {
+        self.files.borrow_mut().retain(|path, _| !is_remote(path));
+        self.wanted.borrow_mut().clear();
+    }
+
+    /// Loads an image in the background. The images are found again by their names, so this has a
+    /// new key each time.
+    fn fetch(&self, load: impl FnOnce() -> Fetched + Send + 'static) -> Image {
+        let number = self.downloads.get();
+        self.downloads.set(number + 1);
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&number.to_le_bytes());
+        self.cache
+            .fetch_keyed(key, move |_| load().map(Arc::from).map_err(ImageError))
+    }
+
+    /// Asks for an image of a room, once the window is not being drawn any more.
+    fn ask(&self, path: &Path) -> Image {
+        let (sender, came) = channel();
+        self.wanted.borrow_mut().push((path.to_owned(), sender));
+        (self.waker)();
+        self.fetch(move || {
+            let gone = |_| "there is no connection to the room".to_owned();
+            came.recv().map_err(gone)?
+        })
+    }
+
     fn download(&self, url: String) -> Image {
         let mut web = self.web.borrow_mut();
         let load = |url: &String| {
-            let (number, url) = (self.downloads.get(), url.clone());
-            self.downloads.set(number + 1);
-            // `web` finds images again, so this only has to be different for each.
-            let mut key = [0; 32];
-            key[..8].copy_from_slice(&number.to_le_bytes());
-            self.cache.fetch_keyed(key, move |_| {
-                kod_core::web::get(&url).map(Arc::from).map_err(ImageError)
-            })
+            let url = url.clone();
+            self.fetch(move || kod_core::web::get(&url))
         };
         web.entry(url).or_insert_with_key(load).clone()
     }
 
     fn file(&self, path: PathBuf) -> Image {
         let mut files = self.files.borrow_mut();
-        let load = |path: &PathBuf| self.cache.file(path, SVG_SIZE, 1.0);
+        let load = |path: &PathBuf| match is_remote(path) {
+            true => self.ask(path),
+            false => self.cache.file(path, SVG_SIZE, 1.0),
+        };
         files.entry(path).or_insert_with_key(load).clone()
     }
 }
 
 impl App {
+    /// Asks the room for the images that Markdown files in it show.
+    pub fn sync_pictures(&mut self) {
+        let Some(pictures) = &self.pictures else {
+            return;
+        };
+        let wanted = std::mem::take(&mut *pictures.wanted.borrow_mut());
+        for (path, sender) in wanted {
+            self.ask_room(&path, Question::Bytes, move |answer| {
+                sender.send(bytes_of(answer)).ok();
+            });
+        }
+    }
+
+    pub fn forget_room_pictures(&self) {
+        if let Some(pictures) = &self.pictures {
+            pictures.forget_room();
+        }
+    }
+
     /// Opens a file that is not text. It is read in the background.
     pub fn open_viewer(&mut self, path: PathBuf, kind: Kind) {
         let deliver = self.deliver();
         let id = self.take_id();
-        thread::spawn(move || {
-            let opened = |result| Message::Viewed {
-                id,
-                path: path.clone(),
-                result,
-            };
-            let bytes = match read(&path) {
-                Ok(bytes) => bytes,
-                Err(e) => return deliver(opened(Err(e))),
-            };
-            if kind == Kind::Image {
-                return deliver(opened(open_image(bytes)));
-            }
-            // A damaged file must not take the editor down.
-            let work = AssertUnwindSafe(|| show_pdf(id, bytes, &deliver, &opened));
-            let failed = match catch_unwind(work) {
-                Ok(Ok(())) => return,
-                Ok(Err(e)) => e,
-                Err(_) => "the PDF is damaged".into(),
-            };
-            deliver(opened(Err(failed)));
-        });
+        if is_remote(&path) {
+            let own = path.clone();
+            self.ask_room(&path, Question::Bytes, move |answer| {
+                let bytes = bytes_of(answer);
+                thread::spawn(move || show(id, own, kind, || bytes, deliver));
+            });
+            return;
+        }
+        let own = path.clone();
+        thread::spawn(move || show(id, path, kind, || read(&own), deliver));
     }
 
     pub fn viewed(
@@ -216,7 +257,7 @@ impl App {
         let place = self.sessions.awaited.remove(&path);
         let behind = place.as_ref().is_some_and(|own| !own.active) && self.active.is_some();
         match result {
-            Err(e) => self.notice = Some(format!("Could not show {}: {e}", path.display())),
+            Err(e) => self.notice = Some(format!("Could not show {}: {e}", shown_path(&path))),
             Ok(viewer) => {
                 let shown = open.map(|doc| doc.id);
                 if shown.is_none() {
@@ -293,6 +334,45 @@ pub fn clean(joined: &Path) -> PathBuf {
         }
     }
     clean
+}
+
+/// The bytes that the owner's side of a room has sent.
+fn bytes_of(answer: Answer) -> Result<Vec<u8>, String> {
+    match answer {
+        Answer::Bytes(bytes) => Ok(bytes),
+        Answer::Failed(e) => Err(e),
+        _ => Err("the room has sent something else".into()),
+    }
+}
+
+/// Makes a file ready that is not text. Returns when nobody needs its pages any more.
+fn show(
+    id: DocId,
+    path: PathBuf,
+    kind: Kind,
+    read: impl FnOnce() -> Result<Vec<u8>, String>,
+    deliver: impl Fn(Message),
+) {
+    let opened = |result| Message::Viewed {
+        id,
+        path: path.clone(),
+        result,
+    };
+    let bytes = match read() {
+        Ok(bytes) => bytes,
+        Err(e) => return deliver(opened(Err(e))),
+    };
+    if kind == Kind::Image {
+        return deliver(opened(open_image(bytes)));
+    }
+    // A damaged file must not take the editor down.
+    let work = AssertUnwindSafe(|| show_pdf(id, bytes, &deliver, &opened));
+    let failed = match catch_unwind(work) {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e,
+        Err(_) => "the PDF is damaged".into(),
+    };
+    deliver(opened(Err(failed)));
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {

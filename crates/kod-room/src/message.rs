@@ -2,6 +2,7 @@
 //! in [`crate::crypt`].
 
 use kod_core::file::{Format, Stamp};
+use kod_core::git::{At, Commit, Status};
 use kod_core::search::{Matches, Options};
 use kod_core::workspace::Listing;
 use kod_lsp::{Capabilities, Encoding, Failure, RequestId, TextEdit};
@@ -89,6 +90,43 @@ pub struct Place {
     pub caret: CaretAt,
 }
 
+/// Files have the names that they have in the room.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub enum Question {
+    /// The staged or committed text.
+    Base(String),
+    History(String),
+    Compare {
+        path: String,
+        start: StartAt,
+        with_current: bool,
+    },
+    /// A file that is not text, such as an image.
+    Bytes(String),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub enum StartAt {
+    Newest,
+    Unstaged,
+    Staged,
+    /// By its id.
+    Commit(String),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub enum Answer {
+    Failed(String),
+    Base(Option<String>),
+    History(Vec<Commit>),
+    Compared {
+        at: At,
+        history: Vec<Commit>,
+        texts: [String; 2],
+    },
+    Bytes(Vec<u8>),
+}
+
 /// Paths are relative to the folder, separated by `/`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum ToHost {
@@ -172,6 +210,13 @@ pub enum ToHost {
     Moved {
         from: String,
         to: String,
+    },
+    /// Only from the owner: whether git may run for guests.
+    Git(bool),
+    /// Asks for what is not in the open files.
+    Tell {
+        id: u64,
+        question: Question,
     },
 }
 
@@ -276,4 +321,11 @@ pub enum ToGuest {
     Secret([u8; 32]),
     /// There is no way back into the room.
     Ended(String),
+    /// What git says about the folder. `None` if it is in no repository, or git is off.
+    Git(Option<Box<Status>>),
+    /// The answer to [`ToHost::Tell`].
+    Told {
+        id: u64,
+        answer: Answer,
+    },
 }

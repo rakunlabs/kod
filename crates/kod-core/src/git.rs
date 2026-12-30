@@ -1,5 +1,6 @@
 //! What git knows about a folder. It runs the `git` command, inside WSL for files there.
 
+mod compare;
 pub mod graph;
 pub mod plan;
 pub mod repo;
@@ -15,17 +16,19 @@ use std::thread;
 use std::time::Duration;
 
 use imara_diff::{Algorithm, Diff, InternedInput};
+use serde::{Deserialize, Serialize};
 
 use crate::file::{BOM, Format, encode};
 use crate::wsl;
 
+pub use compare::{At, Comparison, Start, compare};
 pub use repo::{Operation, Stash};
 
 const MAX_COMMITS: usize = 500;
 /// How long to wait for the rest of what git has printed.
 const LAST_WORDS: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub enum FileState {
     Untracked,
     Added,
@@ -35,7 +38,7 @@ pub enum FileState {
     Conflict,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Status {
     /// The id of the current commit.
     pub commit: String,
@@ -57,7 +60,7 @@ pub struct Status {
 }
 
 /// Every changed file of the repository. One can be both staged and changed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Changes {
     pub conflicts: Vec<Entry>,
     /// What the next commit has.
@@ -66,7 +69,7 @@ pub struct Changes {
     pub untracked: Vec<Entry>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Entry {
     /// From the top of the repository.
     pub path: String,
@@ -124,6 +127,12 @@ pub fn status(folder: &Path) -> Option<Status> {
     Some(status)
 }
 
+/// Where a folder is in its repository, such as `a/b/`. Empty for the top.
+pub fn prefix(folder: &Path) -> Option<String> {
+    let prefix = text(run(folder, &["rev-parse", "--show-prefix"])?);
+    Some(prefix.trim_end_matches('\n').to_owned())
+}
+
 /// The staged or committed text of a file. `None` when git doesn't have it.
 pub fn base(file: &Path) -> Option<String> {
     version(file, "")
@@ -155,7 +164,7 @@ fn place(file: &Path) -> Option<(&Path, String)> {
 }
 
 /// A commit that changed a file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Commit {
     pub id: String,
     pub author: String,

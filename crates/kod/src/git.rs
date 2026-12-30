@@ -5,10 +5,12 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use kod_core::git::{self, Change, Changes, FileState, Operation, Stash, Status};
+use kod_room::{Answer, Question};
 use rune::{Color, Tx};
 use rune_kit::Kit;
 
 use crate::app::{App, DocId, Message};
+use crate::online::is_remote;
 
 /// Changes in larger files are not marked.
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -118,7 +120,21 @@ impl App {
     }
 
     pub fn load_base(&mut self, id: DocId) {
-        let path = self.doc(id).and_then(|doc| doc.path.clone());
+        let path = self.doc(id).filter(|doc| doc.viewer.is_none());
+        let path = path.and_then(|doc| doc.path.clone());
+        if let Some(path) = path.clone().filter(|path| is_remote(path)) {
+            // Without git, there is no answer to wait for.
+            if self.git.repo.is_some() {
+                let (deliver, file) = (self.deliver(), path.clone());
+                self.ask_room(&path, Question::Base, move |answer| {
+                    if let Answer::Base(text) = answer {
+                        let path = file;
+                        deliver(Message::GitBase { id, path, text });
+                    }
+                });
+            }
+            return;
+        }
         if let Some(path) = path.filter(|path| self.is_trusted(path)) {
             self.spawn(move || Message::GitBase {
                 id,

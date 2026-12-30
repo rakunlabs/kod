@@ -1178,7 +1178,8 @@ impl App {
                 self.selected_commit()
                     .is_some_and(|at| self.can_run_on_commit(command, at))
             }
-            ShowGit | ShowFiles | GitGraph => self.root.is_some(),
+            GitGraph => self.local_root().is_some(),
+            ShowGit | ShowFiles => self.root.is_some(),
             OpenChanges | FileHistory | OpenOnWeb | CopyWebLink => self.can_use_git(),
             command if What::of(command).is_some() => {
                 What::of(command).is_some_and(|(what, _)| self.can_find_places(what))
@@ -1548,9 +1549,8 @@ impl App {
     pub fn open_file(&mut self, path: PathBuf, place: Option<Place>) {
         self.glances.remove(&path);
         if online::is_remote(&path) {
-            if viewer::kind(&path).is_some() {
-                self.notice = Some("Images and PDFs can't be shown in a room yet".into());
-                return;
+            if let Some(kind) = viewer::kind(&path) {
+                return self.open_viewer(path, kind);
             }
             return self.open_in_room(path, place);
         }

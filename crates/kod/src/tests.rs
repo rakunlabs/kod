@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
@@ -420,6 +422,22 @@ fn completes_words() {
     assert!(rt.state.lsp.menu.is_none());
     command(&mut rt, 'z');
     assert_eq!(rt.state.docs[0].edit.text, "apbad\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_import_is_only_added_once() {
+    let (_dir, _path, mut rt) = open_with_server("bad\n");
+    type_text(&mut rt, "a");
+    wait(&mut rt, "the menu", |app| app.lsp.menu.is_some());
+    // As if the server had not told more about it yet.
+    rt.state.lsp.menu.as_mut().unwrap().forget_resolved();
+    press(&mut rt, Key::Enter, Mods::NONE);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rt.state.docs[0].edit.text, "import apple\napplebad\n");
 }
 
 #[cfg(unix)]
@@ -4711,6 +4729,143 @@ fn the_panel_shows_who_is_in_the_room() {
     click(&mut room.owner, "online");
     click(&mut room.owner, "room-remove-1");
     room.wait("the guest to go", |_, guest| guest.online.room.is_none());
+}
+
+/// Runs git in a folder.
+fn git_in(folder: &Path, args: &[&str]) {
+    let own = ["-c", "user.name=Ada", "-c", "user.email=a@b.c"];
+    let done = std::process::Command::new("git")
+        .args(own)
+        .args(args)
+        .current_dir(folder)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
+#[test]
+fn guests_see_what_git_says() {
+    use kod_core::command::Command;
+    let (dir, mut owner) = folder_with("one\n");
+    // The room is a part of the repository, and the rest is not for guests.
+    fs::write(dir.path().join(".env"), "SECRET=0\n").unwrap();
+    git_in(dir.path(), &["init", "-q", "-b", "main"]);
+    git_in(dir.path(), &["add", "-A"]);
+    git_in(dir.path(), &["commit", "-q", "-m", "First"]);
+    fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+    git_in(dir.path(), &["commit", "-q", "-a", "-m", "Second"]);
+    owner.update(|app, _| app.refresh_git());
+    let mut room = meet_with(dir, owner, open(&[]), true);
+    room.wait("the branch", |_, guest| guest.git.head == "main");
+    room.open("a.txt");
+    room.wait("the base", |_, guest| guest.can_use_git());
+    type_text(&mut room.guest, "x");
+    command(&mut room.guest, 's');
+    let changed = |guest: &App| -> Vec<String> {
+        let repo = guest.git.repo.as_ref().unwrap();
+        let changes = repo.changes.changed.iter();
+        changes.map(|entry| entry.path.clone()).collect()
+    };
+    room.wait("the change", |_, guest| {
+        changed(guest) == ["a.txt"] && !guest.docs[0].changes.is_empty()
+    });
+
+    room.guest
+        .update(|app, tx| app.run(Command::OpenChanges, tx));
+    let shows = |guest: &App, old: &str, new: &str| {
+        guest
+            .shown_texts()
+            .is_some_and(|texts| *texts == [old.to_owned(), new.to_owned()])
+    };
+    room.wait("the comparison", |_, guest| {
+        shows(guest, "one\ntwo\n", "xone\ntwo\n")
+    });
+    room.guest.update(|app, _| app.step_change(true));
+    room.wait("the commit", |_, guest| shows(guest, "one\n", "one\ntwo\n"));
+    // Nothing can be changed from here.
+    for own in [Command::Commit, Command::StageAll, Command::GitPush] {
+        assert!(!room.guest.state.can_run(own));
+    }
+    room.guest.update(|app, tx| app.run(Command::ShowGit, tx));
+    for _ in 0..60 {
+        room.guest.frame(1.0 / 60.0);
+    }
+    assert!(room.guest.find("commit-message").is_none());
+    assert!(room.guest.find("scm-open-Changed-a.txt").is_some());
+}
+
+#[test]
+fn a_room_keeps_what_other_programs_have_changed() {
+    for typed in [false, true] {
+        let (dir, mut owner) = folder_with("one\ntwo\n");
+        if typed {
+            type_text(&mut owner, "x");
+        }
+        // Such as with `git pull`, which the window doesn't notice.
+        fs::write(dir.path().join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let mut room = meet_with(dir, owner, open(&[]), true);
+        room.open("a.txt");
+        type_text(&mut room.guest, "y");
+        let text = match typed {
+            true => ["xyone\ntwo\nthree\n", "yxone\ntwo\nthree\n"],
+            false => ["yone\ntwo\nthree\n"; 2],
+        };
+        room.wait("the merged text", |owner, guest| {
+            let own = &owner.docs[0].edit.text;
+            text.contains(&own.as_str()) && *own == guest.docs[0].edit.text
+        });
+        assert_eq!(room.owner.state.prompt, None);
+        command(&mut room.guest, 's');
+        room.wait("the save", |owner, guest| {
+            !owner.docs[0].dirty && !guest.docs[0].dirty
+        });
+        let saved = fs::read_to_string(room.dir.path().join("a.txt")).unwrap();
+        assert!(text.contains(&saved.as_str()), "{saved}");
+    }
+}
+
+#[test]
+fn guests_see_images() {
+    let (dir, owner) = folder_with("one\n");
+    let icon = include_bytes!("../../../assets/icon/kod.png");
+    fs::write(dir.path().join("icon.png"), icon).unwrap();
+    fs::write(dir.path().join("broken.png"), "x").unwrap();
+    let large: Vec<u8> = (0..10 << 20).map(|at: u32| (at % 251) as u8).collect();
+    fs::write(dir.path().join("large.png"), &large).unwrap();
+    fs::write(dir.path().join("larger.png"), [&large[..], b"x"].concat()).unwrap();
+    let mut room = meet_with(dir, owner, open(&[]), true);
+    room.wait("the files", |_, guest| guest.paths.len() == 6);
+    room.guest
+        .update(|app, tx| app.open_entry("icon.png", None, tx));
+    room.wait("the image", |_, guest| {
+        let doc = guest.active_doc();
+        doc.is_some_and(|doc| matches!(doc.viewer, Some(crate::viewer::Viewer::Image { .. })))
+    });
+    let came = Rc::new(RefCell::new(None));
+    let own = Rc::clone(&came);
+    room.guest.update(|app, _| {
+        let path = app.root.as_ref().unwrap().join("large.png");
+        app.ask_room(&path, kod_room::Question::Bytes, move |answer| {
+            *own.borrow_mut() = Some(answer);
+        });
+    });
+    room.wait("the large file", |_, _| came.borrow().is_some());
+    let came = came.take();
+    assert!(matches!(came, Some(kod_room::Answer::Bytes(bytes)) if bytes == large));
+    for name in ["broken.png", "larger.png"] {
+        room.guest.update(|app, tx| {
+            app.notice = None;
+            app.open_entry(name, None, tx);
+        });
+        room.wait("the reason", |_, guest| {
+            guest.notice.as_ref().is_some_and(|own| own.contains(name))
+        });
+    }
+    room.guest
+        .update(|app, tx| app.run(kod_core::command::Command::LeaveRoom, tx));
+    room.wait("the end", |_, guest| {
+        guest.online.room.is_none() && guest.docs.is_empty()
+    });
 }
 
 /// A server for rooms, which stops when it is dropped.

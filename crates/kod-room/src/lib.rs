@@ -5,6 +5,7 @@
 
 #![deny(unsafe_code)]
 
+mod asks;
 mod check;
 mod crypt;
 mod files;
@@ -18,8 +19,8 @@ pub use check::{read_place, read_update};
 pub use files::{Left, merge};
 pub use invite::{Invite, server as server_address};
 pub use message::{
-    Access, CaretAt, Digest, Known, OWNER, Opened, Person, Place, Rights, RoomServer, ServerState,
-    ToGuest, ToHost, digest,
+    Access, Answer, CaretAt, Digest, Known, OWNER, Opened, Person, Place, Question, Rights,
+    RoomServer, ServerState, StartAt, ToGuest, ToHost, digest,
 };
 pub use room::{Closed, Connection, Event, Identity, host, host_alone, join, wait_for_end};
 

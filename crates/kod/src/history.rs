@@ -7,13 +7,16 @@ use std::sync::Arc;
 
 use kod_core::command::Command;
 use kod_core::file;
-use kod_core::git::{self, Author, Commit};
+pub use kod_core::git::Start;
+use kod_core::git::{self, At, Author, Commit, Comparison};
+use kod_room::{Answer, Question, StartAt};
 use rune::{El, Icon, Tx, col, el, row, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl};
 
 use crate::app::{App, DocId, Message};
 use crate::keys;
+use crate::online::is_remote;
 use crate::picker::{PickerKind, Source};
 use crate::scm;
 use crate::viewer::Viewer;
@@ -57,25 +60,6 @@ impl Default for Diffs {
     }
 }
 
-/// Where to start in the past of a file.
-#[derive(Clone, Debug)]
-pub enum Start {
-    /// What is not staged, or without that, the last commit.
-    Newest,
-    Unstaged,
-    Staged,
-    Commit(Commit),
-}
-
-/// Which change of a file is shown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum At {
-    Unstaged,
-    Staged,
-    /// An index in the history.
-    Commit(usize),
-}
-
 /// One change of a file, and the way to the others.
 struct Diff {
     path: PathBuf,
@@ -106,21 +90,54 @@ pub struct Compared {
     note: Option<&'static str>,
 }
 
-impl At {
-    fn older(self, history: &[Commit]) -> Option<Self> {
-        let next = match self {
-            Self::Unstaged | Self::Staged => 0,
-            Self::Commit(index) => index + 1,
-        };
-        (next < history.len()).then_some(Self::Commit(next))
-    }
+/// The change before one.
+fn before(at: At, history: &[Commit]) -> Option<At> {
+    let next = match at {
+        At::Unstaged | At::Staged => 0,
+        At::Commit(index) => index + 1,
+    };
+    (next < history.len()).then_some(At::Commit(next))
+}
 
-    fn newer(self) -> Option<Self> {
-        match self {
-            Self::Unstaged | Self::Staged => None,
-            Self::Commit(0) => Some(Self::Unstaged),
-            Self::Commit(index) => Some(Self::Commit(index - 1)),
-        }
+fn after(at: At) -> Option<At> {
+    match at {
+        At::Unstaged | At::Staged => None,
+        At::Commit(0) => Some(At::Unstaged),
+        At::Commit(index) => Some(At::Commit(index - 1)),
+    }
+}
+
+/// Which tab asked for a change, and when.
+struct Asker {
+    id: DocId,
+    asked: u64,
+    /// The name of the file to show.
+    name: String,
+}
+
+impl Asker {
+    fn take(self, Comparison { at, history, texts }: Comparison) -> Message {
+        let [old, new] = &texts;
+        let note = if old == new {
+            Some("Nothing is different")
+        } else if old.len().max(new.len()) > MAX_BYTES {
+            Some("The file is too large to compare")
+        } else if old.contains('\0') || new.contains('\0') {
+            Some("The file is not text")
+        } else {
+            None
+        };
+        Message::Compared(Compared {
+            id: self.id,
+            asked: self.asked,
+            at,
+            history,
+            file: note
+                .is_none()
+                .then(|| FileDiff::from_texts(self.name, old, new)),
+            note,
+            texts,
+        })
     }
 }
 
@@ -159,6 +176,21 @@ impl App {
         };
         match command {
             Command::OpenChanges => self.open_diff(path, Start::Newest, tx),
+            Command::FileHistory if is_remote(&path) => {
+                let (deliver, file) = (self.deliver(), path.clone());
+                self.ask_room(&path, Question::History, move |answer| {
+                    if let Answer::History(commits) = answer {
+                        let commits = Some(commits);
+                        deliver(Message::History {
+                            path: file,
+                            commits,
+                        });
+                    }
+                });
+            }
+            Command::OpenOnWeb | Command::CopyWebLink if is_remote(&path) => {
+                self.notice = Some("Only the owner of the room can do this".into());
+            }
             Command::FileHistory => self.spawn(move || Message::History {
                 commits: git::history(&path, None),
                 path,
@@ -255,75 +287,38 @@ impl App {
         let mut docs = self.docs.iter();
         let open = docs.find(|doc| doc.path.as_ref() == Some(&path) && doc.viewer.is_none());
         let open = open.map(|doc| doc.edit.text.clone());
+        let shown = shown.as_deref();
+        let name = shown.and_then(|root| path.strip_prefix(root).ok());
+        let name = name.unwrap_or(&path).display().to_string();
+        let asker = Asker { id, asked, name };
+        if is_remote(&path) {
+            let start = match start {
+                Start::Newest => StartAt::Newest,
+                Start::Unstaged => StartAt::Unstaged,
+                Start::Staged => StartAt::Staged,
+                Start::Commit(commit) => StartAt::Commit(commit.id),
+            };
+            let ask = |path| Question::Compare {
+                path,
+                start,
+                with_current,
+            };
+            let deliver = self.deliver();
+            self.ask_room(&path, ask, move |answer| {
+                if let Answer::Compared { at, history, texts } = answer {
+                    let history = history.into();
+                    deliver(asker.take(Comparison { at, history, texts }));
+                }
+            });
+            return;
+        }
         self.spawn(move || {
             let now = || {
                 let text = open.clone();
                 let read = || file::load(&path).map_or(String::new(), |loaded| loaded.text);
                 text.unwrap_or_else(read).replace("\r\n", "\n")
             };
-            let mut history = known.unwrap_or_else(|| {
-                let found = git::history(&path, None);
-                found.unwrap_or_default().into()
-            });
-            let find = |history: &[Commit], id: &str| history.iter().position(|c| c.id == id);
-            let unstaged = || [git::base(&path).unwrap_or_default(), now()];
-            let of_commit = |commit: &Commit| {
-                let folder = path.parent().unwrap_or(&path);
-                let [before, after] = git::versions(folder, commit);
-                if with_current {
-                    [after, now()]
-                } else {
-                    [before, after]
-                }
-            };
-            let (at, texts) = match start {
-                Start::Staged => {
-                    let of = |text: Option<String>| text.unwrap_or_default();
-                    (At::Staged, [of(git::head(&path)), of(git::base(&path))])
-                }
-                Start::Unstaged => (At::Unstaged, unstaged()),
-                Start::Newest => match (unstaged(), history.first()) {
-                    ([old, new], Some(last)) if old == new => (At::Commit(0), of_commit(last)),
-                    (texts, _) => (At::Unstaged, texts),
-                },
-                Start::Commit(commit) => {
-                    if find(&history, &commit.id).is_none() {
-                        // It is on another branch.
-                        let found = git::history(&path, Some(&commit.id));
-                        history = found.unwrap_or_default().into();
-                    }
-                    if find(&history, &commit.id).is_none() {
-                        history = [commit.clone()].into();
-                    }
-                    let at = find(&history, &commit.id).unwrap_or(0);
-                    (At::Commit(at), of_commit(&commit))
-                }
-            };
-            let [old, new] = &texts;
-            let note = if old == new {
-                Some("Nothing is different")
-            } else if old.len().max(new.len()) > MAX_BYTES {
-                Some("The file is too large to compare")
-            } else if old.contains('\0') || new.contains('\0') {
-                Some("The file is not text")
-            } else {
-                None
-            };
-            let shown = shown
-                .as_deref()
-                .and_then(|root| path.strip_prefix(root).ok());
-            let shown = shown.unwrap_or(&path).display().to_string();
-            Message::Compared(Compared {
-                id,
-                asked,
-                at,
-                history,
-                file: note
-                    .is_none()
-                    .then(|| FileDiff::from_texts(shown, old, new)),
-                note,
-                texts,
-            })
+            asker.take(git::compare(&path, start, with_current, known, now))
         });
     }
 
@@ -396,9 +391,9 @@ impl App {
     fn stepped(&self, older: bool) -> Option<At> {
         let diff = self.diffs.open.get(&self.active?)?;
         if older {
-            diff.at.older(diff.history.as_deref()?)
+            before(diff.at, diff.history.as_deref()?)
         } else {
-            diff.at.newer()
+            after(diff.at)
         }
     }
 
@@ -444,7 +439,7 @@ impl App {
     pub fn sync_authors(&mut self) {
         let open: Vec<_> = self.docs.iter().map(|doc| doc.id).collect();
         self.diffs.open.retain(|id, _| open.contains(id));
-        if !self.config.settings.line_author || !self.can_use_git() {
+        if !self.config.settings.line_author || !self.can_use_git() || self.is_guest() {
             return;
         }
         let Some(doc) = self.active.and_then(|id| self.doc_mut(id)) else {

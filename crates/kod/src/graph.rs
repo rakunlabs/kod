@@ -99,6 +99,10 @@ impl Graph {
 
 impl App {
     pub fn open_graph(&mut self, tx: &mut Tx) {
+        if self.is_guest() {
+            self.notice = Some("The commits of a room can't be shown as a graph yet".into());
+            return;
+        }
         let is_graph = |viewer: &Viewer| matches!(viewer, Viewer::Graph);
         let mut docs = self.docs.iter();
         let open = docs.find(|doc| doc.viewer.as_ref().is_some_and(is_graph));

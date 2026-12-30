@@ -205,6 +205,11 @@ fn is_inside(path: &str) -> bool {
     path.split('/').all(is_name) && !path.contains(['\\', ':', '\0'])
 }
 
+/// Whether guests may know about a file with this name, which may be gone.
+pub fn is_visible(name: &str) -> bool {
+    is_inside(name) && !is_secret(name)
+}
+
 impl Shared {
     fn is_dirty(&self) -> bool {
         self.text != self.saved.0 || self.format != self.saved.1
@@ -595,13 +600,26 @@ impl Files {
             .map(|(&file, _)| file)
     }
 
-    fn load(&self, path: &str) -> Result<Loaded, String> {
-        if !self.allowed.contains(path) {
+    /// Where a file of the room is.
+    pub fn place(&self, name: &str) -> Result<PathBuf, String> {
+        if !self.allowed.contains(name) {
             return Err("The file is not in the room".into());
         }
-        let full = self.full(path);
-        self.check_place(&full)?;
-        file::load(&full).map_err(|e| e.to_string())
+        let full = self.full(name);
+        self.check_place(&full).map(|()| full)
+    }
+
+    /// As [`Self::place`], also for a file that is gone.
+    pub fn place_of_any(&self, name: &str) -> Result<PathBuf, String> {
+        let full = self.full(name);
+        if !is_visible(name) || full.symlink_metadata().is_ok() {
+            return self.place(name);
+        }
+        self.check_place(&full).map(|()| full)
+    }
+
+    fn load(&self, path: &str) -> Result<Loaded, String> {
+        file::load(&self.place(path)?).map_err(|e| e.to_string())
     }
 
     pub fn read(&self, path: &str) -> Result<String, String> {

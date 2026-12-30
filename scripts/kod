@@ -13,6 +13,19 @@ if [ "${1:-}" = mcp ]; then
     exec "$exe" mcp "$folder"
 fi
 
+# This one goes on until it is stopped. Paths among its options are those of a folder.
+if [ "${1:-}" = host ]; then
+    shift
+    for arg do
+        shift
+        if [ -d "$arg" ] && command -v wslpath >/dev/null 2>&1; then
+            arg="$(wslpath -w "$(realpath -- "$arg")")"
+        fi
+        set -- "$@" "$arg"
+    done
+    exec "$exe" host "$@"
+fi
+
 # Git Bash and the like translate paths by themselves.
 if [ "${1:-}" != join ] && command -v wslpath >/dev/null 2>&1; then
     for arg do

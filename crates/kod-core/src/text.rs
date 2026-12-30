@@ -78,6 +78,21 @@ pub fn edits(old: &str, new: &str) -> Vec<(Range<usize>, String)> {
     edits.collect()
 }
 
+/// As [`edits`], but only with what is different in the lines, so that two people can change one line.
+pub fn small_edits(old: &str, new: &str) -> Vec<(Range<usize>, String)> {
+    let small = edits(old, new).into_iter().map(|(range, new)| {
+        let old = &old[range.clone()];
+        let same = |(a, b): &(char, char)| a == b;
+        let start = old.chars().zip(new.chars()).take_while(same);
+        let start: usize = start.map(|(char, _)| char.len_utf8()).sum();
+        let ends = old[start..].chars().rev().zip(new[start..].chars().rev());
+        let end: usize = ends.take_while(same).map(|(char, _)| char.len_utf8()).sum();
+        let part = new[start..new.len() - end].to_owned();
+        (range.start + start..range.end - end, part)
+    });
+    small.collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,9 +119,16 @@ mod tests {
                     result.replace_range(range, &text);
                 }
                 assert_eq!(result, new);
+                let mut result = old.to_owned();
+                for (range, text) in small_edits(old, new).into_iter().rev() {
+                    result.replace_range(range, &text);
+                }
+                assert_eq!(result, new);
             }
         }
         assert_eq!(edits(texts[3], "a\nB\nc\n"), [(2..4, "B\n".into())]);
+        assert_eq!(small_edits("a\nxğy\n", "a\nxşy\n"), [(3..5, "ş".into())]);
+        assert_eq!(small_edits("aa\n", "aaa\n"), [(2..2, "a".into())]);
     }
 
     #[test]

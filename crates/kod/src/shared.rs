@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
+use kod_core::text::small_edits;
 use rune::{Caret, TextEdit};
 use yrs::types::Delta;
 use yrs::undo::{Options, UndoManager};
@@ -75,6 +76,12 @@ pub fn difference(old: &str, new: &str) -> Option<Hunk> {
         old: start..old.len() - end,
         new: new[start..new.len() - end].to_owned(),
     })
+}
+
+/// The parts in which two texts differ.
+fn small_hunks(old: &str, new: &str) -> Vec<Hunk> {
+    let edits = small_edits(old, new).into_iter();
+    edits.map(|(old, new)| Hunk { old, new }).collect()
 }
 
 /// Where a place is after a change. Text that comes exactly there goes behind it, or before it with
@@ -256,6 +263,14 @@ impl Shared {
         self.known.replace_range(hunk.old, &hunk.new);
     }
 
+    /// Turns the text into another one, as if the user had typed that.
+    pub fn type_all(&mut self, text: &str) {
+        self.user.reset();
+        self.change(USER, &small_hunks(&self.known, text));
+        self.user.reset();
+        text.clone_into(&mut self.known);
+    }
+
     fn change(&mut self, origin: &str, hunks: &[Hunk]) {
         let mut change = self.doc.transact_mut_with(origin);
         for Hunk { old, new } in hunks.iter().rev() {
@@ -357,9 +372,9 @@ impl Doc {
 
     /// Goes on with another text and history. The user can't undo what was before.
     pub fn replace_shared(&mut self, shared: Shared) {
-        let hunks = difference(&self.edit.text, &shared.known);
+        let hunks = small_hunks(&self.edit.text, &shared.known);
         self.shared = Some(Box::new(shared));
-        self.show_shared(hunks.into_iter().collect());
+        self.show_shared(hunks);
     }
 
     /// Makes changes for an agent, as one step. They must not overlap, and be in order.

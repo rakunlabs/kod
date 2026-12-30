@@ -1,0 +1,225 @@
+//! `kod host`: a room that stays open without a window, such as on a computer that is always on.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::channel;
+use std::thread;
+
+use kod_core::session::{create_private, write_private};
+use kod_room::{Access, Event, Identity, Rights, host_alone, wait_for_end};
+use sha2::{Digest, Sha256};
+
+use crate::settings;
+
+const HELP: &str = "\
+Keeps a room for a folder open without a window
+
+Usage: kod host [OPTIONS] [FOLDER]
+
+It prints the link to the room, which stays the same the next time. Changes are saved by themselves.
+End it with Ctrl+C. Guests wait for it to come back.
+
+Options:
+      --read-only       Guests can only read
+      --agents ACCESS   What AI agents of guests may do: write, read or off
+      --server ADDRESS  The server to use, in place of the one in the settings
+      --new-link        Make a new room, so that nobody can come in with the old link
+  -h, --help            Show this help";
+
+#[derive(Debug, Default, PartialEq)]
+struct Options {
+    help: bool,
+    folder: Option<String>,
+    read_only: bool,
+    agents: Option<Access>,
+    server: Option<String>,
+    new_link: bool,
+}
+
+fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
+    let mut options = Options::default();
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+        match arg.as_str() {
+            "-h" | "--help" => options.help = true,
+            "--read-only" => options.read_only = true,
+            "--new-link" => options.new_link = true,
+            "--server" => options.server = Some(value()?),
+            "--agents" => {
+                options.agents = Some(match value()?.as_str() {
+                    "write" => Access::Write,
+                    "read" => Access::Read,
+                    "off" => Access::Off,
+                    other => return Err(format!("--agents can't be {other}")),
+                });
+            }
+            _ if arg.starts_with('-') => {
+                return Err(format!("unknown option {arg}, see kod host --help"));
+            }
+            _ if options.folder.is_some() => return Err("a room has only one folder".into()),
+            _ => options.folder = Some(arg),
+        }
+    }
+    Ok(options)
+}
+
+/// Reads who owns the room of a folder, or makes a new one. The room is only open once at a time, as
+/// long as the file is kept.
+fn identity(dir: &Path, root: &Path, new: bool) -> Result<(Identity, File), String> {
+    let failed = |e: io::Error| format!("Could not keep the room in {}: {e}", dir.display());
+    create_private(dir).map_err(failed)?;
+    let hash = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    let name: String = hash[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let lock = File::create(dir.join(format!("{name}.lock"))).map_err(failed)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Err("The room of this folder is open already".into());
+        }
+        Err(TryLockError::Error(e)) => return Err(failed(e)),
+    }
+    let name = format!("{name}.json");
+    match fs::read(dir.join(&name)) {
+        Ok(bytes) if !new => {
+            let known = serde_json::from_slice(&bytes);
+            let known =
+                known.map_err(|e| format!("Could not read the room: {e}. Try --new-link"))?;
+            return Ok((known, lock));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(failed(e)),
+        _ => {}
+    }
+    let made = Identity::new()?;
+    let bytes = serde_json::to_vec(&made).map_err(|e| e.to_string())?;
+    write_private(dir, &name, &bytes, true).map_err(failed)?;
+    Ok((made, lock))
+}
+
+pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Result<(), String> {
+    let options = parse(args)?;
+    if options.help {
+        println!("{HELP}");
+        return Ok(());
+    }
+    let folder = options.folder.as_deref().unwrap_or(".");
+    let root = crate::absolute(Path::new(folder));
+    if !root.is_dir() {
+        return Err(format!("{folder} is not a folder"));
+    }
+    let config = config.ok_or("there is no folder for settings")?;
+    let settings = settings::read(&config)?;
+    let rights = Rights {
+        write: !options.read_only,
+        agents: options.agents.unwrap_or(settings.room_agents),
+    };
+    let server = options.server.unwrap_or(settings.online_server);
+    let (identity, _lock) = identity(&config.join("rooms"), &root, options.new_link)?;
+
+    let (sender, events) = channel();
+    let tell = move |event| drop(sender.send(event));
+    let (room, invite) = host_alone(root.clone(), rights, &server, identity, tell)?;
+    println!("The room of {} is at:\n\n{invite}\n", root.display());
+    println!("Whoever has the link can come in. Ctrl+C ends it.");
+    let watch = thread::spawn(move || {
+        let mut here = BTreeSet::new();
+        let mut last = String::new();
+        for event in events {
+            let line = match event {
+                Event::Online => "Connected to the server".into(),
+                Event::Offline(why) => why,
+                Event::People(people) => {
+                    let now: BTreeSet<_> = people.into_iter().map(|p| (p.id, p.name)).collect();
+                    for (_, name) in now.difference(&here) {
+                        println!("{name} is here");
+                    }
+                    for (_, name) in here.difference(&now) {
+                        println!("{name} has left");
+                    }
+                    here = now;
+                    continue;
+                }
+                Event::Closed(closed) => return closed,
+                Event::Message(_) | Event::Invite(_) => continue,
+            };
+            // The same reason again and again says nothing.
+            if line != last {
+                println!("{line}");
+                last = line;
+            }
+        }
+        unreachable!("the room says when it is closed")
+    });
+    // The room can also end by itself.
+    let (ended, end) = channel();
+    let by_itself = ended.clone();
+    thread::spawn(move || by_itself.send(watch.join().ok()));
+    thread::spawn(move || {
+        let waited = wait_for_end();
+        ended.send(None).ok();
+        waited
+    });
+    let mut closed = end.recv().ok().flatten();
+    if closed.is_none() {
+        room.close();
+        closed = end.recv().ok().flatten();
+    }
+    let closed = closed.ok_or("the room has ended in a way that it should not")?;
+    let unsaved = closed.left.iter().filter(|left| left.text != left.saved);
+    for left in unsaved {
+        eprintln!("kod: could not save the last changes in {}", left.path);
+    }
+    match closed.reason.is_empty() {
+        true => Ok(()),
+        false => Err(closed.reason),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_options() {
+        let of = |args: &[&str]| parse(args.iter().map(|arg| (*arg).to_owned()));
+        let options = of(&["--read-only", "x", "--agents", "off", "--server", "s"]).unwrap();
+        assert!(options.read_only && !options.new_link);
+        assert_eq!(options.folder.as_deref(), Some("x"));
+        assert_eq!(options.agents, Some(Access::Off));
+        assert_eq!(options.server.as_deref(), Some("s"));
+        for bad in [&["--agents", "x"][..], &["--server"], &["a", "b"], &["--x"]] {
+            assert!(of(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_room_stays_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |root: &str, new| {
+            let found = identity(dir.path(), Path::new(root), new);
+            found.map(|(own, lock)| (serde_json::to_string(&own).unwrap(), lock))
+        };
+        let (first, lock) = of("/a", false).unwrap();
+        assert!(of("/a", false).is_err(), "it is open");
+        assert_ne!(of("/b", false).unwrap().0, first);
+        drop(lock);
+        // Programs that other tests start have the lock for a moment too.
+        let again = |new| {
+            for _ in 0..200 {
+                if let Ok(found) = of("/a", new) {
+                    return found.0;
+                }
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("it is still open");
+        };
+        assert_eq!(again(false), first);
+        let new = again(true);
+        assert_ne!(new, first);
+        assert_eq!(again(false), new);
+    }
+}

@@ -17,18 +17,34 @@ pub struct Person {
     pub color: u8,
 }
 
+/// What the agents of guests may do. Their windows see to it, as the owner can't tell who has typed
+/// something.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    #[default]
+    Write,
+    Read,
+    Off,
+}
+
 /// What guests may do.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Rights {
     pub write: bool,
+    pub agents: Access,
 }
 
 /// What somebody already has of a file that they open.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Known {
     Nothing,
-    /// What the text is made of, as the CRDT counts it. For coming back after a break.
-    Vector(Vec<u8>),
+    /// What the text is made of, as the CRDT counts it. For coming back after a break. `history` is
+    /// that of [`Opened`].
+    Vector {
+        history: u64,
+        vector: Vec<u8>,
+    },
     /// The whole text with its history. Only the owner can bring one.
     State(Vec<u8>),
 }
@@ -73,8 +89,10 @@ pub enum ToHost {
         file: u32,
         format: Format,
     },
+    /// `agent` is the name of one that the person has brought.
     Caret {
         file: u32,
+        agent: Option<String>,
         caret: Option<CaretAt>,
     },
     /// `force` is for the owner, when the file has changed on the disk.
@@ -82,11 +100,20 @@ pub enum ToHost {
         file: u32,
         force: bool,
     },
+    /// Ends the search before it, but only one of the same kind.
     Search {
         id: u64,
+        for_agent: bool,
         text: String,
         options: Options,
     },
+    /// Asks for the text of a file without opening it.
+    Read {
+        id: u64,
+        path: String,
+    },
+    /// Only from the owner.
+    Rights(Rights),
     /// Only from the owner: the files on the disk may have changed.
     Refresh,
     /// Only from the owner: takes what is on the disk.
@@ -103,6 +130,9 @@ pub enum ToHost {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Opened {
     pub file: u32,
+    /// Tells apart the times that the text was read from the disk. Texts with another one can't be
+    /// merged by the CRDT, as it would take all of the text for something new.
+    pub history: u64,
     /// What is missing in what was known.
     pub update: Vec<u8>,
     /// What the room has, so that the other side can send what is missing here.
@@ -122,6 +152,7 @@ pub enum ToGuest {
         project: String,
         rights: Rights,
     },
+    Rights(Rights),
     People(Vec<Person>),
     Listing(Listing),
     Opened {
@@ -131,6 +162,10 @@ pub enum ToGuest {
     Update {
         file: u32,
         update: Vec<u8>,
+    },
+    /// A change was not taken, so the text is another one there.
+    Refused {
+        file: u32,
     },
     /// Whether it has changes that are not on the disk.
     State {
@@ -150,11 +185,17 @@ pub enum ToGuest {
     },
     Caret {
         who: u32,
+        agent: Option<String>,
         place: Option<Place>,
     },
     Found {
         id: u64,
+        for_agent: bool,
         matches: Matches,
+    },
+    Read {
+        id: u64,
+        result: Result<String, String>,
     },
     Moved {
         file: u32,

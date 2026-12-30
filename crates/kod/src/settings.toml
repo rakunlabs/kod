@@ -101,3 +101,7 @@
 # The color of your cursor for others: "blue", "orange", "green", "pink", "purple" or "teal". You get
 # another one if somebody in the room has it already.
 # online_color = "blue"
+
+# What the AI agents of guests may do in rooms that you create: "write", "read", or "off" to keep them out.
+# You can also change it while a room is open.
+# room_agents = "write"

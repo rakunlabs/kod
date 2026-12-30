@@ -14,10 +14,10 @@ mod net;
 mod room;
 
 pub use check::{read_place, read_update};
-pub use files::Left;
+pub use files::{Left, merge};
 pub use invite::{Invite, server as server_address};
-pub use message::{CaretAt, Known, OWNER, Opened, Person, Place, Rights, ToGuest, ToHost};
-pub use room::{Closed, Connection, Event, host, join};
+pub use message::{Access, CaretAt, Known, OWNER, Opened, Person, Place, Rights, ToGuest, ToHost};
+pub use room::{Closed, Connection, Event, Identity, host, host_alone, join, wait_for_end};
 
 /// The name of the text in the CRDT of a file.
 pub const TEXT: &str = "text";

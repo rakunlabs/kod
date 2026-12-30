@@ -118,6 +118,12 @@ impl From<io::Error> for SaveError {
     }
 }
 
+/// The version of a file that is on the disk now. `None` if there is no file.
+pub fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = fs::metadata(path).ok().filter(Metadata::is_file)?;
+    Some(Stamp::of(&meta))
+}
+
 /// Reads `path`. A path that does not exist gives an empty file.
 pub fn load(path: &Path) -> Result<Loaded, LoadError> {
     let meta = match fs::metadata(path) {

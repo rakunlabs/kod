@@ -8,12 +8,14 @@ use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use kod_core::command::Command;
 use kod_core::file::{Format, Loaded, SaveError};
+use kod_core::search::{Matches, Options};
 use kod_core::workspace::Listing;
 use kod_room::{
-    CaretAt, Closed, Connection, Event, Invite, Known, Left, OWNER, Opened, Person, Rights,
+    Access, CaretAt, Closed, Connection, Event, Invite, Known, Left, OWNER, Opened, Person, Rights,
     ToGuest, ToHost,
 };
 use rune::{Color, El, TextHighlight, Tx, el, row, text};
@@ -22,7 +24,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placemen
 use crate::app::{App, Doc, DocId, Message, Place, Prompt};
 use crate::guides::{PAD_X, PAD_Y};
 use crate::picker::{PickerKind, Source};
-use crate::shared::{Hunk, Shared, difference, moved_range};
+use crate::shared::Shared;
 
 /// Where the files of a guest are. No real folder has this name.
 const NOWHERE: &str = "\u{e000}room";
@@ -36,6 +38,13 @@ pub const COLORS: [(&str, &str, (u8, u8, u8)); kod_room::COLORS as usize] = [
     ("teal", "Teal", (0x1f, 0xa5, 0xa8)),
 ];
 const NAME_HEIGHT: f32 = 16.0;
+/// How long the others see where an agent has changed something.
+const AGENT_STAYS: Duration = Duration::from_secs(20);
+
+/// Somebody in the room, or one of their agents.
+type Who = (u32, Option<String>);
+type OnText = Box<dyn FnOnce(Result<String, String>)>;
+type OnMatches = Box<dyn FnOnce(&Matches)>;
 
 #[derive(Default)]
 pub struct Online {
@@ -47,7 +56,7 @@ pub struct Online {
     /// Quit once the room is closed.
     quitting: bool,
     /// The person whose name the pointer is on, and the view.
-    hovered: Option<(DocId, u32)>,
+    hovered: Option<(DocId, Who)>,
 }
 
 pub struct Room {
@@ -61,6 +70,8 @@ pub struct Room {
     /// The window's own number. `None` until the owner has answered.
     me: Option<u32>,
     pub writes: bool,
+    /// What guests may do.
+    pub rights: Rights,
     pub people: Vec<Person>,
     /// The files in the room, relative to the folder.
     files: HashSet<String>,
@@ -68,14 +79,27 @@ pub struct Room {
     listing: Listing,
     open: HashMap<u32, DocId>,
     /// The files that a guest waits for.
-    opening: HashMap<String, Option<Place>>,
-    places: HashMap<u32, kod_room::Place>,
+    opening: HashMap<String, Opening>,
+    places: HashMap<Who, kod_room::Place>,
     /// Counts the changes of `places`.
     revision: u64,
     /// Where the others were told that the user is.
     told: Option<(DocId, u64, usize, usize)>,
     /// The person to go to once their file is open.
-    wanted: Option<u32>,
+    wanted: Option<Who>,
+    /// The agents of this window that the others see, in which file, and since when.
+    agents: HashMap<String, (u32, Instant)>,
+    /// What agents have asked the owner's side for.
+    reads: HashMap<u64, OnText>,
+    search: Option<(u64, OnMatches)>,
+}
+
+struct Opening {
+    place: Option<Place>,
+    /// Not set for what only an agent needs.
+    show: bool,
+    /// The file is a new one.
+    new: bool,
 }
 
 /// What a document has in a room.
@@ -89,6 +113,10 @@ pub struct Linked {
     unsent: bool,
     /// The text here does not count.
     stale: bool,
+    /// That of [`Opened`].
+    history: u64,
+    /// The text when the connection broke.
+    base: Option<String>,
     out: Rc<RefCell<Vec<Vec<u8>>>>,
     /// What [`Doc::seen`] was made from.
     seen_at: (u64, u64),
@@ -104,6 +132,8 @@ impl Linked {
             format,
             unsent: false,
             stale: false,
+            history: 0,
+            base: None,
             out,
             seen_at: (0, 0),
         }
@@ -117,7 +147,7 @@ impl Linked {
 /// Where somebody else is in a text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
-    pub who: u32,
+    pub who: Who,
     pub anchor: usize,
     pub focus: usize,
 }
@@ -148,6 +178,21 @@ impl Room {
         self.owns || (self.online && self.me.is_some())
     }
 
+    fn name(&self, (who, agent): &Who) -> Option<String> {
+        let person = &self.person(*who)?.name;
+        Some(match agent {
+            Some(agent) => format!("{person} / {agent}"),
+            None => person.clone(),
+        })
+    }
+
+    /// What was asked for does not come any more.
+    fn forget_asked(&mut self) {
+        self.agents.clear();
+        self.reads.clear();
+        self.search = None;
+    }
+
     fn state(&self) -> String {
         if !self.online {
             let doing = if self.owns { "offline" } else { "connecting" };
@@ -155,7 +200,8 @@ impl Room {
         }
         match self.people.len() {
             0 | 1 => "Room: only you".into(),
-            count => format!("Room: {count} people"),
+            count if self.writes => format!("Room: {count} people"),
+            count => format!("Room: {count} people, read only"),
         }
     }
 }
@@ -189,7 +235,7 @@ impl App {
         Some(name.replace(std::path::MAIN_SEPARATOR, "/"))
     }
 
-    fn path_in_room(&self, name: &str) -> Option<PathBuf> {
+    pub fn path_in_room(&self, name: &str) -> Option<PathBuf> {
         let is_name = |part: Component| matches!(part, Component::Normal(_));
         let name = Path::new(name);
         name.components()
@@ -300,11 +346,13 @@ impl App {
             return;
         };
         let server = self.config.settings.online_server.clone();
-        let made = kod_room::host(root, Rights { write }, &server, self.on_event());
+        let agents = self.config.settings.room_agents;
+        let rights = Rights { write, agents };
+        let made = kod_room::host(root, rights, &server, self.on_event());
         match made {
             Ok((connection, invite)) => {
                 connection.send(self.hello());
-                self.enter(connection, invite, true);
+                self.enter(connection, invite, true, rights);
             }
             Err(e) => self.notice = Some(format!("Could not create a room: {e}")),
         }
@@ -316,12 +364,19 @@ impl App {
         };
         self.turn_on();
         match kod_room::join(invite.clone(), self.hello(), self.on_event()) {
-            Ok(connection) => self.enter(connection, invite, false),
+            Ok(connection) => {
+                // Until the owner says more.
+                let rights = Rights {
+                    write: false,
+                    agents: Access::Off,
+                };
+                self.enter(connection, invite, false, rights);
+            }
             Err(e) => self.notice = Some(format!("Could not join the room: {e}")),
         }
     }
 
-    fn enter(&mut self, connection: Connection, invite: Invite, owns: bool) {
+    fn enter(&mut self, connection: Connection, invite: Invite, owns: bool, rights: Rights) {
         self.online.room = Some(Room {
             connection,
             owns,
@@ -330,6 +385,7 @@ impl App {
             why: "Connecting to the server".into(),
             me: None,
             writes: owns,
+            rights,
             people: Vec::new(),
             files: HashSet::new(),
             listing: Listing::default(),
@@ -339,6 +395,9 @@ impl App {
             revision: 1,
             told: None,
             wanted: None,
+            agents: HashMap::new(),
+            reads: HashMap::new(),
+            search: None,
         });
     }
 
@@ -353,6 +412,7 @@ impl App {
             Event::Online => (room.online, room.why) = (true, String::new()),
             Event::Offline(why) => {
                 (room.online, room.why) = (false, why);
+                room.forget_asked();
                 if !room.owns {
                     // The owner greets again after the break, and the files are opened again.
                     room.me = None;
@@ -362,6 +422,9 @@ impl App {
                         let is_saving = doc.is_saving();
                         if let Some(linked) = &mut doc.linked {
                             linked.file = None;
+                            if linked.base.is_none() {
+                                linked.base = Some(doc.edit.text.clone());
+                            }
                             // The last changes may not have arrived.
                             linked.unsent |= linked.dirty;
                             saving.extend(is_saving.then_some(doc.id));
@@ -374,6 +437,8 @@ impl App {
             }
             Event::Invite(invite) => room.invite = invite,
             Event::Message(message) => self.room_says(message, tx),
+            // This is for rooms without a window.
+            Event::People(_) => {}
             Event::Closed(closed) => self.room_closed(closed, tx),
         }
     }
@@ -390,11 +455,11 @@ impl App {
                 rights,
             } => {
                 room.me = Some(you);
-                room.writes = rights.write;
                 room.told = None;
                 if room.owns {
                     return;
                 }
+                (room.writes, room.rights) = (rights.write, rights);
                 // It becomes a part of paths, and comes from somebody else.
                 let is_name = |char: &char| !char.is_control() && !r#"/\:"#.contains(*char);
                 let name: String = project.chars().filter(is_name).collect();
@@ -408,9 +473,21 @@ impl App {
                 }
                 self.open_again();
             }
+            ToGuest::Rights(rights) => (room.writes, room.rights) = (rights.write, rights),
+            ToGuest::Refused { file } => {
+                if let Some(id) = doc_of(room, file) {
+                    self.notice = Some("The owner lets guests only read now".into());
+                    self.read_again(id);
+                }
+            }
+            ToGuest::Read { id, result } => {
+                if let Some(answer) = room.reads.remove(&id) {
+                    answer(result);
+                }
+            }
             ToGuest::People(people) => {
                 room.places
-                    .retain(|who, _| people.iter().any(|person| person.id == *who));
+                    .retain(|(who, _), _| people.iter().any(|person| person.id == *who));
                 room.people = people;
                 room.revision += 1;
             }
@@ -471,14 +548,24 @@ impl App {
                     self.saved(doc.id, path, project, text, Err(error), tx);
                 }
             }
-            ToGuest::Caret { who, place } => {
+            ToGuest::Caret { who, agent, place } => {
+                let who = (who, agent);
                 match place {
                     Some(place) => room.places.insert(who, place),
                     None => room.places.remove(&who),
                 };
                 room.revision += 1;
             }
-            ToGuest::Found { id, matches } => self.searched(id, matches),
+            ToGuest::Found {
+                id,
+                for_agent: true,
+                matches,
+            } => {
+                if let Some((_, answer)) = room.search.take_if(|(own, _)| *own == id) {
+                    answer(&matches);
+                }
+            }
+            ToGuest::Found { id, matches, .. } => self.searched(id, matches),
             ToGuest::Moved { file, path } => {
                 let id = doc_of(room, file);
                 if let Some(id) = id
@@ -523,14 +610,23 @@ impl App {
         let Some(room) = &self.online.room else {
             return;
         };
-        for name in room.opening.keys() {
+        for (name, opening) in &room.opening {
             let (path, known) = (name.clone(), Known::Nothing);
-            room.connection.send(ToHost::Open { path, known });
+            // A new one may have been made before the break.
+            room.connection
+                .send(match opening.new && !room.files.contains(name) {
+                    true => ToHost::Create { path },
+                    false => ToHost::Open { path, known },
+                });
         }
         for doc in self.docs.iter().filter(|doc| doc.linked.is_some()) {
             let name = doc.path.as_deref().and_then(|path| self.name_in_room(path));
-            if let Some((path, shared)) = name.zip(doc.shared.as_ref()) {
-                let known = Known::Vector(shared.vector());
+            let shared = doc.shared.as_ref().zip(doc.linked.as_ref());
+            if let Some((path, (shared, linked))) = name.zip(shared) {
+                let known = Known::Vector {
+                    history: linked.history,
+                    vector: shared.vector(),
+                };
                 room.connection.send(ToHost::Open { path, known });
             }
         }
@@ -574,7 +670,12 @@ impl App {
             return;
         }
         if let Some(room) = &mut self.online.room {
-            room.opening.insert(name.clone(), place);
+            let opening = Opening {
+                place,
+                show: true,
+                new: false,
+            };
+            room.opening.insert(name.clone(), opening);
             let (path, known) = (name, Known::Nothing);
             room.connection.send(ToHost::Open { path, known });
         }
@@ -583,7 +684,12 @@ impl App {
     pub fn create_in_room(&mut self, path: &Path) {
         let name = self.name_in_room(path);
         if let Some((name, room)) = name.zip(self.online.room.as_mut()) {
-            room.opening.insert(name.clone(), None);
+            let opening = Opening {
+                place: None,
+                show: true,
+                new: true,
+            };
+            room.opening.insert(name.clone(), opening);
             room.connection.send(ToHost::Create { path: name });
         }
     }
@@ -595,9 +701,173 @@ impl App {
         }
         if let Some(room) = &self.online.room {
             let (text, options) = (text.to_owned(), self.find.options);
-            room.connection.send(ToHost::Search { id, text, options });
+            room.connection.send(ToHost::Search {
+                id,
+                for_agent: false,
+                text,
+                options,
+            });
         }
         true
+    }
+
+    /// Whether the owner lets agents of this guest use a tool.
+    pub fn check_agent_rights(&self, tool: &str) -> Result<(), String> {
+        let Some(room) = self.online.room.as_ref().filter(|room| !room.owns) else {
+            return Ok(());
+        };
+        if room.me.is_none() {
+            return Err("There is no connection to the room now, so try again later".into());
+        }
+        let writes = ["edit_file", "create_file", "save_files", "undo_edit"].contains(&tool);
+        match room.rights.agents {
+            Access::Off => Err("The owner of the room does not let agents of guests in".into()),
+            Access::Read if writes => Err("Agents of guests can only read in this room".into()),
+            Access::Write if writes && !room.writes => {
+                Err("Guests can only read in this room".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// What an agent has to know about the room.
+    pub fn room_for_agent(&self) -> Option<String> {
+        let room = self.online.room.as_ref()?;
+        let owner = room
+            .person(OWNER)
+            .map(|person| format!(" of {}", person.name));
+        let owner = owner.unwrap_or_default();
+        let mut out = match room.owns {
+            true => "The folder is in a room, where others work on it too.".to_owned(),
+            false => {
+                let folder = self.root.as_deref().and_then(Path::file_name);
+                let folder = folder.unwrap_or_default().to_string_lossy();
+                format!("This is a room with the folder {folder}{owner}, on another computer.")
+            }
+        };
+        for person in room
+            .people
+            .iter()
+            .filter(|person| Some(person.id) != room.me)
+        {
+            let place = room.places.get(&(person.id, None));
+            let place = place.map_or(String::new(), |place| format!(", in {}", place.path));
+            out += &format!("\n{} is here{place}.", person.name);
+        }
+        Some(out + "\n")
+    }
+
+    pub fn is_in_room(&self, path: &Path) -> bool {
+        let name = self.name_in_room(path);
+        let room = self.online.room.as_ref();
+        name.is_some_and(|name| room.is_some_and(|room| room.files.contains(&name)))
+    }
+
+    /// Opens a file for an agent, behind the others. `new` makes it.
+    pub fn open_for_agent_in_room(&mut self, path: &Path, new: bool) {
+        let Some((name, room)) = self.name_in_room(path).zip(self.online.room.as_mut()) else {
+            return;
+        };
+        // The user may wait for it already.
+        if room.opening.contains_key(&name) {
+            return;
+        }
+        let opening = Opening {
+            place: None,
+            show: false,
+            new,
+        };
+        room.opening.insert(name.clone(), opening);
+        let known = Known::Nothing;
+        room.connection.send(match new {
+            true => ToHost::Create { path: name },
+            false => ToHost::Open { path: name, known },
+        });
+    }
+
+    /// Asks for the text of a file that is not open.
+    pub fn read_in_room(
+        &mut self,
+        path: &Path,
+        answer: impl FnOnce(Result<String, String>) + 'static,
+    ) -> Result<(), String> {
+        let path = self
+            .name_in_room(path)
+            .ok_or("the file is not in the room")?;
+        let id = self.take_id();
+        let room = self.online.room.as_mut().ok_or("the room is closed")?;
+        room.reads.insert(id, Box::new(answer));
+        room.connection.send(ToHost::Read { id, path });
+        Ok(())
+    }
+
+    /// Only one search of agents runs at a time.
+    pub fn is_agent_searching(&self) -> bool {
+        let room = self.online.room.as_ref();
+        room.is_some_and(|room| room.search.is_some())
+    }
+
+    pub fn search_room_for_agent(
+        &mut self,
+        text: String,
+        options: Options,
+        answer: impl FnOnce(&Matches) + 'static,
+    ) -> Result<(), String> {
+        let id = self.take_id();
+        let room = self.online.room.as_mut().ok_or("the room is closed")?;
+        room.search = Some((id, Box::new(answer)));
+        room.connection.send(ToHost::Search {
+            id,
+            for_agent: true,
+            text,
+            options,
+        });
+        Ok(())
+    }
+
+    /// Shows the others where an agent of this window has changed something.
+    pub fn tell_agent(&mut self, id: DocId, agent: &str, range: Range<usize>) {
+        // The place can be in text that they don't have yet.
+        self.send_changes(id);
+        let doc = self.docs.iter().find(|doc| doc.id == id);
+        let shared = doc.and_then(|doc| Some((doc.linked.as_ref()?.file?, doc.shared.as_ref()?)));
+        let (Some((file, shared)), Some(room)) = (shared, &mut self.online.room) else {
+            return;
+        };
+        let places = shared.place(range.start).zip(shared.place(range.end));
+        if let Some((anchor, focus)) = places {
+            let caret = Some(CaretAt { anchor, focus });
+            room.agents.insert(agent.to_owned(), (file, Instant::now()));
+            let agent = Some(agent.to_owned());
+            room.connection.send(ToHost::Caret { file, agent, caret });
+            self.spawn_after(AGENT_STAYS, || Message::AgentsDue);
+        }
+    }
+
+    /// Hides agents that have done nothing for a while.
+    fn hide_agents(&mut self) {
+        let Some(room) = &mut self.online.room else {
+            return;
+        };
+        let connection = &room.connection;
+        room.agents.retain(|agent, (file, since)| {
+            let stays = since.elapsed() < AGENT_STAYS;
+            if !stays {
+                connection.send(ToHost::Caret {
+                    file: *file,
+                    agent: Some(agent.clone()),
+                    caret: None,
+                });
+            }
+            stays
+        });
+    }
+
+    pub fn set_rights(&mut self, rights: Rights) {
+        if let Some(room) = self.online.room.as_mut().filter(|room| room.owns) {
+            room.rights = rights;
+            room.connection.send(ToHost::Rights(rights));
+        }
     }
 
     fn room_opened(&mut self, name: &str, result: Result<Opened, String>, tx: &mut Tx) {
@@ -607,7 +877,9 @@ impl App {
         let Some(room) = &mut self.online.room else {
             return;
         };
-        let (owns, place) = (room.owns, room.opening.remove(name));
+        let (owns, opening) = (room.owns, room.opening.remove(name));
+        let error = result.as_ref().err().map(String::as_str);
+        let for_agent = self.agent_was_waiting(&path, error);
         let known = self
             .docs
             .iter()
@@ -629,13 +901,15 @@ impl App {
                     }
                     None => {}
                 }
-                self.notice = Some(format!("Could not open {name} in the room: {e}"));
+                if !for_agent || opening.is_some_and(|opening| opening.show) {
+                    self.notice = Some(format!("Could not open {name} in the room: {e}"));
+                }
                 return;
             }
         };
         let file = opened.file;
         let is_new = id.is_none();
-        if let (None, Some(place)) = (id, place) {
+        if let (None, Some(opening)) = (id, opening) {
             let Some(shared) = Shared::from_room(&opened.update) else {
                 self.notice = Some(format!("Could not read {name}"));
                 return;
@@ -646,7 +920,14 @@ impl App {
                 stamp: opened.stamp,
             };
             let project = self.root.clone().unwrap_or_default();
-            self.loaded(path.clone(), project, place, Ok(loaded), tx);
+            if opening.show {
+                self.loaded(path.clone(), project, opening.place, Ok(loaded), tx);
+            } else {
+                let id = self.add_doc(Some(path.clone()), Some(project), loaded);
+                if self.active.is_none() {
+                    self.select(id, tx);
+                }
+            }
             let mut docs = self.docs.iter_mut();
             if let Some(doc) = docs.find(|doc| doc.path.as_ref() == Some(&path)) {
                 doc.linked = Some(Linked::new(&shared, opened.format, opened.dirty));
@@ -665,10 +946,20 @@ impl App {
         };
         let id = doc.id;
         let stale = doc.linked.as_ref().is_some_and(|linked| linked.stale);
+        // The room was opened again in the meantime, and has read the file from the disk.
+        let linked = doc.linked.as_mut().filter(|_| !owns && !is_new);
+        let base = linked.and_then(|linked| {
+            let base = linked.base.take();
+            base.filter(|_| linked.history != opened.history)
+        });
         let read = match () {
-            () if stale => doc.adopt(&opened.update, false),
+            () if stale => doc.adopt(&opened.update, None),
+            () if base.is_some() => doc.adopt(&opened.update, base.as_deref()),
             // Somebody has opened the file before the owner.
-            () if owns && !opened.taken => doc.adopt(&opened.update, true),
+            () if owns && !opened.taken => {
+                let base = doc.saved_text().to_owned();
+                doc.adopt(&opened.update, Some(&base))
+            }
             () => opened.update.is_empty() || doc.receive(&opened.update),
         };
         if !read {
@@ -682,6 +973,7 @@ impl App {
         }
         if let Some((linked, shared)) = doc.linked.as_mut().zip(doc.shared.as_ref()) {
             linked.file = Some(file);
+            (linked.history, linked.base) = (opened.history, None);
             linked.format = opened.format;
             linked.dirty = opened.dirty;
             (linked.stale, linked.unsent) = (false, false);
@@ -719,6 +1011,7 @@ impl App {
             return;
         };
         self.online.hovered = None;
+        self.agents_left_room();
         if room.owns {
             self.take_back(closed.left);
         } else {
@@ -894,6 +1187,7 @@ impl App {
             open
         });
         self.tell_caret();
+        self.hide_agents();
         let changed = self.find_people();
         self.go_to_wanted(tx);
         changed
@@ -939,7 +1233,11 @@ impl App {
             if let Some((id, ..)) = room.told.take()
                 && let Some((&file, _)) = room.open.iter().find(|(_, own)| **own == id)
             {
-                room.connection.send(ToHost::Caret { file, caret: None });
+                room.connection.send(ToHost::Caret {
+                    file,
+                    agent: None,
+                    caret: None,
+                });
             }
             return;
         };
@@ -953,7 +1251,8 @@ impl App {
         {
             room.told = now;
             let caret = Some(CaretAt { anchor, focus });
-            room.connection.send(ToHost::Caret { file, caret });
+            let agent = None;
+            room.connection.send(ToHost::Caret { file, agent, caret });
         }
     }
 
@@ -979,25 +1278,25 @@ impl App {
                 .and_then(|path| path.strip_prefix(&root).ok());
             let places = room.places.iter();
             let places = places.filter(|(who, place)| {
-                Some(**who) != room.me && Some(Path::new(&place.path)) == here
+                Some(who.0) != room.me && Some(Path::new(&place.path)) == here
             });
             let mut seen: Vec<_> = places
-                .filter_map(|(&who, place)| {
+                .filter_map(|(who, place)| {
                     Some(Seen {
-                        who,
+                        who: who.clone(),
                         anchor: shared.at_place(&place.caret.anchor)?,
                         focus: shared.at_place(&place.caret.focus)?,
                     })
                 })
                 .collect();
-            seen.sort_by_key(|seen| seen.who);
+            seen.sort_by(|a, b| a.who.cmp(&b.who));
             changed |= seen != doc.seen;
             doc.seen = seen;
         }
         changed
     }
 
-    fn go_to_person(&mut self, who: u32) {
+    fn go_to_person(&mut self, who: Who) {
         let place = self
             .online
             .room
@@ -1014,7 +1313,12 @@ impl App {
     }
 
     fn go_to_wanted(&mut self, tx: &mut Tx) {
-        let Some(who) = self.online.room.as_ref().and_then(|room| room.wanted) else {
+        let Some(who) = self
+            .online
+            .room
+            .as_ref()
+            .and_then(|room| room.wanted.clone())
+        else {
             return;
         };
         let seen = self.active_doc().and_then(|doc| {
@@ -1058,30 +1362,23 @@ impl Doc {
         }
     }
 
-    /// Takes the text of the room, which has another history. `merge` puts what has not been saved
-    /// here into it.
-    fn adopt(&mut self, update: &[u8], merge: bool) -> bool {
-        let Some(shared) = Shared::from_room(update) else {
+    /// Takes the text of the room, which has another history. What was changed here since the text was
+    /// `base` goes into it.
+    fn adopt(&mut self, update: &[u8], base: Option<&str>) -> bool {
+        let Some(mut shared) = Shared::from_room(update) else {
             return false;
         };
-        let (own, base) = (self.edit.text.clone(), self.saved_text().to_owned());
-        let mine = difference(&base, &own).filter(|_| merge);
-        let theirs = difference(&base, shared.text());
         if let Some(linked) = &self.linked {
             shared.send_to(&linked.out);
         }
-        self.replace_shared(shared);
-        if let Some(Hunk { old, new }) = mine {
-            let old = moved_range(&old, theirs.as_slice());
-            let caret = self.edit.focus;
-            self.show_long_lines();
-            self.edit.clear_extra_carets();
-            self.edit.set_selection(old.start, old.end);
-            self.edit.insert(&new);
-            self.edit
-                .set_caret(self.edit.text.floor_char_boundary(caret));
-            self.changed();
+        let changed = base.filter(|base| *base != self.edit.text);
+        if let Some(base) = changed {
+            let Some(merged) = kod_room::merge(base, &self.edit.text, shared.text()) else {
+                return false;
+            };
+            shared.type_all(&merged);
         }
+        self.replace_shared(shared);
         true
     }
 }
@@ -1093,7 +1390,7 @@ pub fn marks(app: &App, doc: &Doc) -> Vec<TextHighlight> {
     };
     let marks = doc.seen.iter().filter_map(|seen| {
         let range: Range<usize> = seen.anchor.min(seen.focus)..seen.anchor.max(seen.focus);
-        let color = color_of(room.person(seen.who)?);
+        let color = color_of(room.person(seen.who.0)?);
         (!range.is_empty()).then(|| TextHighlight::new(range, color.alpha(0.25)).radius(0.0))
     });
     marks.collect()
@@ -1110,13 +1407,17 @@ pub fn carets(app: &App, doc: &Doc, lines: &[usize], k: &Kit) -> Vec<El> {
         .iter()
         .filter(|seen| lines.contains(&doc.line_at(seen.focus)));
     let carets = carets.filter_map(|seen| {
-        let person = room.person(seen.who)?;
-        let who = seen.who;
+        let person = room.person(seen.who.0)?;
+        let key = match &seen.who {
+            (who, Some(agent)) => format!("person-{who}-{agent}"),
+            (who, None) => format!("person-{who}"),
+        };
         let [x, y] = doc.position(seen.focus, style)?;
         let (x, y) = (PAD_X + x, PAD_Y + y);
         let color = color_of(person);
-        let clear = app.online.hovered == Some((view, who));
-        let name = text(person.name.clone())
+        let own = (view, seen.who.clone());
+        let clear = app.online.hovered.as_ref() == Some(&own);
+        let name = text(room.name(&seen.who)?)
             .font(k.ty.small)
             .color(if clear {
                 Color::WHITE
@@ -1150,17 +1451,18 @@ pub fn carets(app: &App, doc: &Doc, lines: &[usize], k: &Kit) -> Vec<El> {
             .fill(color)
             .key("bar");
         let hover = move |app: &mut App, over: bool, _: &mut Tx| {
-            app.online.hovered = match over {
-                true => Some((view, who)),
-                false => app.online.hovered.filter(|own| *own != (view, who)),
-            };
+            if over {
+                app.online.hovered = Some(own.clone());
+            } else {
+                app.online.hovered.take_if(|hovered| *hovered == own);
+            }
         };
         Some(
-            el().key(format!("person-{who}"))
+            el().key(key)
                 .pin(Some(x - 1.0), Some(top), None, None)
                 .w(2.0)
                 .h(style.line_height + NAME_HEIGHT)
-                .child(bar.on_hover_change(hover))
+                .child(bar.on_hover_change(hover.clone()))
                 .child(name.on_hover_change(hover)),
         )
     });
@@ -1203,8 +1505,22 @@ pub fn status(app: &App, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
             true => item,
             false => item
                 .help("Go to where they are")
-                .on_select(move |app: &mut App| app.go_to_person(who)),
+                .on_select(move |app: &mut App| app.go_to_person((who, None))),
         });
+        let agents = room.places.keys().filter(|own| own.0 == who);
+        let mut agents: Vec<_> = agents.filter_map(|own| own.1.clone()).collect();
+        agents.sort();
+        for agent in agents {
+            menu = menu.item(
+                MenuItem::new(format!("{} / {agent}", person.name))
+                    .key(format!("room-{who}-{agent}"))
+                    .lead(el().size(8.0, 8.0).fill(color_of(person).alpha(0.5)))
+                    .help("Go to what it has changed")
+                    .on_select(move |app: &mut App| {
+                        app.go_to_person((who, Some(agent.clone())));
+                    }),
+            );
+        }
     }
     if room.owns && room.people.iter().any(|person| others(&person)) {
         menu = menu.separator();
@@ -1216,6 +1532,28 @@ pub fn status(app: &App, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                     .help("They can't come back with the link that they have")
                     .danger(true)
                     .on_select(move |app: &mut App| app.remove_person(who)),
+            );
+        }
+    }
+    if room.owns {
+        let rights = room.rights;
+        let write = !rights.write;
+        menu = menu.separator().item(
+            MenuItem::new("Guests Can Write")
+                .key("room-write")
+                .checked(rights.write)
+                .on_select(move |app: &mut App| app.set_rights(Rights { write, ..rights })),
+        );
+        for (agents, title) in [
+            (Access::Write, "Their Agents Can Write"),
+            (Access::Read, "Their Agents Only Read"),
+            (Access::Off, "Their Agents Stay Out"),
+        ] {
+            menu = menu.item(
+                MenuItem::new(title)
+                    .key(format!("room-agents-{agents:?}"))
+                    .radio(rights.agents == agents)
+                    .on_select(move |app: &mut App| app.set_rights(Rights { agents, ..rights })),
             );
         }
     }

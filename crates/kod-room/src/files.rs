@@ -6,8 +6,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use kod_core::file::{self, Format, MAX_BYTES, SaveError, Stamp};
+use kod_core::file::{self, Format, Loaded, MAX_BYTES, SaveError, Stamp};
 use kod_core::search::{Matches, Options, Query, search_folder};
 use kod_core::workspace::{self, Entry, Listing};
 use kod_core::{files, text};
@@ -16,15 +17,27 @@ use yrs::updates::encoder::Encode;
 use yrs::{GetString, ReadTxn, StateVector, Text, TextRef, Transact};
 
 use crate::check::read_update;
-use crate::message::{CaretAt, Known, OWNER, Opened, Person, Place, Rights, ToGuest, ToHost};
+use crate::message::{
+    Access, CaretAt, Known, OWNER, Opened, Person, Place, Rights, ToGuest, ToHost,
+};
 use crate::{COLORS, TEXT};
 
+/// Saves for nobody in particular. No person has this number.
+const HOST: u32 = u32::MAX;
+const SAVE_AFTER: Duration = Duration::from_secs(1);
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+const LIST_EVERY: Duration = Duration::from_secs(10);
+/// So long somebody who lost the connection finds the same text again.
+const FORGET_AFTER: Duration = Duration::from_secs(10 * 60);
 const MAX_NAME: usize = 40;
+/// How many agents of a person can be seen.
+const MAX_AGENTS: usize = 16;
 /// Encoded places in a text are much shorter.
 const MAX_CARET: usize = 64;
 
 struct Shared {
     path: String,
+    history: u64,
     doc: yrs::Doc,
     content: TextRef,
     /// What `doc` says.
@@ -36,6 +49,12 @@ struct Shared {
     readers: HashSet<u32>,
     /// Somebody who had it open lost the connection. They come back with changes to this text.
     kept: bool,
+    /// The CRDT when it said the same as the disk. Only used [`Files::alone`].
+    base: Vec<u8>,
+    /// When to save it, if nobody else does.
+    due: Option<Instant>,
+    /// Since when nobody has it open.
+    unread: Option<Instant>,
 }
 
 /// A file as it was when the room ended.
@@ -63,6 +82,7 @@ pub enum Verdict {
 pub struct Search {
     who: u32,
     id: u64,
+    for_agent: bool,
     root: PathBuf,
     query: Query,
     unsaved: HashMap<PathBuf, String>,
@@ -77,8 +97,12 @@ impl Search {
         matches
             .matches
             .retain(|found| self.allowed.contains(&found.path));
-        let id = self.id;
-        (!old()).then_some((self.who, ToGuest::Found { id, matches }))
+        let found = ToGuest::Found {
+            id: self.id,
+            for_agent: self.for_agent,
+            matches,
+        };
+        (!old()).then_some((self.who, found))
     }
 }
 
@@ -91,13 +115,29 @@ pub struct Files {
     allowed: Arc<HashSet<String>>,
     open: BTreeMap<u32, Shared>,
     next: u32,
-    carets: HashMap<u32, (u32, CaretAt)>,
-    searches: HashMap<u32, Arc<AtomicU64>>,
+    /// Of people, and of their agents by name.
+    carets: HashMap<(u32, Option<String>), (u32, CaretAt)>,
+    /// The last search of each person, and of their agents.
+    searches: HashMap<(u32, bool), Arc<AtomicU64>>,
     /// What to send, and to whom.
     pub out: Vec<(u32, ToGuest)>,
     pub search: Option<Search>,
     /// The folder has to be listed again, with [`list`].
     pub stale: bool,
+    /// There is no window of an owner. So files are saved by themselves, and what other programs
+    /// change on the disk is merged.
+    alone: bool,
+    /// Whether somebody has come or gone.
+    changed: bool,
+    looked: Instant,
+    listed: Instant,
+}
+
+/// A name from somebody else, fit to be shown.
+fn clean(name: &str) -> String {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name = name.chars().filter(|char| !char.is_control());
+    name.take(MAX_NAME).collect()
 }
 
 /// Whether a file often has passwords or keys in it.
@@ -152,23 +192,49 @@ impl Shared {
 
     /// Puts another text in place of this one. Returns the change.
     fn replace(&mut self, new: &str) -> Vec<u8> {
-        let mut change = self.doc.transact_mut();
-        for (old, new) in text::edits(&self.text, new).into_iter().rev() {
-            let (at, len) = (old.start as u32, old.len() as u32);
-            if len > 0 {
-                self.content.remove_range(&mut change, at, len);
-            }
-            if !new.is_empty() {
-                self.content.insert(&mut change, at, &new);
-            }
-        }
-        self.text = self.content.get_string(&change);
-        change.encode_update_v1()
+        let update = replace(&self.doc, &self.content, &self.text, new);
+        self.text = self.content.get_string(&self.doc.transact());
+        update
     }
 }
 
+/// Puts two changes of the text `base` together, that were made apart.
+pub fn merge(base: &str, one: &str, two: &str) -> Option<String> {
+    let start = yrs::Doc::new();
+    let content = start.get_or_insert_text(TEXT);
+    content.insert(&mut start.transact_mut(), 0, base);
+    let state = start.transact();
+    let state = state.encode_state_as_update_v1(&StateVector::default());
+    let [(doc, content, _), (.., other)] = [one, two].map(|text| {
+        let doc = yrs::Doc::new();
+        let content = doc.get_or_insert_text(TEXT);
+        if let Some(state) = read_update(&state) {
+            doc.transact_mut().apply_update(state).ok();
+        }
+        let update = replace(&doc, &content, base, text);
+        (doc, content, update)
+    });
+    doc.transact_mut().apply_update(read_update(&other)?).ok()?;
+    Some(content.get_string(&doc.transact()))
+}
+
+/// Turns the text `old` in a document into `new`. Returns the change.
+fn replace(doc: &yrs::Doc, content: &TextRef, old: &str, new: &str) -> Vec<u8> {
+    let mut change = doc.transact_mut();
+    for (old, new) in text::small_edits(old, new).into_iter().rev() {
+        let (at, len) = (old.start as u32, old.len() as u32);
+        if len > 0 {
+            content.remove_range(&mut change, at, len);
+        }
+        if !new.is_empty() {
+            content.insert(&mut change, at, &new);
+        }
+    }
+    change.encode_update_v1()
+}
+
 impl Files {
-    pub fn new(root: PathBuf, rights: Rights) -> Self {
+    pub fn new(root: PathBuf, rights: Rights, alone: bool) -> Self {
         let mut files = Self {
             root,
             rights,
@@ -182,6 +248,10 @@ impl Files {
             out: Vec::new(),
             search: None,
             stale: false,
+            alone,
+            changed: false,
+            looked: Instant::now(),
+            listed: Instant::now(),
         };
         files.set_listing(list(&files.root));
         files
@@ -243,6 +313,12 @@ impl Files {
         all.collect()
     }
 
+    /// Who is here, if that is not the same as before.
+    pub fn people_changed(&mut self) -> Option<Vec<Person>> {
+        let changed = std::mem::take(&mut self.changed) && self.alone;
+        changed.then(|| self.people.values().cloned().collect())
+    }
+
     pub fn is_here(&self, who: u32) -> bool {
         self.people.contains_key(&who)
     }
@@ -251,12 +327,14 @@ impl Files {
         if self.people.remove(&who).is_none() {
             return;
         }
-        self.searches.remove(&who);
-        self.carets.remove(&who);
+        self.changed = true;
+        self.searches.retain(|(own, _), _| *own != who);
+        self.carets.retain(|(own, _), _| *own != who);
         let ids: Vec<_> = self.open.keys().copied().collect();
         for file in ids {
             if let Some(shared) = self.open.get_mut(&file) {
                 shared.kept |= shared.readers.remove(&who);
+                shared.unread = Some(Instant::now());
             }
         }
         self.tell_all(&ToGuest::People(self.people.values().cloned().collect()));
@@ -265,6 +343,7 @@ impl Files {
     fn close(&mut self, who: u32, file: u32) {
         if let Some(shared) = self.open.get_mut(&file) {
             shared.readers.remove(&who);
+            shared.unread = Some(Instant::now());
             // Changes stay until somebody saves them or the room ends.
             if shared.readers.is_empty() && !shared.kept && !shared.is_dirty() {
                 self.open.remove(&file);
@@ -298,25 +377,61 @@ impl Files {
             }
             ToHost::Close { file } => {
                 self.close(who, file);
-                if self.carets.get(&who).is_some_and(|(at, _)| *at == file) {
-                    self.caret(who, file, None);
+                let carets = self.carets.iter();
+                let own = carets.filter(|((own, _), (at, _))| *own == who && *at == file);
+                let own: Vec<_> = own.map(|((_, agent), _)| agent.clone()).collect();
+                for agent in own {
+                    self.caret(who, agent, file, None);
                 }
             }
             ToHost::Update { file, update } if writes => return self.update(who, file, &update),
             ToHost::Format { file, format } if writes => {
                 if let Some(shared) = self.open.get_mut(&file) {
                     shared.format = format;
+                    shared.due = Some(Instant::now() + SAVE_AFTER);
                     self.tell_state(file);
                 }
             }
-            ToHost::Caret { file, caret } => self.caret(who, file, caret),
+            ToHost::Caret { file, agent, caret } => {
+                let seen = owns || self.rights.agents != Access::Off;
+                if agent.is_none() || seen {
+                    self.caret(who, agent.map(|name| clean(&name)), file, caret);
+                }
+            }
             ToHost::Save { file, force } if writes => self.save(who, file, force && owns),
-            ToHost::Search { id, text, options } => self.search(who, id, &text, options),
+            ToHost::Search {
+                id,
+                for_agent,
+                text,
+                options,
+            } => self.search(who, id, for_agent, &text, options),
+            ToHost::Read { id, path } => {
+                let result = self.read(&path);
+                self.tell(who, ToGuest::Read { id, result });
+            }
+            ToHost::Rights(rights) if owns => {
+                self.rights = rights;
+                for &guest in self.people.keys().filter(|who| **who != OWNER) {
+                    self.out.push((guest, ToGuest::Rights(rights)));
+                }
+            }
             ToHost::Refresh if owns => {
                 self.refresh();
             }
             ToHost::Reload { file } if owns => self.reload(file),
             ToHost::Moved { from, to } if owns => self.moved(&from, &to),
+            // It was on its way when the owner took the right to write back.
+            ToHost::Update { file, .. } | ToHost::Format { file, .. } => {
+                self.tell(who, ToGuest::Refused { file });
+            }
+            ToHost::Save { file, .. } => {
+                let not_saved = ToGuest::NotSaved {
+                    file,
+                    reason: "Guests can only read here".into(),
+                    changed: false,
+                };
+                self.tell(who, not_saved);
+            }
             // A guest without the right to do it.
             _ => {}
         }
@@ -324,9 +439,7 @@ impl Files {
     }
 
     fn enter(&mut self, who: u32, name: &str, color: u8) {
-        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-        let name = name.chars().filter(|char| !char.is_control());
-        let name: String = name.take(MAX_NAME).collect();
+        let name = clean(name);
         let name = match name.is_empty() {
             true if who == OWNER => "Owner".into(),
             true => format!("Guest {who}"),
@@ -343,10 +456,14 @@ impl Files {
             color,
         };
         self.people.insert(who, person);
+        self.changed = true;
         let project = self.root.file_name().unwrap_or(self.root.as_os_str());
         let project = project.to_string_lossy().into_owned();
         let rights = match who {
-            OWNER => Rights { write: true },
+            OWNER => Rights {
+                write: true,
+                agents: Access::Write,
+            },
             _ => self.rights,
         };
         self.tell(
@@ -359,12 +476,16 @@ impl Files {
         );
         self.tell(who, ToGuest::Listing(self.listing.clone()));
         self.tell_all(&ToGuest::People(self.people.values().cloned().collect()));
-        let carets = self.carets.iter().filter_map(|(&who, (file, caret))| {
-            let path = self.open.get(file)?.path.clone();
-            let caret = caret.clone();
-            let place = Some(Place { path, caret });
-            Some(ToGuest::Caret { who, place })
-        });
+        let carets = self
+            .carets
+            .iter()
+            .filter_map(|((who, agent), (file, caret))| {
+                let path = self.open.get(file)?.path.clone();
+                let caret = caret.clone();
+                let place = Some(Place { path, caret });
+                let (who, agent) = (*who, agent.clone());
+                Some(ToGuest::Caret { who, agent, place })
+            });
         let carets: Vec<_> = carets.map(|caret| (who, caret)).collect();
         self.out.extend(carets);
     }
@@ -377,6 +498,28 @@ impl Files {
         match real.is_some_and(|real| real.starts_with(root)) {
             true => Ok(()),
             false => Err("The file is not in the folder of the room".into()),
+        }
+    }
+
+    fn number_of(&self, path: &str) -> Option<u32> {
+        let mut open = self.open.iter();
+        open.find(|(_, shared)| shared.path == path)
+            .map(|(&file, _)| file)
+    }
+
+    fn load(&self, path: &str) -> Result<Loaded, String> {
+        if !self.allowed.contains(path) {
+            return Err("The file is not in the room".into());
+        }
+        let full = self.full(path);
+        self.check_place(&full)?;
+        file::load(&full).map_err(|e| e.to_string())
+    }
+
+    fn read(&self, path: &str) -> Result<String, String> {
+        match self.number_of(path).and_then(|file| self.open.get(&file)) {
+            Some(shared) => Ok(shared.text.clone()),
+            None => Ok(self.load(path)?.text),
         }
     }
 
@@ -400,18 +543,12 @@ impl Files {
     }
 
     fn open(&mut self, who: u32, path: &str, known: Known) -> Result<Opened, String> {
-        let known_file = self.open.iter().find(|(_, shared)| shared.path == path);
-        let known_file = known_file.map(|(&file, _)| file);
+        let known_file = self.number_of(path);
         let mut taken = false;
         let file = match known_file {
             Some(file) => file,
             None => {
-                if !self.allowed.contains(path) {
-                    return Err("The file is not in the room".into());
-                }
-                let full = self.full(path);
-                self.check_place(&full)?;
-                let loaded = file::load(&full).map_err(|e| e.to_string())?;
+                let loaded = self.load(path)?;
                 let doc = yrs::Doc::new();
                 let content = doc.get_or_insert_text(TEXT);
                 match &known {
@@ -428,6 +565,7 @@ impl Files {
                 self.next += 1;
                 let shared = Shared {
                     path: path.to_owned(),
+                    history: getrandom::u64().map_err(|e| e.to_string())?,
                     doc,
                     content,
                     text,
@@ -436,20 +574,27 @@ impl Files {
                     stamp: loaded.stamp,
                     readers: HashSet::new(),
                     kept: false,
+                    base: Vec::new(),
+                    due: None,
+                    unread: None,
                 };
                 self.open.insert(file, shared);
+                self.set_base(file);
                 file
             }
         };
         let shared = self.open.get_mut(&file).ok_or("The file was closed")?;
         shared.readers.insert(who);
         let vector = match &known {
-            Known::Vector(vector) => StateVector::decode_v1(vector).unwrap_or_default(),
+            Known::Vector { history, vector } if *history == shared.history => {
+                StateVector::decode_v1(vector).unwrap_or_default()
+            }
             _ => StateVector::default(),
         };
         let read = shared.doc.transact();
         Ok(Opened {
             file,
+            history: shared.history,
             update: match taken {
                 true => Vec::new(),
                 false => read.encode_diff_v1(&vector),
@@ -497,6 +642,7 @@ impl Files {
             _ => return Verdict::Broken,
         }
         let is_dirty = shared.is_dirty();
+        shared.due = is_dirty.then(|| Instant::now() + SAVE_AFTER);
         let update = update.to_vec();
         self.tell_readers(file, Some(who), &ToGuest::Update { file, update });
         if was_dirty != is_dirty {
@@ -505,27 +651,137 @@ impl Files {
         Verdict::Fine
     }
 
-    fn caret(&mut self, who: u32, file: u32, caret: Option<CaretAt>) {
+    fn caret(&mut self, who: u32, agent: Option<String>, file: u32, caret: Option<CaretAt>) {
+        let key = (who, agent);
+        let count = self.carets.keys().filter(|(own, _)| *own == who).count();
+        if caret.is_some() && !self.carets.contains_key(&key) && count > MAX_AGENTS {
+            return;
+        }
         let path = self.open.get(&file).map(|shared| shared.path.clone());
         let is_short = |c: &CaretAt| c.anchor.len() <= MAX_CARET && c.focus.len() <= MAX_CARET;
         let place = caret.filter(is_short).zip(path);
         match &place {
-            Some((caret, _)) => self.carets.insert(who, (file, caret.clone())),
-            None => self.carets.remove(&who),
+            Some((caret, _)) => self.carets.insert(key.clone(), (file, caret.clone())),
+            None => self.carets.remove(&key),
         };
         let place = place.map(|(caret, path)| Place { path, caret });
         for &other in self.people.keys().filter(|other| **other != who) {
-            let place = place.clone();
-            self.out.push((other, ToGuest::Caret { who, place }));
+            let (agent, place) = (key.1.clone(), place.clone());
+            self.out.push((other, ToGuest::Caret { who, agent, place }));
+        }
+    }
+
+    /// Remembers that the text is the same as on the disk.
+    fn set_base(&mut self, file: u32) {
+        if let Some(shared) = self.open.get_mut(&file).filter(|_| self.alone) {
+            let read = shared.doc.transact();
+            shared.base = read.encode_state_as_update_v1(&StateVector::default());
+        }
+    }
+
+    /// Merges what another program has changed on the disk with what was changed here.
+    fn merge_disk(&mut self, file: u32) -> Result<(), String> {
+        let Some(shared) = self.open.get(&file) else {
+            return Ok(());
+        };
+        let full = self.full(&shared.path);
+        self.check_place(&full)?;
+        let now = file::stamp(&full);
+        if now == shared.stamp {
+            return Ok(());
+        }
+        let Some(shared) = self.open.get_mut(&file) else {
+            return Ok(());
+        };
+        if now.is_none() {
+            // Somebody has deleted it. It only comes back if there are changes to save.
+            shared.stamp = None;
+            return Ok(());
+        }
+        let loaded = file::load(&full).map_err(|e| e.to_string())?;
+        // As if somebody had made these changes when the text was last on the disk.
+        let base = read_update(&shared.base).ok_or("the text could not be read")?;
+        let doc = yrs::Doc::new();
+        let content = doc.get_or_insert_text(TEXT);
+        doc.transact_mut()
+            .apply_update(base)
+            .map_err(|e| e.to_string())?;
+        let update = replace(&doc, &content, &shared.saved.0, &loaded.text);
+        let change = read_update(&update).ok_or("the text could not be read")?;
+        shared
+            .doc
+            .transact_mut()
+            .apply_update(change)
+            .map_err(|e| e.to_string())?;
+        shared.text = shared.content.get_string(&shared.doc.transact());
+        shared.base = doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        if shared.format == shared.saved.1 {
+            shared.format = loaded.format;
+        }
+        shared.saved = (loaded.text, loaded.format);
+        shared.stamp = loaded.stamp;
+        self.tell_readers(file, None, &ToGuest::Update { file, update });
+        self.tell_state(file);
+        Ok(())
+    }
+
+    /// Saves what has rested for a moment, and looks for changes on the disk. For a room without an
+    /// owner's window.
+    pub fn look_after(&mut self) {
+        if !self.alone {
+            return;
+        }
+        let now = Instant::now();
+        let due = self
+            .open
+            .iter()
+            .filter(|(_, s)| s.due.is_some_and(|due| due <= now));
+        let due: Vec<_> = due.map(|(&file, _)| file).collect();
+        for file in due {
+            self.save(HOST, file, false);
+        }
+        if now.duration_since(self.looked) >= LOOK_EVERY {
+            self.looked = now;
+            for file in self.open.keys().copied().collect::<Vec<_>>() {
+                // What can't be read now is reported when it is saved.
+                self.merge_disk(file).ok();
+            }
+            self.open.retain(|_, shared| {
+                let is_old = shared
+                    .unread
+                    .is_some_and(|since| since.elapsed() >= FORGET_AFTER);
+                !(is_old && shared.readers.is_empty() && !shared.is_dirty())
+            });
+        }
+        if !self.people.is_empty() && now.duration_since(self.listed) >= LIST_EVERY {
+            self.listed = now;
+            self.stale = true;
+        }
+    }
+
+    /// Saves everything before the end, if nobody else does.
+    pub fn finish(&mut self) {
+        if self.alone {
+            for file in self.open.keys().copied().collect::<Vec<_>>() {
+                if self.open.get(&file).is_some_and(Shared::is_dirty) {
+                    self.save(HOST, file, false);
+                }
+            }
         }
     }
 
     fn save(&mut self, who: u32, file: u32, force: bool) {
+        let merged = match self.alone {
+            true => self.merge_disk(file),
+            false => Ok(()),
+        };
         let Some(shared) = self.open.get(&file) else {
             return;
         };
         let full = self.full(&shared.path);
-        let checked = self.check_place(&full);
+        let checked = merged.and_then(|()| self.check_place(&full));
         let failed = |reason: String, changed| ToGuest::NotSaved {
             file,
             reason,
@@ -536,12 +792,23 @@ impl Files {
             saved.map_err(|e| failed(e.to_string(), matches!(e, SaveError::Changed)))
         });
         match saved {
-            Err(message) => self.tell(who, message),
+            Err(message) => {
+                if let Some(shared) = self.open.get_mut(&file) {
+                    // The next change tries again.
+                    shared.due = None;
+                }
+                match who {
+                    HOST => self.tell_readers(file, None, &message),
+                    who => self.tell(who, message),
+                }
+            }
             Ok(stamp) => {
                 if let Some(shared) = self.open.get_mut(&file) {
                     shared.saved = (shared.text.clone(), shared.format);
                     shared.stamp = Some(stamp);
+                    shared.due = None;
                 }
+                self.set_base(file);
                 self.tell_state(file);
                 self.tell_readers(file, None, &ToGuest::Saved { file, stamp });
                 let is_read = |shared: &Shared| shared.kept || !shared.readers.is_empty();
@@ -552,18 +819,24 @@ impl Files {
         }
     }
 
-    fn search(&mut self, who: u32, id: u64, text: &str, options: Options) {
-        let current = Arc::clone(self.searches.entry(who).or_default());
+    fn search(&mut self, who: u32, id: u64, for_agent: bool, text: &str, options: Options) {
+        let current = Arc::clone(self.searches.entry((who, for_agent)).or_default());
         current.store(id, Ordering::Relaxed);
         let Ok(Some(query)) = Query::new(text, options) else {
             let matches = Matches::default();
-            return self.tell(who, ToGuest::Found { id, matches });
+            let found = ToGuest::Found {
+                id,
+                for_agent,
+                matches,
+            };
+            return self.tell(who, found);
         };
         let unsaved = self.open.values().filter(|shared| shared.is_dirty());
         let unsaved = unsaved.map(|shared| (self.full(&shared.path), shared.text.clone()));
         self.search = Some(Search {
             who,
             id,
+            for_agent,
             root: self.root.clone(),
             query,
             unsaved: unsaved.collect(),
@@ -633,7 +906,10 @@ mod tests {
 
     use super::*;
 
-    const WRITE: Rights = Rights { write: true };
+    const WRITE: Rights = Rights {
+        write: true,
+        agents: Access::Write,
+    };
 
     fn room(rights: Rights) -> (tempfile::TempDir, Files) {
         let dir = tempfile::tempdir().unwrap();
@@ -647,7 +923,7 @@ mod tests {
         ] {
             fs::write(root.join(name), text).unwrap();
         }
-        let mut files = Files::new(root, rights);
+        let mut files = Files::new(root, rights, false);
         for who in [OWNER, 1, 2] {
             let name = String::new();
             files.handle(who, ToHost::Hello { name, color: 0 });
@@ -727,7 +1003,14 @@ mod tests {
 
         let (text, options) = ("one".to_owned(), Options::default());
         let id = 5;
-        files.handle(1, ToHost::Search { id, text, options });
+        let for_agent = false;
+        let search = ToHost::Search {
+            id,
+            for_agent,
+            text,
+            options,
+        };
+        files.handle(1, search);
         let (to, found) = files.search.take().unwrap().run().unwrap();
         let ToGuest::Found { matches, .. } = found else {
             panic!("no matches");
@@ -812,7 +1095,10 @@ mod tests {
 
     #[test]
     fn guests_can_be_limited_to_reading() {
-        let (dir, mut files) = room(Rights { write: false });
+        let (dir, mut files) = room(Rights {
+            write: false,
+            agents: Access::Read,
+        });
         let (opened, doc) = open(&mut files, 1, "a.txt").unwrap();
         let file = opened.file;
         let update = typed(&doc, 0, "x");
@@ -821,6 +1107,59 @@ mod tests {
         files.handle(1, ToHost::Reload { file });
         assert_eq!(files.open[&file].text, "one\n");
         assert!(!dir.path().join("n").exists());
+        let refused = |(who, message): &(u32, ToGuest)| {
+            *who == 1 && matches!(message, ToGuest::Refused { .. })
+        };
+        assert!(files.out.iter().any(refused));
+
+        // Only the owner can change that.
+        files.handle(1, ToHost::Rights(WRITE));
+        assert!(!files.rights.write);
+        files.handle(OWNER, ToHost::Rights(WRITE));
+        let update = typed(&doc, 0, "y");
+        files.handle(1, ToHost::Update { file, update });
+        assert_eq!(
+            files.open[&file].text, "one\n",
+            "it builds on what was refused"
+        );
+        let (_, again) = open(&mut files, 1, "a.txt").unwrap();
+        let update = typed(&again, 0, "z");
+        files.handle(1, ToHost::Update { file, update });
+        assert_eq!(files.open[&file].text, "zone\n");
+    }
+
+    #[test]
+    fn agents_read_and_are_seen() {
+        let (_dir, mut files) = room(WRITE);
+        for (path, found) in [("a.txt", true), (".env", false), ("../x", false)] {
+            let path = path.to_owned();
+            files.handle(1, ToHost::Read { id: 1, path });
+            let (_, answer) = files.out.pop().unwrap();
+            assert!(matches!(answer, ToGuest::Read { result, .. } if result.is_ok() == found));
+        }
+        assert!(files.open.is_empty());
+        let (opened, _) = open(&mut files, 1, "a.txt").unwrap();
+        let file = opened.file;
+        for number in 0..40 {
+            let caret = Some(CaretAt {
+                anchor: vec![0],
+                focus: vec![0],
+            });
+            let agent = Some(format!("bot {number}"));
+            files.handle(1, ToHost::Caret { file, agent, caret });
+        }
+        assert!(files.carets.len() <= MAX_AGENTS + 1);
+        files.leave(1);
+        assert!(files.carets.is_empty());
+    }
+
+    #[test]
+    fn changes_made_apart_go_together() {
+        let base = "one\ntwo\nthree\nfour\n";
+        let merged = merge(base, "xone\ntwo\nthree\nfoury\n", "one\n2\nthree!\nfour\n");
+        assert_eq!(merged.unwrap(), "xone\n2\nthree!\nfoury\n");
+        assert_eq!(merge("a b\n", "xa b\n", "a by\n").unwrap(), "xa by\n");
+        assert_eq!(merge("", "", "a").unwrap(), "a");
     }
 
     #[test]
@@ -837,6 +1176,44 @@ mod tests {
         assert_eq!(opened.file, again.file);
         let colors: HashSet<_> = files.people.values().map(|person| person.color).collect();
         assert_eq!(colors.len(), 3);
+    }
+
+    #[test]
+    fn a_room_without_an_owner_saves_and_merges() {
+        let (dir, mut files) = room(WRITE);
+        files.alone = true;
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let (opened, doc) = open(&mut files, 1, "a.txt").unwrap();
+        let file = opened.file;
+        let update = typed(&doc, 0, "x");
+        files.handle(1, ToHost::Update { file, update });
+        files.look_after();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\n");
+        // Another program changes the file before that is saved.
+        fs::write(&path, "one\ntwo\n3\nfour\n").unwrap();
+        files.open.get_mut(&file).unwrap().due = Some(Instant::now());
+        files.look_after();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "xone\ntwo\n3\nfour\n");
+        // Again, and without changes here.
+        fs::write(&path, "xone\n2\n3\nfour\n").unwrap();
+        files.merge_disk(file).unwrap();
+        assert_eq!(files.open[&file].text, "xone\n2\n3\nfour\n");
+        assert!(!files.open[&file].is_dirty());
+        for (_, message) in files.out.drain(..) {
+            if let ToGuest::Update { update, .. } = message {
+                let update = read_update(&update).unwrap();
+                doc.transact_mut().apply_update(update).unwrap();
+            }
+        }
+        let text = doc.get_or_insert_text(TEXT).get_string(&doc.transact());
+        assert_eq!(text, files.open[&file].text);
+
+        let update = typed(&doc, 0, "y");
+        files.handle(1, ToHost::Update { file, update });
+        files.leave(1);
+        files.finish();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "yxone\n2\n3\nfour\n");
     }
 
     #[test]

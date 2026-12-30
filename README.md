@@ -391,7 +391,27 @@ The files stay on the computer of the owner, and so do git, language servers and
 
 - Guests see all files of the folder, except those that git ignores and those that often have secrets, such as `.env` or `*.pem`. Look at what is in the folder before you invite somebody.
 - Invite only people you trust to write. A language server or a build on your computer can run what they change.
-- Guests don't have problems, completions from language servers, images or git yet. Agents of guests can't work in the room yet, but those of the owner can.
+- Guests don't have problems, completions from language servers, images or git yet.
+
+The list of people is also where the owner decides, while the room is open, whether guests can write and what their agents may do.
+
+#### Agents in a room
+
+Everybody can bring their own [agents](#ai-agents), also several. An agent of a guest reads, edits, creates, saves and searches files in the room through the kod of that guest, so it needs no copy of the project. It can't ask language servers there. Others see it as `Ada / OpenCode` where it has just changed something. If no window has the folder of the agent open, `kod mcp` uses the window that is in a room.
+
+The owner can let these agents only read, or keep them out. The setting `room_agents` has the default for new rooms. It is up to the kod of each guest to keep to this, as nobody can see from afar whether a person or an agent has typed something.
+
+#### Rooms that stay
+
+`kod host` keeps a room open without a window, such as on a computer that is always on:
+
+```sh
+kod host ~/projects/shop
+```
+
+It prints the link, which stays the same the next time. Changes are saved a second after somebody has typed, and what other programs change on the disk, such as `git pull`, is merged with what people are writing. When it stops, guests can go on in the files that they have open, and their changes are merged when it is back. `--read-only`, `--agents`, `--server` and `--new-link` are its options.
+
+Anybody who has the link can come in as long as it runs. There is no list of people who may join yet, and no way to remove a single one: `--new-link` keeps everybody out who only has the old link. On Windows, run it in WSL, as kod for Windows doesn't write to the terminal.
 
 #### The server
 

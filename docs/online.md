@@ -1,6 +1,6 @@
 # Working together
 
-This is a plan, of which the first four steps are there. See [AI agents](../README.md#ai-agents) and [Working together](../README.md#working-together).
+This is a plan, of which the first six steps are there. See [AI agents](../README.md#ai-agents) and [Working together](../README.md#working-together).
 
 ## Ideas
 
@@ -68,6 +68,9 @@ Messages are encrypted between the participants. The key is in the part of the l
 
 - `crates/kod-room` has everything but the window: links, encryption, the connection, and the part that owns the files. `Files` in it is all that touches the disk.
 - Each guest has a channel of its own to the owner, with the Noise protocol (`NKpsk0`). The link has the public key of the owner and a secret, so neither the server nor another guest can pretend to be the owner.
+- `kod host` keeps the keys of a room in `rooms` in the config folder. It saves by itself, and merges what other programs change on the disk.
+- When the room was closed in the meantime, the text has a new history (`Opened::history`). Then changes are merged by comparing texts, see `merge`.
+- The windows of guests see to what their agents may do. The owner's side can only see to what the guest as a whole may do.
 - Removing somebody changes the secret. Those who stay get the new one.
 - `yrs` trusts what it reads, and damaged changes could stop it. So `check.rs` reads each change first, and only lets through what a plain text can have.
 - The name of a room is the hash of a token that only the owner has, so nobody else can open it on the server.
@@ -78,6 +81,6 @@ Messages are encrypted between the participants. The key is in the part of the l
 2. A trial with a CRDT and Rune's text editor. *Done.* Then undo for each participant, first for agents on the same computer. *Done.*
 3. The part that owns the files, separate from the window. *Done*, for reading, writing and searching files. Language servers and git still belong to the window.
 4. The server, rooms with invitation links, and carets. *Done.*
-5. Agents in rooms, and permissions.
-6. `kod host` and rooms that stay.
+5. Agents in rooms, and permissions. *Done.*
+6. `kod host` and rooms that stay. *Done*, without language servers and git.
 7. Accounts on `kod.cafe`.

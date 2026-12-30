@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 
 use kod_core::command::Command;
 use kod_core::file::{self, LoadError, Loaded};
-use kod_core::search::{self, Options, Query};
+use kod_core::search::{self, Matches, Options, Query};
 use kod_mcp::{Answer, Call, Door, Reply};
 use kod_rpc::Paths;
 use rune::{Color, TextEdit, Tx};
 use serde_json::Value;
 
 use crate::app::{App, Doc, DocId, Message, Place, Prompt};
+use crate::online::is_remote;
 use crate::paints::{self, Paint, Paints};
 use crate::panes;
 use crate::picker::{PickerKind, Source};
@@ -37,8 +38,8 @@ pub struct Agents {
     door: Option<Door>,
     /// Opening it did not work. It is tried again when the setting is turned on again.
     failed: bool,
-    /// The folder that agents were told about.
-    announced: Option<Option<PathBuf>>,
+    /// The folder that agents were told about, and whether the window is in a room of somebody.
+    announced: Option<(Option<PathBuf>, bool)>,
     waiting: Vec<Job>,
     /// It is known when to look at them again.
     due: bool,
@@ -181,6 +182,23 @@ fn numbered(
     Ok(out)
 }
 
+fn list_matches(found: &Matches) -> String {
+    let mut out = String::new();
+    for one in found.matches.iter().take(MAX_FOUND) {
+        let shown: String = one.preview.trim_end().chars().take(200).collect();
+        out += &format!("{}:{}\t{shown}\n", one.path, one.line + 1);
+    }
+    let count = found.matches.len();
+    if count > MAX_FOUND {
+        let more = if found.truncated { "more than " } else { "" };
+        out += &format!("and {more}{} more\n", count - MAX_FOUND);
+    }
+    if out.is_empty() {
+        out = "Nothing found".into();
+    }
+    out
+}
+
 /// Finds what `edits` replace. All of them are about the text as it is now.
 fn plan(text: &str, edits: &Value) -> Result<Vec<(Range<usize>, String)>, String> {
     let edits = edits.as_array().filter(|edits| !edits.is_empty());
@@ -312,11 +330,12 @@ impl App {
             });
             result = opened.map(|door| self.agents.door = Some(door));
         }
+        let place = (self.local_root().cloned(), self.is_guest());
         if let Some(door) = &self.agents.door
-            && self.agents.announced.as_ref() != Some(&self.local_root().cloned())
+            && self.agents.announced.as_ref() != Some(&place)
         {
-            result = door.announce(self.local_root().map(PathBuf::as_path));
-            self.agents.announced = Some(self.local_root().cloned());
+            result = door.announce(place.0.as_deref(), place.1);
+            self.agents.announced = Some(place);
         }
         if let Err(e) = result {
             self.agents = Agents::default();
@@ -339,6 +358,13 @@ impl App {
 
     /// The file that an agent names. It has to be in the open folder.
     fn agent_path(&self, name: &str) -> Result<PathBuf, String> {
+        if self.is_guest() {
+            let inside = name.strip_prefix("./").unwrap_or(name);
+            let path = self.path_in_room(inside);
+            return path.ok_or_else(|| {
+                format!("{name} is not in the room. Paths have to be relative to its folder")
+            });
+        }
         let root = self.local_root().ok_or("no folder is open in kod")?;
         let path = if name.starts_with('/') {
             Paths::for_root(root).from_program(name)
@@ -392,13 +418,22 @@ impl App {
         if self.agents.opening.contains(&path) {
             return Ok(None);
         }
-        if !new && !path.exists() {
+        let guest = self.is_guest();
+        let exists = match guest {
+            true => self.is_in_room(&path),
+            false => path.exists(),
+        };
+        if !new && !exists {
             return Err(format!("{name} does not exist"));
         }
         if viewer::kind(&path).is_some() {
             return Err(format!("{name} is not a text file"));
         }
         self.agents.opening.insert(path.clone());
+        if guest {
+            self.open_for_agent_in_room(&path, new);
+            return Ok(None);
+        }
         let project = self.find_project(&path);
         self.spawn(move || Message::AgentOpened {
             result: file::load(&path),
@@ -406,6 +441,21 @@ impl App {
             path,
         });
         Ok(None)
+    }
+
+    /// A file of the room is there, or can't be opened. Returns whether an agent has asked for it.
+    pub fn agent_was_waiting(&mut self, path: &Path, error: Option<&str>) -> bool {
+        let waited = self.agents.opening.remove(path);
+        if let Some(error) = error.filter(|_| waited) {
+            let error = error.to_owned();
+            self.agents.not_opened.insert(path.to_owned(), error);
+        }
+        waited
+    }
+
+    /// The room is gone, so nothing comes from it any more.
+    pub fn agents_left_room(&mut self) {
+        self.agents.opening.retain(|path| !is_remote(path));
     }
 
     pub fn agent_opened(
@@ -432,6 +482,7 @@ impl App {
     }
 
     fn run_tool(&mut self, job: &mut Job, tx: &mut Tx) -> Result<Outcome, String> {
+        self.check_agent_rights(&job.tool)?;
         match job.tool.as_str() {
             "open_files" => Ok(Outcome::Done(self.list_open())),
             "read_file" => self.read_for_agent(job),
@@ -449,6 +500,9 @@ impl App {
             "select_text" => self.select_for_agent(job, tx),
             "find_in_file" => self.find_for_agent(job, tx),
             "search_folder" => self.search_for_agent(job, tx),
+            _ if self.is_guest() => {
+                Err("Language servers only run in the kod of the room's owner".into())
+            }
             _ => self.ask_for_agent(job),
         }
     }
@@ -477,7 +531,10 @@ impl App {
             out.push('\n');
         }
         if out.is_empty() {
-            return "No files are open".into();
+            out += "No files are open\n";
+        }
+        if let Some(room) = self.room_for_agent() {
+            out = format!("{room}\n{out}");
         }
         let doc = self.active_doc().filter(|doc| doc.path.is_some());
         let selected = doc.map_or("", |doc| doc.edit.selected());
@@ -504,6 +561,16 @@ impl App {
             return numbered(&name, &doc.edit.text, lines, doc.dirty).map(Outcome::Done);
         }
         // Reading many files must not open many tabs.
+        if self.is_guest() {
+            let reply = job.take_reply()?;
+            let answer = move |text: Result<String, String>| {
+                reply.send(match text {
+                    Ok(text) => numbered(&name, &text, lines, false),
+                    Err(e) => Err(format!("Could not read {name}: {e}")),
+                });
+            };
+            return self.read_in_room(&path, answer).map(|()| Outcome::Taken);
+        }
         let reply = job.take_reply()?;
         let read = move || {
             reply.send(match file::load(&path) {
@@ -541,7 +608,11 @@ impl App {
         let name = job.text("path")?.to_owned();
         let text = job.text("text")?.replace("\r\n", "\n");
         let path = self.agent_path(&name)?;
-        if !job.started && (path.exists() || self.doc_at(&path).is_some()) {
+        let exists = match self.is_guest() {
+            true => self.is_in_room(&path),
+            false => path.exists(),
+        };
+        if !job.started && (exists || self.doc_at(&path).is_some()) {
             return Err(format!("{name} is there already"));
         }
         job.started = true;
@@ -549,12 +620,14 @@ impl App {
             return Ok(Outcome::Later);
         };
         let doc = self.doc_mut(id).ok_or("the file was closed")?;
-        if doc.stamp.is_some() || !doc.edit.text.is_empty() {
+        // The owner of a room has already made the file.
+        let is_new = doc.stamp.is_none() || doc.linked.is_some();
+        if !is_new || !doc.edit.text.is_empty() {
             return Err(format!("{name} is there already"));
         }
         doc.apply_for_agent(&job.agent, vec![(0..0, text)]);
         Ok(Outcome::Done(format!(
-            "Opened {name}. It is not on the disk before you save it"
+            "Opened {name}. The text is not on the disk before you save it"
         )))
     }
 
@@ -643,6 +716,9 @@ impl App {
             }
         }
         let Some(first) = first else { return };
+        if let Some(agent) = agent {
+            self.tell_agent(id, agent, first.clone());
+        }
         self.spawn_after(paints::FRESH, || Message::AgentsDue);
         if self.agents.follow && !self.has_dialog() {
             self.show_place(id, first, tx);
@@ -839,10 +915,10 @@ impl App {
 
     fn search_for_agent(&mut self, job: &mut Job, tx: &mut Tx) -> Result<Outcome, String> {
         let (text, options, query) = Self::query_of(job)?;
-        let root = self
-            .local_root()
-            .cloned()
-            .ok_or("no folder is open in kod")?;
+        let guest = self.is_guest();
+        if guest && self.is_agent_searching() {
+            return Ok(Outcome::Later);
+        }
         if job.is_set("show") {
             self.make_way(tx)?;
             self.find.options = options;
@@ -850,26 +926,21 @@ impl App {
             self.open_picker_with(PickerKind::Search, Source::None, &text, tx);
             self.agents.searching = true;
         }
+        let reply = job.take_reply()?;
+        let answer = move |found: &Matches| reply.send(Ok(list_matches(found)));
+        if guest {
+            return self
+                .search_room_for_agent(text, options, answer)
+                .map(|()| Outcome::Taken);
+        }
+        let root = self.local_root().cloned();
+        let root = root.ok_or("no folder is open in kod")?;
         let unsaved = self.docs.iter().filter(|doc| doc.dirty);
         let unsaved = unsaved.filter_map(|doc| Some((doc.path.clone()?, doc.edit.text.clone())));
         let unsaved = unsaved.collect();
-        let reply = job.take_reply()?;
         let work = move || {
             let found = search::search_folder(&root, &query, &unsaved, || false);
-            let mut out = String::new();
-            for one in found.matches.iter().take(MAX_FOUND) {
-                let shown: String = one.preview.trim_end().chars().take(200).collect();
-                out += &format!("{}:{}\t{shown}\n", one.path, one.line + 1);
-            }
-            let count = found.matches.len();
-            if count > MAX_FOUND {
-                let more = if found.truncated { "more than " } else { "" };
-                out += &format!("and {more}{} more\n", count - MAX_FOUND);
-            }
-            if out.is_empty() {
-                out = "Nothing found".into();
-            }
-            reply.send(Ok(out));
+            answer(&found);
         };
         rune::task::spawn("kod-agent", work).map_err(|e| e.to_string())?;
         Ok(Outcome::Taken)
@@ -879,7 +950,7 @@ impl App {
         let name = job.text("path")?;
         let path = self.agent_path(name)?;
         let doc = self.doc_at(&path).ok_or(format!("{name} is not open"))?;
-        if doc.dirty || doc.is_saving() {
+        if self.would_lose(doc) || doc.is_saving() {
             return Err(format!("{name} has unsaved changes"));
         }
         self.remove(doc.id, tx);

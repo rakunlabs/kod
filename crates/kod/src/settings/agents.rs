@@ -53,7 +53,8 @@ there. For example:
 only argument is \"mcp\".
 
 The server connects to the kod window that has your working directory open. If you start servers in \
-another directory, add the path of the project as a second argument after \"mcp\".
+another directory, add the path of the project as a second argument after \"mcp\". If no window has \
+it open, the server uses the window in which I am in a room of somebody else.
 
 Then check it by calling the tool open_files. If the tools only appear after a restart, tell me to \
 restart you. From then on, read and edit the files of the project with the tools of kod in place of \

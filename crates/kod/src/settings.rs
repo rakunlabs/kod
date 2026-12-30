@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use kod_core::modal::Style;
+use kod_room::Access;
 use rune::{Family, TextStyle, Tx};
 use serde::{Deserialize, Serialize};
 
@@ -122,6 +123,8 @@ pub struct Settings {
     /// Empty for the name of the user on this computer.
     pub online_name: String,
     pub online_color: PersonColor,
+    /// What agents of guests may do in new rooms.
+    pub room_agents: Access,
 }
 
 impl Default for Settings {
@@ -158,6 +161,7 @@ impl Default for Settings {
             online_server: "https://kod.cafe".into(),
             online_name: String::new(),
             online_color: PersonColor::Blue,
+            room_agents: Access::Write,
         }
     }
 }
@@ -277,6 +281,15 @@ impl Config {
 
     pub fn file(&self) -> Option<PathBuf> {
         Some(self.dir.as_ref()?.join("settings.toml"))
+    }
+}
+
+/// Reads the settings without a window.
+pub fn read(dir: &Path) -> Result<Settings, String> {
+    match fs::read_to_string(dir.join("settings.toml")) {
+        Ok(text) => Settings::parse(&text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -506,7 +519,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 31);
+        assert_eq!(shown.len(), 32);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()

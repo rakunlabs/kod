@@ -288,6 +288,17 @@ pub const ENTRIES: &[Entry] = &[
         control: Control::Choice(&PEOPLE),
     },
     Entry {
+        name: "room_agents",
+        group: "Online",
+        title: "Agents of guests",
+        help: "What they may do in rooms that you create. You can change it while a room is open.",
+        control: Control::Choice(&[
+            ("write", "Can write"),
+            ("read", "Only read"),
+            ("off", "Stay out"),
+        ]),
+    },
+    Entry {
         name: "check_updates",
         group: ABOUT,
         title: "Look for updates",

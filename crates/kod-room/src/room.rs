@@ -7,14 +7,15 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
 use tokio::runtime::Builder;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
-use tokio::time::timeout;
+use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::crypt::{self, Channel, Handshake, Keys};
 use crate::files::{self, Files, Left, Verdict};
 use crate::invite::{self, Invite};
-use crate::message::{OWNER, Rights, ToGuest, ToHost};
+use crate::message::{OWNER, Person, Rights, ToGuest, ToHost};
 use crate::net::{self, Net};
 
 /// What the server says about a message for the owner, see `kod-server`.
@@ -24,6 +25,7 @@ const LEFT: u8 = 2;
 const HEAD: usize = 5;
 /// How many messages can wait until they are looked at.
 const WAITING: usize = 256;
+const TICK: Duration = Duration::from_millis(250);
 /// How long the last messages may take.
 const GOODBYE: Duration = Duration::from_secs(2);
 /// So often the owner may refuse before a guest gives up. A connection can also just break.
@@ -34,6 +36,8 @@ pub enum Event {
     /// Not connected, and why. It tries again by itself.
     Offline(String),
     Message(ToGuest),
+    /// Somebody has come or gone. Only for [`host_alone`].
+    People(Vec<Person>),
     /// The link is another one now.
     Invite(Invite),
     /// It is over.
@@ -111,6 +115,28 @@ enum Guest {
     In(Box<Channel>),
 }
 
+/// What makes a room the same one when it is opened again. Whoever has it owns the room.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Identity {
+    token: [u8; 32],
+    secret: [u8; 32],
+    keys: Keys,
+}
+
+impl Identity {
+    pub fn new() -> Result<Self, String> {
+        let (mut token, mut secret) = ([0; 32], [0; 32]);
+        getrandom::fill(&mut token).map_err(|e| e.to_string())?;
+        getrandom::fill(&mut secret).map_err(|e| e.to_string())?;
+        let keys = Keys::new()?;
+        Ok(Self {
+            token,
+            secret,
+            keys,
+        })
+    }
+}
+
 struct Host<F> {
     files: Files,
     keys: Keys,
@@ -127,10 +153,34 @@ pub fn host(
     server: &str,
     on_event: impl Fn(Event) + Clone + Send + 'static,
 ) -> Result<(Connection, Invite), String> {
-    let keys = Keys::new()?;
-    let (mut token, mut secret) = ([0; 32], [0; 32]);
-    getrandom::fill(&mut token).map_err(|e| e.to_string())?;
-    getrandom::fill(&mut secret).map_err(|e| e.to_string())?;
+    open(root, rights, server, Identity::new()?, false, on_event)
+}
+
+/// Runs a room without a window of the owner. It saves by itself, and guests wait for it to come back
+/// when it ends.
+pub fn host_alone(
+    root: PathBuf,
+    rights: Rights,
+    server: &str,
+    identity: Identity,
+    on_event: impl Fn(Event) + Clone + Send + 'static,
+) -> Result<(Connection, Invite), String> {
+    open(root, rights, server, identity, true, on_event)
+}
+
+fn open(
+    root: PathBuf,
+    rights: Rights,
+    server: &str,
+    identity: Identity,
+    alone: bool,
+    on_event: impl Fn(Event) + Clone + Send + 'static,
+) -> Result<(Connection, Invite), String> {
+    let Identity {
+        token,
+        secret,
+        keys,
+    } = identity;
     let invite = Invite {
         server: invite::server(server)?,
         room: invite::room_of(&token),
@@ -144,7 +194,7 @@ pub fn host(
         let token = URL_SAFE_NO_PAD.encode(token);
         let link = tokio::spawn(net::keep(invite.socket(true), Some(token), sender));
         let mut host = Host {
-            files: Files::new(root, rights),
+            files: Files::new(root, rights, alone),
             keys,
             invite,
             guests: HashMap::new(),
@@ -152,12 +202,38 @@ pub fn host(
             on_event: tell,
         };
         let reason = host.run(orders, net).await;
-        host.end(&reason);
+        host.files.finish();
+        host.flush();
+        if !alone {
+            host.end(&reason);
+        }
+        host.net = None;
         timeout(GOODBYE, link).await.ok();
         let left = host.files.left();
         Closed { reason, left }
     };
     Ok((start(on_event, run)?, first))
+}
+
+/// Waits until the user or the system wants this program to end.
+pub fn wait_for_end() -> Result<(), String> {
+    let runtime = Builder::new_current_thread().enable_all().build();
+    let waited = runtime.map_err(|e| e.to_string())?.block_on(async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut term = signal(SignalKind::terminate())?;
+            let mut hang_up = signal(SignalKind::hangup())?;
+            tokio::select! {
+                pressed = tokio::signal::ctrl_c() => pressed,
+                _ = term.recv() => Ok(()),
+                _ = hang_up.recv() => Ok(()),
+            }
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await
+    });
+    waited.map_err(|e| e.to_string())
 }
 
 impl<F: Fn(Event)> Host<F> {
@@ -170,6 +246,8 @@ impl<F: Fn(Event)> Host<F> {
         let (found, mut results) = unbounded_channel();
         let (listed, mut listings) = unbounded_channel();
         let mut listing = false;
+        let mut tick = interval(TICK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             let from = tokio::select! {
                 order = orders.recv() => match order {
@@ -181,6 +259,10 @@ impl<F: Fn(Event)> Host<F> {
                     Some(Order::Close) | None => return String::new(),
                 },
                 Some(net) = net.recv() => self.on_net(net),
+                _ = tick.tick() => {
+                    self.files.look_after();
+                    None
+                }
                 Some(new) = listings.recv() => {
                     listing = false;
                     self.files.listed(new);
@@ -286,6 +368,9 @@ impl<F: Fn(Event)> Host<F> {
     }
 
     fn flush(&mut self) {
+        if let Some(people) = self.files.people_changed() {
+            (self.on_event)(Event::People(people));
+        }
         for (who, message) in std::mem::take(&mut self.files.out) {
             if who == OWNER {
                 (self.on_event)(Event::Message(message));
@@ -501,7 +586,10 @@ mod tests {
         let server = start_server();
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), "one\n").unwrap();
-        let rights = Rights { write: true };
+        let rights = Rights {
+            write: true,
+            agents: crate::Access::Write,
+        };
         let (sender, owner_events) = mpsc::channel();
         let tell = move |event| drop(sender.send(event));
         let (owner, invite) = host(dir.path().into(), rights, &server, tell).unwrap();

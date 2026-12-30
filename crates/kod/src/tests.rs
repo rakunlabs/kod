@@ -4954,3 +4954,170 @@ fn a_break_in_the_connection_loses_nothing() {
     command(&mut room.guest, 'z');
     room.wait_text("one\nztwo\n");
 }
+
+/// Asks the agent of a guest to do something while both windows run.
+fn ask_guest(room: &mut Meeting, tool: &str, arguments: serde_json::Value) -> kod_mcp::Answer {
+    let (reply, answer) = kod_mcp::Reply::new();
+    let (sender, _) = room.guest.state.outside();
+    let call = kod_mcp::Call {
+        agent: "Bot".into(),
+        tool: tool.into(),
+        arguments,
+        reply,
+    };
+    sender.send(crate::app::Message::Agent(call)).unwrap();
+    let found = std::cell::RefCell::new(None);
+    room.wait(tool, |_, _| {
+        if let Ok(answer) = answer.try_recv() {
+            *found.borrow_mut() = Some(answer);
+        }
+        found.borrow().is_some()
+    });
+    found.into_inner().unwrap()
+}
+
+#[test]
+fn an_agent_of_a_guest_works_in_the_room() {
+    use serde_json::json;
+    let mut room = meet("one\ntwo\n", true);
+    let list = ask_guest(&mut room, "open_files", json!({})).unwrap();
+    assert!(list.contains("of Ada, on another computer"), "{list}");
+    let read = ask_guest(&mut room, "read_file", json!({ "path": "a.txt" })).unwrap();
+    assert!(read.ends_with("1\tone\n2\ttwo\n3\t\n"), "{read}");
+    assert!(room.guest.state.docs.is_empty(), "reading opens no tab");
+    for path in [".env", "../x", "/etc/passwd", "nothing.txt"] {
+        assert!(ask_guest(&mut room, "read_file", json!({ "path": path })).is_err());
+    }
+    let search = json!({ "query": "two" });
+    let found = ask_guest(&mut room, "search_folder", search).unwrap();
+    assert_eq!(found, "a.txt:2\ttwo\nb.txt:1\tother two\n");
+
+    let edits = json!([{ "old_text": "two", "new_text": "2" }]);
+    let edit = json!({ "path": "a.txt", "edits": edits, "as": "tests" });
+    ask_guest(&mut room, "edit_file", edit).unwrap();
+    room.wait_text("one\n2\n");
+    let bot = (1, Some("Bot / tests".to_owned()));
+    room.wait("the agent", |owner, _| {
+        owner.docs[0]
+            .seen
+            .iter()
+            .any(|seen| seen.who == bot && seen.focus == 5)
+    });
+    // The owner's undo leaves it alone, and the agent takes it back itself.
+    command(&mut room.owner, 'z');
+    let undo = json!({ "path": "a.txt", "as": "tests" });
+    ask_guest(&mut room, "undo_edit", undo).unwrap();
+    room.wait_text("one\ntwo\n");
+
+    let new = json!({ "path": "new/c.txt", "text": "hi" });
+    ask_guest(&mut room, "create_file", new.clone()).unwrap();
+    assert!(ask_guest(&mut room, "create_file", new).is_err());
+    let save = json!({ "paths": ["new/c.txt"] });
+    let saved = ask_guest(&mut room, "save_files", save).unwrap();
+    assert!(saved.contains("Saved"), "{saved}");
+    let path = room.dir.path().join("new/c.txt");
+    assert_eq!(fs::read_to_string(path).unwrap(), "hi");
+}
+
+#[test]
+fn the_owner_changes_what_guests_may_do() {
+    use kod_room::{Access, Rights};
+    use serde_json::json;
+    let mut room = meet("one\n", true);
+    room.open("a.txt");
+    let edit = |old: &str, new: &str| {
+        let edits = json!([{ "old_text": old, "new_text": new }]);
+        json!({ "path": "a.txt", "edits": edits })
+    };
+    let set = |room: &mut Meeting, write, agents| {
+        let rights = Rights { write, agents };
+        room.owner.update(|app, _| app.set_rights(rights));
+        room.wait("the rights", |_, guest| {
+            guest.online.room.as_ref().unwrap().rights == rights
+        });
+    };
+    set(&mut room, true, Access::Read);
+    assert!(ask_guest(&mut room, "edit_file", edit("one", "1")).is_err());
+    ask_guest(&mut room, "read_file", json!({ "path": "a.txt" })).unwrap();
+    type_text(&mut room.guest, "x");
+    room.wait_text("xone\n");
+    set(&mut room, true, Access::Off);
+    assert!(ask_guest(&mut room, "read_file", json!({ "path": "a.txt" })).is_err());
+
+    // What is typed before the guest knows does not stay there.
+    let rights = Rights {
+        write: false,
+        agents: Access::Write,
+    };
+    room.owner.update(|app, _| app.set_rights(rights));
+    std::thread::sleep(Duration::from_millis(100));
+    room.guest
+        .update(|app, tx| app.edit_active(tx, |edit| edit.insert("y")));
+    room.wait("the text", |_, guest| {
+        !guest.online.room.as_ref().unwrap().writes && guest.docs[0].edit.text == "xone\n"
+    });
+    assert!(ask_guest(&mut room, "edit_file", edit("one", "1")).is_err());
+    set(&mut room, true, Access::Write);
+    ask_guest(&mut room, "edit_file", edit("one", "1")).unwrap();
+    room.wait_text("x1\n");
+}
+
+#[test]
+fn a_room_without_a_window_can_start_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "one\ntwo\nthree\n").unwrap();
+    let server = RoomServer::start("127.0.0.1:0".parse().unwrap());
+    let at = format!("http://{}", server.at);
+    let identity = kod_room::Identity::new().unwrap();
+    let start = || {
+        let rights = kod_room::Rights {
+            write: true,
+            agents: kod_room::Access::Write,
+        };
+        let own = identity.clone();
+        kod_room::host_alone(dir.path().into(), rights, &at, own, |_| {}).unwrap()
+    };
+    let (room, invite) = start();
+    let mut guest = open(&[]);
+    guest.state.config.settings.online = true;
+    guest.update(|app, _| app.ask_join(&invite.to_string()));
+    click(&mut guest, "prompt-accept");
+    wait(&mut guest, "the room", |app| !app.paths.is_empty());
+    guest.update(|app, tx| app.open_entry("a.txt", None, tx));
+    wait(&mut guest, "the file", |app| app.active.is_some());
+    type_text(&mut guest, "x");
+    // It saves by itself.
+    let saved = |text: &str| fs::read_to_string(&path).unwrap() == text;
+    wait(&mut guest, "the save", |app| {
+        saved("xone\ntwo\nthree\n") && !app.docs[0].dirty
+    });
+
+    drop(room);
+    let online = |app: &App| app.online.room.as_ref().unwrap().online;
+    wait(&mut guest, "the break", |app| !online(app));
+    type_text(&mut guest, "y");
+    press(&mut guest, Key::Down, Mods::NONE);
+    press(&mut guest, Key::Down, Mods::NONE);
+    press(&mut guest, Key::End, Mods::NONE);
+    type_text(&mut guest, "!");
+    // Somebody pulls in the meantime.
+    fs::write(&path, "xone\n2\nthree\nfour\n").unwrap();
+    let (room, again) = start();
+    assert_eq!(again, invite);
+    wait(&mut guest, "the merged text", |app| {
+        app.docs[0].edit.text == "xyone\n2\nthree!\nfour\n" && saved("xyone\n2\nthree!\nfour\n")
+    });
+    // What was typed last is not lost either.
+    type_text(&mut guest, "z");
+    for _ in 0..20 {
+        guest.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(room);
+    assert_eq!(guest.state.docs[0].edit.text, "xyone\n2\nthree!z\nfour\n");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "xyone\n2\nthree!z\nfour\n"
+    );
+}

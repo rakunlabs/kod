@@ -17,6 +17,7 @@ mod git;
 mod graph;
 mod guides;
 mod history;
+mod host;
 mod keys;
 mod lines;
 mod lint;
@@ -63,6 +64,7 @@ A code editor
 
 Usage: kod [--foreground] [PATH]...
        kod join INVITATION
+       kod host [OPTIONS] [FOLDER]
        kod mcp [FOLDER]
 
 PATH is a folder or a file to open. A file that doesn't exist is created when you save it.
@@ -71,6 +73,8 @@ kod leaves the terminal free. With --foreground, the command ends when you close
 
 kod join opens a window that goes into a room of somebody else. INVITATION is the link to it. Put it in
 quotes, as it has a # in it.
+
+kod host keeps a room for FOLDER, or the current folder, open without a window. See kod host --help.
 
 kod mcp is for AI agents. It connects them to the window that has FOLDER open, or the current folder.
 
@@ -85,6 +89,12 @@ fn main() {
         Some("-h" | "--help") => println!("{HELP}"),
         Some("-V" | "--version") => println!("kod {}", env!("CARGO_PKG_VERSION")),
         Some("mcp") => serve_agent(),
+        Some("host") => {
+            if let Err(e) = host::run(env::args().skip(2), config_dir()) {
+                eprintln!("kod: {e}");
+                std::process::exit(1);
+            }
+        }
         _ => {
             let foreground = first.as_deref() == Some(background::FOREGROUND);
             if !foreground && background::detach() {

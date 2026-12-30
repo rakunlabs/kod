@@ -1,8 +1,8 @@
 //! Encrypts what the owner and a guest send each other, with the Noise protocol. Each connection
 //! has keys of its own, so what was recorded before can't be read or sent again.
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use snow::{Builder, HandshakeState, TransportState};
 
 use crate::invite::Invite;
@@ -10,12 +10,13 @@ use crate::invite::Invite;
 /// The guest knows the key of the owner, and both know the secret of the link.
 const PATTERN: &str = "Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s";
 /// The version of the messages. Both sides have to have the same.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const MAX_FRAME: usize = 65_535;
 const TAG: usize = 16;
 /// The largest message in all of its parts.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Keys {
     pub private: Vec<u8>,
     pub public: [u8; 32],

@@ -20,7 +20,8 @@ agents can work in the same files, so read a part again if an edit does not fit.
 may watch you work or ask what something does: then use highlight, select_text and find_in_file to \
 show the places that you talk about, and zoom, show_files and run_command to arrange the window. If \
 you start other agents, tell each to pass a name of its own in \"as\", so that the user can tell \
-them apart. Paths are relative \
+them apart. If open_files says that this is a room, the files are on the computer of somebody else: \
+only these tools reach them, and what you write is seen by all in the room. Paths are relative \
 to the folder that is open in kod. Lines are counted from 1.";
 
 /// Answers an agent until `input` ends. `dir` is where windows leave their addresses, and `folder`
@@ -125,7 +126,7 @@ mod tests {
                 .send(Ok(format!("{}: {}", call.agent, call.tool)));
         });
         let door = door.unwrap();
-        door.announce(Some(Path::new("/a"))).unwrap();
+        door.announce(Some(Path::new("/a")), false).unwrap();
         let input = [
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"bot"}}}"#,
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,

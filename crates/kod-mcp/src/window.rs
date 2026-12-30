@@ -67,6 +67,9 @@ struct Address {
     token: String,
     /// The open folder.
     root: Option<String>,
+    /// It shows files of somebody else, which are not on this computer.
+    #[serde(default)]
+    room: bool,
 }
 
 /// Takes calls until it is dropped.
@@ -111,11 +114,13 @@ impl Door {
     }
 
     /// Tells agents where the window is, and which folder it has open.
-    pub fn announce(&self, root: Option<&Path>) -> io::Result<()> {
+    /// `room` is for a window that shows the files of somebody else.
+    pub fn announce(&self, root: Option<&Path>, room: bool) -> io::Result<()> {
         let address = Address {
             port: self.port,
             token: self.token.clone(),
             root: root.map(|root| root.to_string_lossy().into_owned()),
+            room,
         };
         create_private(&self.dir)?;
         let bytes = serde_json::to_vec(&address)?;
@@ -184,7 +189,8 @@ fn contains(root: &Path, folder: &Path) -> bool {
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Connects to the window that has `folder` open, or a folder that it is in.
+/// Connects to the window that has `folder` open, or a folder that it is in. Without one, it is the
+/// window that is in a room of somebody else, as those files are in no folder here.
 fn connect(dir: &Path, folder: &Path) -> Result<(TcpStream, String), String> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -196,13 +202,13 @@ fn connect(dir: &Path, folder: &Path) -> Result<(TcpStream, String), String> {
         let Ok(address) = serde_json::from_slice::<Address>(&bytes) else {
             continue;
         };
-        let Some(root) = address.root.as_deref().map(Path::new) else {
-            continue;
+        let time = entry.metadata().and_then(|meta| meta.modified()).ok();
+        let order = match address.root.as_deref().map(Path::new) {
+            Some(root) if contains(root, folder) => (true, key(root).len(), time),
+            _ if address.room => (false, 0, time),
+            _ => continue,
         };
-        if contains(root, folder) {
-            let time = entry.metadata().and_then(|meta| meta.modified()).ok();
-            found.push(((key(root).len(), time), path, address));
-        }
+        found.push((order, path, address));
     }
     // The innermost folder, and the window that came last.
     found.sort_by_key(|(order, ..)| std::cmp::Reverse(*order));
@@ -263,13 +269,17 @@ mod tests {
         let ask = |folder: &str, tool| call(dir.path(), Path::new(folder), "me", tool, &json!(1));
         assert!(ask("/a", "t").is_err());
         let (outer, inner) = (door(dir.path(), "outer"), door(dir.path(), "inner"));
-        outer.announce(Some(Path::new("/a"))).unwrap();
-        inner.announce(Some(Path::new("/a/b"))).unwrap();
+        outer.announce(Some(Path::new("/a")), false).unwrap();
+        inner.announce(Some(Path::new("/a/b")), false).unwrap();
         assert_eq!(ask("/a", "t").unwrap(), "outer me t 1");
         assert_eq!(ask("/a/bc", "t").unwrap(), "outer me t 1");
         assert_eq!(ask("/a/b/c", "t").unwrap(), "inner me t 1");
         assert!(ask("/ab", "t").is_err());
         assert!(ask("/a", "drop").unwrap_err().contains("gave up"));
+        let room = door(dir.path(), "room");
+        room.announce(None, true).unwrap();
+        assert_eq!(ask("/x", "t").unwrap(), "room me t 1");
+        assert_eq!(ask("/a/b", "t").unwrap(), "inner me t 1");
         drop(inner);
         assert_eq!(ask("/a/b/c", "t").unwrap(), "outer me t 1");
     }

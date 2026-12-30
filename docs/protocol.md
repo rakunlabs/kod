@@ -22,6 +22,56 @@ A relay works in one of three ways:
 
 The link is always needed, as it has the key of the room after its `#`. Nobody may send that part to a server. So neither the relay nor the accounts can read what is in a room. They can say who somebody is, and kod has to believe them.
 
+## How the relay and the accounts work together
+
+They never talk to each other. kod gets a ticket from the accounts and shows it to the relay, which checks the signature with a public key that it was started with. It is like a cinema: the ticket office sells the ticket, and the person at the door only looks at it.
+
+```mermaid
+sequenceDiagram
+    participant O as kod of the owner
+    participant A as Accounts (kod.cafe)
+    participant R as Relay (kod-server)
+    participant G as kod of a guest
+
+    O->>R: What do you need? (/.well-known/kod.json)
+    R-->>O: Tickets of https://kod.cafe
+    O->>A: Sign in, in the browser
+    O->>A: Make a room, let Bob in
+    O->>A: A ticket for the owner, please
+    A-->>O: Ticket, holds for a minute
+    O->>R: Open the room, with the ticket
+    Note over R: Checks the signature
+    O-->>G: Link, for example in a chat
+    G->>R: What do you need?
+    R-->>G: Tickets of https://kod.cafe
+    G->>A: Sign in, then a ticket for this room
+    Note over A: May Bob enter?
+    A-->>G: Ticket
+    G->>R: Join the room, with the ticket
+    R->>O: Bob has come, and his account
+    O<<->>G: Encrypted messages, through the relay
+```
+
+What each of them has to be told:
+
+| | Setting | Why |
+|---|---|---|
+| Accounts | `ticket_key`, the private key | Signs tickets. Nobody else may have it, also not the relay |
+| | `relays`, the addresses of the relays | For which it signs tickets. Without it, the relay has the address of the accounts |
+| Relay | `--key`, the public key | Checks tickets. It is no secret |
+| | `--accounts`, the address of the accounts | Whose tickets it takes, and where kod signs in |
+| | `--address`, its own address | So that a ticket for another relay doesn't work here. Without it, it is the one of the accounts |
+
+They can run on one computer and share an address, or be apart. The README of [kod-cafe](https://github.com/rakunlabs/kod-cafe) shows how to set them up behind one web server.
+
+When something is missing or changes:
+
+- **The accounts are down.** Whoever is connected stays, and nothing changes in the room. Nobody can sign in or connect again until they are back.
+- **The relay is down.** All connections break. kod tries again by itself, and gets a new ticket for that. Nothing is lost, as the files are with the owner.
+- **Somebody is blocked.** They get no new ticket. The accounts can't end a connection, so the owner's kod removes them from the room as well.
+- **The key changes.** Start the relay with both public keys, change `ticket_key`, and start the relay without the old key a few minutes later.
+- **The clocks differ.** More than half a minute is too much, as tickets hold only for a short time.
+
 ## Finding out what a relay needs
 
 `GET /.well-known/kod.json` at the address of the relay, which is the part of a link before `/r/`:

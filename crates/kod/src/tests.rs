@@ -5144,7 +5144,7 @@ impl RoomServer {
             socket.listen(16).unwrap()
         });
         let at = listener.local_addr().unwrap();
-        runtime.spawn(kod_server::serve(listener, kod_server::Limits::default()));
+        runtime.spawn(kod_server::serve(listener, kod_server::Config::default()));
         Self {
             at,
             _runtime: runtime,

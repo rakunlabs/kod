@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use kod_server::{Limits, serve};
+use kod_server::{Accounts, Config, Entry, serve};
 use tokio::net::TcpListener;
 
 const HELP: &str = "\
@@ -14,16 +14,23 @@ Options:
       --listen ADDRESS     Where to listen [default: 127.0.0.1:4455]
       --max-rooms NUMBER   How many rooms can be open [default: 1000]
       --max-guests NUMBER  How many guests a room can have [default: 32]
+      --password-file FILE Only who has the password in this file can open rooms. Guests don't need it
+      --accounts ADDRESS   Only take people with tickets of these accounts, such as https://kod.cafe
+      --key KEY            A public key of the accounts. Can be there more than once
+      --address ADDRESS    The address of this server, for which the tickets are. Without it, it is the
+                           one of the accounts
   -h, --help               Show this help
   -V, --version            Show the version";
 
 enum Wanted {
     Text(String),
-    Serve(String, Limits),
+    Serve(String, Config),
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Wanted, String> {
-    let (mut listen, mut limits) = ("127.0.0.1:4455".to_owned(), Limits::default());
+    let (mut listen, mut config) = ("127.0.0.1:4455".to_owned(), Config::default());
+    let (mut password, mut accounts, mut address) = (None, None, None);
+    let mut keys = Vec::new();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         let number = |value: String| {
@@ -37,18 +44,40 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Wanted, String> {
                 return Ok(Wanted::Text(format!("kod-server {version}")));
             }
             "--listen" => listen = value()?,
-            "--max-rooms" => limits.rooms = number(value()?)?,
-            "--max-guests" => limits.guests = number(value()?)?,
+            "--max-rooms" => config.limits.rooms = number(value()?)?,
+            "--max-guests" => config.limits.guests = number(value()?)?,
+            "--password-file" => password = Some(value()?),
+            "--accounts" => accounts = Some(value()?),
+            "--key" => keys.push(value()?),
+            "--address" => address = Some(value()?),
             _ => return Err(format!("unknown option {arg}, see --help")),
         }
     }
-    Ok(Wanted::Serve(listen, limits))
+    config.entry = match (password, accounts) {
+        (Some(_), Some(_)) => {
+            return Err("--password-file and --accounts don't go together".into());
+        }
+        (_, None) if address.is_some() || !keys.is_empty() => {
+            return Err("--key and --address need --accounts".into());
+        }
+        (Some(file), None) => {
+            let text = std::fs::read_to_string(&file);
+            let text = text.map_err(|e| format!("could not read {file}: {e}"))?;
+            Entry::password(text.trim())?
+        }
+        (None, Some(accounts)) => {
+            let own = address.as_deref().unwrap_or(&accounts);
+            Entry::Tickets(Accounts::new(&accounts, own, &keys)?)
+        }
+        (None, None) => Entry::Anyone,
+    };
+    Ok(Wanted::Serve(listen, config))
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let (listen, limits) = match parse(std::env::args().skip(1)) {
-        Ok(Wanted::Serve(listen, limits)) => (listen, limits),
+    let (listen, config) = match parse(std::env::args().skip(1)) {
+        Ok(Wanted::Serve(listen, config)) => (listen, config),
         Ok(Wanted::Text(text)) => {
             println!("{text}");
             return ExitCode::SUCCESS;
@@ -66,7 +95,7 @@ async fn main() -> ExitCode {
         }
     };
     println!("kod-server listens on {listen}");
-    serve(listener, limits).await;
+    serve(listener, config).await;
     ExitCode::SUCCESS
 }
 
@@ -77,13 +106,20 @@ mod tests {
     #[test]
     fn reads_the_options() {
         let of = |args: &[&str]| parse(args.iter().map(|arg| (*arg).to_owned()));
-        let Ok(Wanted::Serve(listen, limits)) = of(&["--listen", "[::]:1", "--max-rooms", "2"])
+        let Ok(Wanted::Serve(listen, config)) = of(&["--listen", "[::]:1", "--max-rooms", "2"])
         else {
             panic!("not understood");
         };
-        assert_eq!((listen.as_str(), limits.rooms), ("[::]:1", 2));
+        assert_eq!((listen.as_str(), config.limits.rooms), ("[::]:1", 2));
         assert!(matches!(of(&["-V"]), Ok(Wanted::Text(_))));
-        for bad in [&["--listen"][..], &["--max-guests", "x"], &["x"]] {
+        for bad in [
+            &["--listen"][..],
+            &["--max-guests", "x"],
+            &["x"],
+            &["--key", "x"],
+            &["--accounts", "https://a"],
+            &["--password-file", "/no/such"],
+        ] {
             assert!(of(bad).is_err(), "{bad:?}");
         }
     }

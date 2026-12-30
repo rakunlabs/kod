@@ -27,6 +27,7 @@ rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "e1186ab4c1
 
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.23"
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 emojis = "0.9"
 filedescriptor = "0.8"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

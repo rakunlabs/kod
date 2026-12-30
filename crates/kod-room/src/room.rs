@@ -668,7 +668,7 @@ mod tests {
             runtime.block_on(async {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 sender.send(listener.local_addr().unwrap()).unwrap();
-                kod_server::serve(listener, kod_server::Limits::default()).await;
+                kod_server::serve(listener, kod_server::Config::default()).await;
             });
         });
         format!("http://{}", at.recv().unwrap())

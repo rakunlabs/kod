@@ -442,7 +442,14 @@ Anyone can run a server. Each release has packages of `kod-server`, and `make bu
 kod-server --listen 127.0.0.1:4455
 ```
 
-It has no accounts and keeps nothing. Put a web server that has a certificate in front of it. With [Caddy](https://caddyserver.com), this is enough:
+It keeps nothing. Whoever knows its address can open rooms of their own there, unless you say otherwise:
+
+- `--password-file FILE` asks for a password to open a room. Guests still only need the link.
+- `--accounts ADDRESS` only lets people in who have an account somewhere, such as at `https://kod.cafe`. [`docs/protocol.md`](docs/protocol.md) says what such a server has to do.
+
+kod can't use these two yet, but will soon.
+
+Put a web server that has a certificate in front of it. With [Caddy](https://caddyserver.com), this is enough:
 
 ```
 code.example.com {

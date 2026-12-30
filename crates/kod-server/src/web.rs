@@ -6,6 +6,8 @@ use tokio::io::{self, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::sleep;
 
+use crate::entry::Entry;
+
 const MAX_HEAD: usize = 16 * 1024;
 const PAGE: &str = include_str!("room.html");
 
@@ -37,9 +39,11 @@ pub fn wants_socket(head: &str) -> bool {
     })
 }
 
-pub async fn answer(stream: &mut TcpStream, head: &str) -> io::Result<()> {
+pub async fn answer(stream: &mut TcpStream, head: &str, entry: &Entry) -> io::Result<()> {
     let path = head.split(' ').nth(1).unwrap_or_default();
+    let about = entry.about();
     let (status, kind, body) = match path {
+        "/.well-known/kod.json" => ("200 OK", "application/json", about.as_str()),
         "/health" => ("200 OK", "text/plain", "ok\n"),
         "/" => ("200 OK", "text/html", PAGE),
         _ if path.starts_with("/r/") => ("200 OK", "text/html", PAGE),
@@ -71,8 +75,13 @@ mod tests {
     async fn answers_browsers() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = listener.local_addr().unwrap();
-        tokio::spawn(crate::serve(listener, crate::Limits::default()));
-        for (path, status) in [("/r/abc", "200"), ("/health", "200"), ("/x", "404")] {
+        tokio::spawn(crate::serve(listener, crate::Config::default()));
+        for (path, status) in [
+            ("/r/abc", "200"),
+            ("/health", "200"),
+            ("/.well-known/kod.json", "200"),
+            ("/x", "404"),
+        ] {
             let mut stream = TcpStream::connect(at).await.unwrap();
             let request = format!("GET {path} HTTP/1.1\r\n");
             stream.write_all(request.as_bytes()).await.unwrap();

@@ -1,0 +1,133 @@
+# Servers and accounts
+
+This is what kod, `kod-server` and a server with accounts such as `kod.cafe` say to each other. Anyone can write another one of each. See [Working together](online.md) for what happens in a room.
+
+*`kod-server` has all of its part. kod doesn't have passwords and accounts yet.*
+
+## Who does what
+
+| Part | Knows | Does |
+|---|---|---|
+| The **relay**, `kod-server` | Which rooms are open, and who may be in them if somebody signs that | Passes encrypted messages on. Keeps nothing |
+| The **accounts**, such as `kod.cafe` | Users, rooms and who may enter them | Signs people in, and signs tickets for the relay |
+| **kod** | The files and the keys of the room | All the rest |
+
+A relay works in one of three ways:
+
+| | Opening a room | Joining one |
+|---|---|---|
+| Open | Everybody | With the link |
+| With a password | With the password | With the link |
+| With accounts | With a ticket | With the link, and with a ticket unless the room is for anyone |
+
+The link is always needed, as it has the key of the room after its `#`. Nobody may send that part to a server. So neither the relay nor the accounts can read what is in a room. They can say who somebody is, and kod has to believe them.
+
+## Finding out what a relay needs
+
+`GET /.well-known/kod.json` at the address of the relay, which is the part of a link before `/r/`:
+
+```json
+{
+  "version": 1,
+  "opening": "ticket",
+  "accounts": "https://kod.cafe"
+}
+```
+
+- `version` is that of this document. It only changes when older programs would not work any more. Ignore fields that you don't know.
+- `opening` is `anyone`, `password` or `ticket`.
+- `accounts` is only there with `ticket`. It is the address of the accounts, without a `/` at its end. It has to be `https`, or `http` on the same computer.
+
+A relay that answers with 404 is an old one, for which `opening` is `anyone`.
+
+An invitation can lead to any relay, and that to any accounts. So kod asks before it opens a page to sign in, shows the address, and never sends the tokens of one address to another.
+
+## The relay
+
+Both connections are WebSockets with binary messages.
+
+| | Address | Headers |
+|---|---|---|
+| Owner | `/r/ROOM/host?v=1` | `Authorization: Bearer TOKEN`, and `Kod-Password` or `Kod-Ticket` if needed |
+| Guest | `/r/ROOM?v=1` | `Kod-Ticket` if there is one |
+
+`TOKEN` is 32 random bytes that only the owner has. `ROOM` is the first 16 bytes of the SHA-256 of those bytes. Both are in Base64 for addresses, without `=`. So nobody else can open the room.
+
+Messages of guests are passed on as they are, up to 65535 bytes. For the owner, each message starts with a byte for its kind and the number of the guest, in four bytes with the highest first:
+
+| Kind | | Followed by |
+|---|---|---|
+| 0 | A guest has come | Nothing, or who it is: `{"id": "...", "name": "..."}` from the ticket |
+| 1 | A message from or to a guest | The message |
+| 2 | A guest has left, or is removed by the owner | Nothing |
+
+Instead of a connection, the relay can answer with:
+
+| Status | Reason |
+|---|---|
+| 401 | The password or the ticket is missing, wrong or too old |
+| 403 | The token doesn't belong to the room |
+| 404 | The room is not open |
+| 426 | `v` is another version |
+| 429 | The room is full |
+| 503 | There are too many rooms |
+
+The relay looks at a ticket only when somebody connects. Each new connection needs a ticket that still holds.
+
+## Tickets
+
+A ticket is a [JWT](https://www.rfc-editor.org/rfc/rfc7519) that is signed with Ed25519. Its header has `"alg": "EdDSA"`.
+
+| Claim | |
+|---|---|
+| `iss` | The address of the accounts |
+| `aud` | The address of the relay, such as `https://kod.cafe` |
+| `sub` | The id of the account, which never changes and is never given to somebody else |
+| `name` | The name to show |
+| `exp` | When it ends, at most 10 minutes from now. A minute is enough |
+| `room` | The room that it is for |
+| `role` | `host` or `guest` |
+| `anyone` | Only for `host`: `true` lets guests without a ticket in |
+
+The relay knows the public keys from its options, so it doesn't have to ask the accounts. It can have several, which makes it possible to change them.
+
+## Signing in
+
+kod uses [OAuth 2.1](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1) in the browser of the user, and never sees a password.
+
+1. The accounts have their endpoints at `/.well-known/oauth-authorization-server`.
+2. kod is the public client `kod`. It needs no registration and has no secret.
+3. It asks for the scope `kod` and the resource `ACCOUNTS/api/kod/v1`, with PKCE (`S256`) and a `state`.
+4. The answer goes to `http://127.0.0.1:PORT/callback`. The port is another one each time.
+5. kod gets an access token and a refresh token.
+
+## The API of the accounts
+
+All of it is below `ACCOUNTS/api/kod/v1`, takes and gives JSON, and needs `Authorization: Bearer ACCESS_TOKEN`.
+
+| Request | |
+|---|---|
+| `GET /me` | The user: `{"id", "username", "name"}` |
+| `PUT /rooms/ROOM` | Makes a room, or changes who may enter: `{"access": "chosen"}` |
+| `GET /rooms/ROOM` | `{"access", "people": [USER], "blocked": [USER]}` |
+| `DELETE /rooms/ROOM` | Forgets a room |
+| `PUT /rooms/ROOM/people/USERNAME` | Lets somebody in |
+| `DELETE /rooms/ROOM/people/USERNAME` | Takes that back |
+| `PUT /rooms/ROOM/blocked/ID` | Keeps an account out, whatever `access` says |
+| `DELETE /rooms/ROOM/blocked/ID` | Takes that back |
+| `POST /tickets` | `{"room", "role", "relay"}` gives `{"ticket"}` |
+
+`access` says who gets a ticket for a guest:
+
+| | |
+|---|---|
+| `anyone` | Every account that is not blocked. The ticket of the owner has `anyone`, so others come in without an account. Then blocking an account doesn't keep a person out |
+| `accounts` | Every account that is not blocked |
+| `chosen` | Only those in `people` |
+
+- The first account that makes a room owns it. kod does that before there is a link, so nobody else knows its name. Only the owner can see and change it, and get a ticket for `host`.
+- The accounts only sign tickets for relays that they know. Otherwise somebody could collect tickets with a relay of their own and use them elsewhere.
+- Neither the name of the project nor the link is sent.
+- Removing somebody from a room for good needs both: blocking the account, and a new secret in the link.
+
+A request that fails has a fitting status and `{"error": "a_short_name", "message": "What to show to the user"}`. 401 means that the user has to sign in again, 403 that they may not do it, and 404 that there is no such room or user.

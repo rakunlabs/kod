@@ -3,11 +3,15 @@
 //!
 //! The owner connects to `/r/ROOM/host` with a token whose hash is the name of the room, so nobody
 //! else can open it. Guests connect to `/r/ROOM`. Guests send and get messages as they are. For the
-//! owner, each has a byte for its kind and four for the guest in front of it.
+//! owner, each has a byte for its kind and four for the guest in front of it. `docs/protocol.md` says
+//! more.
 
 #![deny(unsafe_code)]
 
+mod entry;
 mod web;
+
+pub use entry::{Accounts, Entry, Person};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -60,12 +64,21 @@ impl Default for Limits {
     }
 }
 
+/// How a server is run.
+#[derive(Clone, Default)]
+pub struct Config {
+    pub limits: Limits,
+    pub entry: Entry,
+}
+
 struct Room {
     /// Tells it from one with the same name whose owner has connected again.
     number: u64,
     host: Sender<Message>,
     guests: HashMap<u32, Sender<Message>>,
     next_guest: u32,
+    /// Guests need no ticket.
+    anyone: bool,
 }
 
 #[derive(Default)]
@@ -77,18 +90,21 @@ struct Rooms {
 struct Server {
     rooms: Mutex<Rooms>,
     limits: Limits,
+    entry: Entry,
 }
 
-enum Role {
-    Host,
-    Guest,
+enum Way {
+    /// Whether guests need no ticket.
+    Host(bool),
+    Guest(Option<Person>),
 }
 
 /// Takes connections for as long as the program runs.
-pub async fn serve(listener: TcpListener, limits: Limits) {
+pub async fn serve(listener: TcpListener, Config { limits, entry }: Config) {
     let server = Arc::new(Server {
         rooms: Mutex::default(),
         limits,
+        entry,
     });
     loop {
         match listener.accept().await {
@@ -127,7 +143,7 @@ impl Server {
             return;
         };
         if !web::wants_socket(&head) {
-            timeout(PATIENCE, web::answer(&mut stream, &head))
+            timeout(PATIENCE, web::answer(&mut stream, &head, &self.entry))
                 .await
                 .ok();
             return;
@@ -152,40 +168,43 @@ impl Server {
             return;
         };
         match way {
-            Some((Role::Host, room)) => self.host(socket, room).await,
-            Some((Role::Guest, room)) => self.guest(socket, room).await,
+            Some((Way::Host(anyone), room)) => self.host(socket, room, anyone).await,
+            Some((Way::Guest(who), room)) => self.guest(socket, room, who).await,
             None => {}
         }
     }
 
-    fn check(&self, request: &Request) -> Result<(Role, String), StatusCode> {
+    fn check(&self, request: &Request) -> Result<(Way, String), StatusCode> {
         let path = request.uri().path();
         let rest = path.strip_prefix("/r/").ok_or(StatusCode::NOT_FOUND)?;
         if request.uri().query() != Some(VERSION) {
             return Err(StatusCode::UPGRADE_REQUIRED);
         }
+        let header = |name| request.headers().get(name)?.to_str().ok();
+        let ticket = header("kod-ticket");
         let rooms = self.rooms();
         if let Some(room) = rest.strip_suffix("/host") {
-            let token = request.headers().get("authorization");
-            let token = token.and_then(|token| token.to_str().ok()?.strip_prefix("Bearer "));
+            let token = header("authorization").and_then(|token| token.strip_prefix("Bearer "));
             if token.and_then(room_of).as_deref() != Some(room) {
                 return Err(StatusCode::FORBIDDEN);
             }
+            let anyone = self.entry.may_open(room, header("kod-password"), ticket);
+            let anyone = anyone.ok_or(StatusCode::UNAUTHORIZED)?;
             if rooms.open.len() >= self.limits.rooms && !rooms.open.contains_key(room) {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
-            return Ok((Role::Host, room.to_owned()));
+            return Ok((Way::Host(anyone), room.to_owned()));
         }
-        match rooms.open.get(rest) {
-            None => Err(StatusCode::NOT_FOUND),
-            Some(room) if room.guests.len() >= self.limits.guests => {
-                Err(StatusCode::TOO_MANY_REQUESTS)
-            }
-            Some(_) => Ok((Role::Guest, rest.to_owned())),
+        let room = rooms.open.get(rest).ok_or(StatusCode::NOT_FOUND)?;
+        let who = self.entry.may_join(rest, room.anyone, ticket);
+        let who = who.ok_or(StatusCode::UNAUTHORIZED)?;
+        match room.guests.len() >= self.limits.guests {
+            true => Err(StatusCode::TOO_MANY_REQUESTS),
+            false => Ok((Way::Guest(who), rest.to_owned())),
         }
     }
 
-    async fn host(&self, socket: WebSocketStream<TcpStream>, name: String) {
+    async fn host(&self, socket: WebSocketStream<TcpStream>, name: String, anyone: bool) {
         let (sender, waiting) = channel(WAITING);
         let number = {
             let mut rooms = self.rooms();
@@ -195,6 +214,7 @@ impl Server {
                 host: sender,
                 guests: HashMap::new(),
                 next_guest: 1,
+                anyone,
             };
             // This ends the connections of a room that was there. Its owner has come back.
             rooms.open.insert(name.clone(), room);
@@ -237,7 +257,7 @@ impl Server {
         }
     }
 
-    async fn guest(&self, socket: WebSocketStream<TcpStream>, name: String) {
+    async fn guest(&self, socket: WebSocketStream<TcpStream>, name: String, who: Option<Person>) {
         let (sender, waiting) = channel(WAITING);
         let (host, number, guest) = {
             let mut rooms = self.rooms();
@@ -245,7 +265,8 @@ impl Server {
             let Some(room) = rooms.open.get_mut(&name) else {
                 return;
             };
-            if room.guests.len() >= self.limits.guests {
+            let is_known = who.is_some() || room.anyone;
+            if room.guests.len() >= self.limits.guests || !is_known {
                 return;
             }
             let guest = room.next_guest;
@@ -253,7 +274,8 @@ impl Server {
             room.guests.insert(guest, sender);
             (room.host.clone(), room.number, guest)
         };
-        let joined = framed(JOINED, guest, &[]);
+        let who = who.and_then(|who| serde_json::to_vec(&who).ok());
+        let joined = framed(JOINED, guest, &who.unwrap_or_default());
         if host.send_timeout(joined, PATIENCE).await.is_ok() {
             let next = |message: Vec<u8>| {
                 Next::Send(guest, host.clone(), framed(MESSAGE, guest, &message))
@@ -340,7 +362,8 @@ mod tests {
     async fn start(limits: Limits) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, limits));
+        let entry = Entry::default();
+        tokio::spawn(serve(listener, Config { limits, entry }));
         format!("ws://{at}/r/")
     }
 
@@ -425,5 +448,58 @@ mod tests {
             .await
             .ok();
         assert_eq!(next(&mut host).await, None);
+    }
+
+    #[tokio::test]
+    async fn tells_the_owner_who_has_come() {
+        use entry::tests::{accounts, claims, sign};
+        use serde_json::json;
+
+        let (key, entry) = accounts();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("ws://{}/r/", listener.local_addr().unwrap());
+        let limits = Limits::default();
+        tokio::spawn(serve(listener, Config { limits, entry }));
+        let token = URL_SAFE_NO_PAD.encode([7; 32]);
+        let room = room_of(&token).unwrap();
+        let ticket = |role: &str| {
+            let head = json!({ "alg": "EdDSA" });
+            sign(&key, &head, &claims(&room, role))
+        };
+        let connect = |end: &str, token: Option<&str>, ticket: Option<String>| {
+            let mut request = format!("{at}{room}{end}?v=1")
+                .into_client_request()
+                .unwrap();
+            let token = token.map(|token| ("authorization", format!("Bearer {token}")));
+            for (name, value) in token
+                .into_iter()
+                .chain(ticket.map(|own| ("kod-ticket", own)))
+            {
+                request.headers_mut().insert(name, value.parse().unwrap());
+            }
+            async move {
+                match connect_async(request).await {
+                    Ok((socket, _)) => Ok(socket),
+                    Err(tokio_tungstenite::tungstenite::Error::Http(answer)) => {
+                        Err(answer.status().as_u16())
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        };
+        let own = Some(token.as_str());
+        assert_eq!(connect("/host", own, None).await.err(), Some(401));
+        let wrong = connect("/host", own, Some(ticket("guest")));
+        assert_eq!(wrong.await.err(), Some(401));
+        // A ticket doesn't replace what makes somebody the owner.
+        let wrong = connect("/host", None, Some(ticket("host")));
+        assert_eq!(wrong.await.err(), Some(403));
+        let mut host = connect("/host", own, Some(ticket("host"))).await.unwrap();
+        assert_eq!(connect("", None, None).await.err(), Some(401));
+        let _guest = connect("", None, Some(ticket("guest"))).await.unwrap();
+        let came = next(&mut host).await.unwrap();
+        assert_eq!(came[..HEAD], [JOINED, 0, 0, 0, 1]);
+        let who: Person = serde_json::from_slice(&came[HEAD..]).unwrap();
+        assert_eq!((who.id.as_str(), who.name.as_str()), ("7", "Bob"));
     }
 }

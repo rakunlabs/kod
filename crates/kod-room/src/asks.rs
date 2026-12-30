@@ -9,7 +9,7 @@ use kod_core::git::{self, Commit, Comparison, Entry, FileState, Start, Status};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::files::{Files, is_visible};
-use crate::message::{Answer, Question, StartAt, ToGuest};
+use crate::message::{Answer, Copied, Question, StartAt, ToGuest};
 
 /// Larger texts are not compared.
 const MAX_TEXT: usize = 2 * 1024 * 1024;
@@ -113,12 +113,31 @@ fn with_names(commits: &[Commit], prefix: &str) -> Vec<Commit> {
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
-    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    check_size(std::fs::metadata(path).map_err(|e| e.to_string())?.len())?;
+    std::fs::read(path).map_err(|e| e.to_string())
+}
+
+fn check_size(size: u64) -> Result<(), String> {
     if size > MAX_BYTES {
         let most = MAX_BYTES / 1024 / 1024;
         return Err(format!("it is larger than {most} MB"));
     }
-    std::fs::read(path).map_err(|e| e.to_string())
+    Ok(())
+}
+
+fn copy(path: &Path, unsaved: Option<Vec<u8>>) -> Result<Copied, String> {
+    let bytes = match unsaved {
+        Some(bytes) => check_size(bytes.len() as u64).map(|()| bytes)?,
+        None => read(path)?,
+    };
+    #[cfg(unix)]
+    let executable = std::fs::metadata(path).is_ok_and(|meta| {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o100 != 0
+    });
+    #[cfg(not(unix))]
+    let executable = false;
+    Ok(Copied { bytes, executable })
 }
 
 impl Asks {
@@ -238,12 +257,21 @@ impl Asks {
                 Err(e) => Answer::Failed(e),
             }));
         }
+        if let Question::Copy(name) = question {
+            let place = match files.copies {
+                true => files.place(&name),
+                false => Err("The owner doesn't let guests save a copy".into()),
+            };
+            let unsaved = files.unsaved(&name);
+            let work = move || Answer::Copied(place.and_then(|full| copy(&full, unsaved)));
+            return Ok(Box::new(work));
+        }
         if !self.git {
             return Err("git is off in this room".into());
         }
         let root = self.root.clone();
         Ok(match question {
-            Question::Bytes(_) => return Err("not reached".into()),
+            Question::Bytes(_) | Question::Copy(_) => return Err("not reached".into()),
             Question::Base(name) => {
                 let full = files.place(&name)?;
                 Box::new(move || {

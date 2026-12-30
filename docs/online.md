@@ -29,7 +29,7 @@ The owner chooses:
 
 - Files that git ignores, and those such as `.env`, are not in the room unless the owner adds them.
 - Being able to write is not harmless: a language server of the owner can run a build script that a guest has changed. The owner has to be told that.
-- Turning off copies only hides the command. Who can read a file can also copy it.
+- A guest can save a copy of the files, see `copies.rs`. *Done.* Turning it off only stops that command. Who can read a file can also copy it.
 - All work on the same branch. Changing it needs the permission of the owner. Other branches get rooms of their own, each with a git worktree.
 - Commits name the others with `Co-authored-by`, if they have given an email address for it. The room tells the owner who has written something in a file when it is saved, and `helpers.rs` remembers that until the file is committed. *Done.*
 - If the owner's connection breaks, guests go on in the files that they have open. The changes are merged when it is back.

@@ -394,6 +394,8 @@ The files stay on the computer of the owner, and so do git, language servers and
 - Guests see images and PDFs up to 10 MB, also in Markdown previews.
 - Guests see the branch, what has changed, and the past of each file, if the owner trusts the folder. This also shows what was in the files before, such as a password that somebody has deleted from one. Only the owner can commit, stage, switch branches and so on. The graph, the author of a line and links to the web are not there for guests.
 
+`Save a Copy` in the panel puts all files of the room, as they are now, into a new folder on the computer of a guest. It has no git history, and is not connected to the room any more. Files over 10 MB and the hidden ones are left out. The owner can turn this off in the panel, or for new rooms with `room_copies = false`. That only stops this button: whoever can read a file can also copy it.
+
 Commits of the owner name the guests who have changed the files in them, with `Co-authored-by`. This needs their email address, which each guest puts under `Email for commits` in the settings (`commit_email`). Use the one of your GitHub account so that the commit shows up there too. Anybody who can see the commit can see the address, so GitHub also has a `noreply` one for this. The git panel shows who will be named, and you can turn it off for a commit. What agents of a guest write counts for that guest.
 
 The panel is also where the owner decides, while the room is open, whether guests can write and what their agents may do.
@@ -418,7 +420,7 @@ They only run if the owner trusts the folder, as they can run code from it, also
 kod host ~/projects/shop
 ```
 
-It prints the link, which stays the same the next time. Changes are saved a second after somebody has typed, and what other programs change on the disk, such as `git pull`, is merged with what people are writing. When it stops, guests can go on in the files that they have open, and their changes are merged when it is back. `--read-only`, `--agents`, `--server`, `--trust` and `--new-link` are its options. Language servers and git only run if you have trusted the folder in a window, or with `--trust`.
+It prints the link, which stays the same the next time. Changes are saved a second after somebody has typed, and what other programs change on the disk, such as `git pull`, is merged with what people are writing. When it stops, guests can go on in the files that they have open, and their changes are merged when it is back. `--read-only`, `--agents`, `--no-copies`, `--server`, `--trust` and `--new-link` are its options. Language servers and git only run if you have trusted the folder in a window, or with `--trust`.
 
 Anybody who has the link can come in as long as it runs. There is no list of people who may join yet, and no way to remove a single one: `--new-link` keeps everybody out who only has the old link. On Windows, run it in WSL, as kod for Windows doesn't write to the terminal.
 

@@ -8,6 +8,7 @@ mod background;
 mod colors;
 mod columns;
 mod conflicts;
+mod copies;
 mod crumbs;
 mod debug;
 mod files;

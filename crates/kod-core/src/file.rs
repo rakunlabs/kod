@@ -181,7 +181,8 @@ fn decode(mut text: String) -> (String, Format) {
     (text, Format { crlf, bom })
 }
 
-pub(crate) fn encode(text: &str, format: Format) -> String {
+/// The text as it is in the file.
+pub fn encode(text: &str, format: Format) -> String {
     let body = if format.crlf {
         text.replace("\r\n", "\n").replace('\n', "\r\n")
     } else {

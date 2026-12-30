@@ -27,6 +27,7 @@ use rune_kit::{
 };
 
 use crate::app::{App, Doc, DocId, Message, Place, Prompt};
+use crate::copies::Copying;
 use crate::guides::{PAD_X, PAD_Y};
 use crate::picker::{PickerKind, Source};
 use crate::shared::Shared;
@@ -108,6 +109,9 @@ pub struct Room {
     git: bool,
     /// The address for commits that the owner was told.
     email: String,
+    /// Whether guests may save a copy.
+    pub copies: bool,
+    pub copying: Option<Copying>,
 }
 
 struct Opening {
@@ -232,6 +236,20 @@ impl Room {
         self.reads.clear();
         self.asked.clear();
         self.search = None;
+        self.copying = None;
+    }
+
+    pub fn files(&self) -> &HashSet<String> {
+        &self.files
+    }
+
+    /// Whether there are more files than the room lists.
+    pub fn has_more_files(&self) -> bool {
+        self.listing.truncated
+    }
+
+    pub fn can_copy(&self) -> bool {
+        !self.owns && self.is_ready() && self.copies && self.copying.is_none()
     }
 
     /// Whether there is a connection to the server, and for a guest, to the owner.
@@ -303,6 +321,7 @@ impl App {
             Command::ToggleRoom => self.shows_people(),
             Command::CreateRoom => room.is_none() && self.local_root().is_some(),
             Command::JoinRoom => room.is_none(),
+            Command::SaveCopy => room.is_some_and(Room::can_copy),
             _ => room.is_some(),
         }
     }
@@ -313,6 +332,13 @@ impl App {
                 Command::ToggleRoom => "Turn on Online in the settings first".into(),
                 Command::CreateRoom if self.root.is_none() => "Open a folder first".into(),
                 Command::CreateRoom | Command::JoinRoom => "This window is in a room".into(),
+                Command::SaveCopy => match &self.online.room {
+                    None => "This window is not in a room".into(),
+                    Some(room) if room.owns => "You have the files of this room already".into(),
+                    Some(room) if room.copying.is_some() => "A copy is being saved already".into(),
+                    Some(room) if !room.is_ready() => "There is no connection to the room".into(),
+                    Some(_) => "The owner doesn't let guests save a copy".into(),
+                },
                 _ => "This window is not in a room".into(),
             });
             return;
@@ -329,6 +355,14 @@ impl App {
                     self.notice =
                         Some("The invitation is copied. Whoever has it can come in".into());
                 }
+            }
+            Command::SaveCopy => {
+                let options = self.dialog("Save a Copy In");
+                tx.open_folder(options, |app: &mut App, answer, _| match answer {
+                    Ok(Some(parent)) => app.save_copy(parent),
+                    Ok(None) => {}
+                    Err(e) => app.notice = Some(format!("Could not show the file dialog: {e}")),
+                });
             }
             Command::LeaveRoom => {
                 if let Some(room) = &self.online.room {
@@ -404,6 +438,7 @@ impl App {
             Ok((connection, invite)) => {
                 connection.send(self.hello());
                 self.enter(connection, invite, true, rights);
+                self.set_copies(self.config.settings.room_copies);
             }
             Err(e) => self.notice = Some(format!("Could not create a room: {e}")),
         }
@@ -454,6 +489,8 @@ impl App {
             programs: false,
             git: false,
             email: String::new(),
+            copies: false,
+            copying: None,
         });
     }
 
@@ -532,6 +569,7 @@ impl App {
                 self.open_again();
             }
             ToGuest::Rights(rights) => (room.writes, room.rights) = (rights.write, rights),
+            ToGuest::Copies(on) => room.copies = on,
             ToGuest::Refused { file } => {
                 if let Some(id) = doc_of(room, file) {
                     self.notice = Some("The owner lets guests only read now".into());
@@ -993,6 +1031,13 @@ impl App {
         if let Some(room) = self.online.room.as_mut().filter(|room| room.owns) {
             room.rights = rights;
             room.connection.send(ToHost::Rights(rights));
+        }
+    }
+
+    pub fn set_copies(&mut self, on: bool) {
+        if let Some(room) = self.online.room.as_mut().filter(|room| room.owns) {
+            room.copies = on;
+            room.connection.send(ToHost::Copies(on));
         }
     }
 
@@ -1853,8 +1898,15 @@ pub fn panel(app: &App, k: &Kit) -> El {
             })
             .build(k)
             .key("room-agents");
+        let copies = room.copies;
+        let copy = Checkbox::new(copies)
+            .label("Guests can save a copy")
+            .on_toggle(move |app: &mut App| app.set_copies(!copies))
+            .build(k)
+            .key("room-copies");
         foot = foot
             .child(guests)
+            .child(copy)
             .child(small("Agents of guests".into()))
             .child(agents);
     }
@@ -1863,8 +1915,13 @@ pub fn panel(app: &App, k: &Kit) -> El {
     } else {
         "Leave Room"
     };
+    if let Some(copying) = &room.copying {
+        let note = format!("Saving a copy: {} of {}", copying.came, copying.total);
+        foot = foot.child(small(note).key("room-copying"));
+    }
     foot = foot
         .child(button(Command::CopyInvitation, "Copy Invitation"))
+        .children((!room.owns && room.copies).then(|| button(Command::SaveCopy, "Save a Copy")))
         .child(button(Command::LeaveRoom, leave));
     page.child(state)
         .child(

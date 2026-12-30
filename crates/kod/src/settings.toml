@@ -110,6 +110,10 @@
 # You can also change it while a room is open.
 # room_agents = "write"
 
+# Let guests save a copy of all files in rooms that you create. Without it, they can still copy what they read.
+# You can also change it while a room is open.
+# room_copies = true
+
 # Run language servers for the guests of your rooms, if you trust the folder. They run beside those for
 # your own window, and can run code from files that guests change, such as build scripts.
 # room_servers = true

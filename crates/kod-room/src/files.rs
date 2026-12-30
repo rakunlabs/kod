@@ -131,6 +131,8 @@ impl Search {
 pub struct Files {
     root: PathBuf,
     rights: Rights,
+    /// Whether guests may save a copy.
+    pub copies: bool,
     people: BTreeMap<u32, Person>,
     /// Of the guests who have said them.
     emails: HashMap<u32, String>,
@@ -272,6 +274,7 @@ impl Files {
         let mut files = Self {
             root,
             rights,
+            copies: false,
             people: BTreeMap::new(),
             emails: HashMap::new(),
             wrote: BTreeSet::new(),
@@ -358,6 +361,13 @@ impl Files {
         saved
             .map(drop)
             .map_err(|e| format!("Could not change {name}: {e}"))
+    }
+
+    /// What a file would be if it was saved now. `None` if it is the same as on the disk.
+    pub fn unsaved(&self, name: &str) -> Option<Vec<u8>> {
+        let shared = self.open.get(&self.number_of(name)?)?;
+        let text = || file::encode(&shared.text, shared.format).into_bytes();
+        shared.is_dirty().then(text)
     }
 
     pub fn full(&self, path: &str) -> PathBuf {
@@ -459,6 +469,14 @@ impl Files {
     pub fn handle(&mut self, who: u32, message: ToHost) -> Verdict {
         if let ToHost::Hello { name, color } = message {
             self.enter(who, &name, color);
+            return Verdict::Fine;
+        }
+        // Without a window, the owner is not one of the people.
+        if let (OWNER, ToHost::Copies(on)) = (who, &message) {
+            self.copies = *on;
+            for guest in self.guests().collect::<Vec<_>>() {
+                self.tell(guest, ToGuest::Copies(*on));
+            }
             return Verdict::Fine;
         }
         if !self.is_here(who) {
@@ -633,6 +651,9 @@ impl Files {
             },
         );
         self.tell(who, ToGuest::Listing(self.listing.clone()));
+        if who != OWNER {
+            self.tell(who, ToGuest::Copies(self.copies));
+        }
         self.tell_all(&ToGuest::People(self.people.values().cloned().collect()));
         let carets = self
             .carets
@@ -1323,6 +1344,25 @@ mod tests {
         files.leave(2);
         files.finish();
         assert_eq!(told(&mut files), [own("Guest 2", "")]);
+    }
+
+    #[test]
+    fn only_the_owner_allows_copies() {
+        let (_dir, mut files) = room(WRITE);
+        files.handle(1, ToHost::Copies(true));
+        assert!(!files.copies);
+        // As in a room without a window.
+        files.leave(OWNER);
+        files.out.clear();
+        assert_eq!(files.handle(OWNER, ToHost::Copies(true)), Verdict::Fine);
+        let told = |files: &Files, who: u32| {
+            let mut out = files.out.iter();
+            out.any(|(to, message)| *to == who && matches!(message, ToGuest::Copies(true)))
+        };
+        assert!(files.copies && told(&files, 1) && told(&files, 2));
+        let name = String::new();
+        files.handle(3, ToHost::Hello { name, color: 0 });
+        assert!(told(&files, 3));
     }
 
     #[test]

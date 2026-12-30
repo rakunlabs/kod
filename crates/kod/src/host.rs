@@ -28,6 +28,7 @@ End it with Ctrl+C. Guests wait for it to come back.
 Options:
       --read-only       Guests can only read
       --agents ACCESS   What AI agents of guests may do: write, read or off
+      --no-copies       Guests can't save a copy of the folder
       --server ADDRESS  The server to use, in place of the one in the settings
       --trust           Trust the folder, as in the window. Language servers only run then, as
                         they can run code from it
@@ -39,6 +40,7 @@ struct Options {
     help: bool,
     folder: Option<String>,
     read_only: bool,
+    no_copies: bool,
     agents: Option<Access>,
     server: Option<String>,
     new_link: bool,
@@ -52,6 +54,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         match arg.as_str() {
             "-h" | "--help" => options.help = true,
             "--read-only" => options.read_only = true,
+            "--no-copies" => options.no_copies = true,
             "--trust" => options.trust = true,
             "--new-link" => options.new_link = true,
             "--server" => options.server = Some(value()?),
@@ -145,6 +148,7 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
     let tell = move |event| drop(sender.send(event));
     let (room, invite) = host_alone(root.clone(), rights, &server, languages, identity, tell)?;
     let trusted = options.trust || is_trusted(&config, &root);
+    room.send(ToHost::Copies(settings.room_copies && !options.no_copies));
     room.send(ToHost::Git(trusted));
     room.send(ToHost::Programs(trusted && settings.room_servers));
     println!("The room of {} is at:\n\n{invite}\n", root.display());

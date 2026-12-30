@@ -307,6 +307,13 @@ pub const ENTRIES: &[Entry] = &[
         ]),
     },
     Entry {
+        name: "room_copies",
+        group: "Online",
+        title: "Copies for guests",
+        help: "Let guests save a copy of all files in rooms that you create. Without it, they can still copy what they read.",
+        control: Control::Switch,
+    },
+    Entry {
         name: "room_servers",
         group: "Online",
         title: "Language servers for guests",

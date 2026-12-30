@@ -307,6 +307,7 @@ commands! {
     JoinRoom, "room.join", "Join Room", [];
     ToggleRoom, "room.toggle", "Toggle Room Panel", [];
     CopyInvitation, "room.copy_invitation", "Copy Invitation", [];
+    SaveCopy, "room.save_copy", "Save a Copy of the Room", [];
     LeaveRoom, "room.leave", "Leave or Close Room", [];
     ToggleTerminal, "terminal.toggle", "Toggle Terminal", ["ctrl+`", "mod+j"];
     NewTerminal, "terminal.new", "New Terminal", ["ctrl+shift+`"];

@@ -4885,6 +4885,57 @@ fn commits_name_those_who_have_helped() {
 }
 
 #[test]
+fn guests_save_a_copy() {
+    use kod_core::command::Command;
+    let (dir, owner) = folder_with("one\n");
+    fs::create_dir(dir.path().join("in")).unwrap();
+    fs::write(dir.path().join("in/raw.bin"), [0, 255, 1]).unwrap();
+    for number in 0..20 {
+        fs::write(dir.path().join(format!("in/{number}.txt")), "text\n").unwrap();
+    }
+    let mut room = meet_with(dir, owner, open(&[]), true);
+    room.wait("the right", |_, guest| {
+        guest.can_run_room(Command::SaveCopy)
+    });
+    assert!(!room.owner.state.can_run_room(Command::SaveCopy));
+    room.open("a.txt");
+    // It is in the copy without being saved.
+    type_text(&mut room.guest, "x");
+    room.wait_text("xone\n");
+    let to = tempfile::tempdir().unwrap();
+    let parent = to.path().to_owned();
+    room.guest.update(|app, _| app.save_copy(parent));
+    let told = |app: &App| app.notice.as_ref().is_some_and(|own| own.contains("copy"));
+    room.wait("the copy", |_, guest| told(guest));
+    let copy = to
+        .path()
+        .join(room.guest.state.root.as_ref().unwrap().file_name().unwrap());
+    let notice = room.guest.state.notice.take().unwrap();
+    assert_eq!(notice, format!("The copy is in {}", copy.display()));
+    assert_eq!(fs::read_to_string(copy.join("a.txt")).unwrap(), "xone\n");
+    assert_eq!(fs::read(copy.join("in/raw.bin")).unwrap(), [0, 255, 1]);
+    assert_eq!(fs::read_dir(copy.join("in")).unwrap().count(), 21);
+    assert!(!copy.join(".env").exists());
+
+    room.owner.update(|app, _| app.set_copies(false));
+    room.wait("the change", |_, guest| {
+        !guest.can_run_room(Command::SaveCopy)
+    });
+    // The owner's side also refuses it.
+    let answer = Rc::new(RefCell::new(None));
+    let own = Rc::clone(&answer);
+    room.guest.update(|app, _| {
+        let path = app.root.as_ref().unwrap().join("a.txt");
+        app.ask_room(&path, kod_room::Question::Copy, move |came| {
+            *own.borrow_mut() = Some(came);
+        });
+    });
+    room.wait("the answer", |_, _| answer.borrow().is_some());
+    let answer = answer.take();
+    assert!(matches!(answer, Some(kod_room::Answer::Copied(Err(_)))));
+}
+
+#[test]
 fn a_room_keeps_what_other_programs_have_changed() {
     for typed in [false, true] {
         let (dir, mut owner) = folder_with("one\ntwo\n");

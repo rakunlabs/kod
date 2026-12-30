@@ -16,10 +16,10 @@ mod room;
 mod servers;
 
 pub use check::{read_place, read_update};
-pub use files::{Left, merge};
+pub use files::{Left, is_visible, merge};
 pub use invite::{Invite, server as server_address};
 pub use message::{
-    Access, Answer, CaretAt, Digest, Known, OWNER, Opened, Person, Place, Question, Rights,
+    Access, Answer, CaretAt, Copied, Digest, Known, OWNER, Opened, Person, Place, Question, Rights,
     RoomServer, ServerState, StartAt, ToGuest, ToHost, digest,
 };
 pub use room::{Closed, Connection, Event, Identity, host, host_alone, join, wait_for_end};

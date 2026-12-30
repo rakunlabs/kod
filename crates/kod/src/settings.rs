@@ -128,6 +128,8 @@ pub struct Settings {
     pub commit_email: String,
     /// What agents of guests may do in new rooms.
     pub room_agents: Access,
+    /// Whether guests of new rooms may save a copy.
+    pub room_copies: bool,
     /// Whether language servers run for guests.
     pub room_servers: bool,
 }
@@ -168,6 +170,7 @@ impl Default for Settings {
             online_color: PersonColor::Blue,
             commit_email: String::new(),
             room_agents: Access::Write,
+            room_copies: true,
             room_servers: true,
         }
     }
@@ -529,7 +532,7 @@ mod tests {
             .filter(is_setting)
             .map(|line| &line[2..])
             .collect();
-        assert_eq!(shown.len(), 34);
+        assert_eq!(shown.len(), 35);
         assert_eq!(
             Settings::parse(&shown.join("\n")).unwrap(),
             Settings::default()

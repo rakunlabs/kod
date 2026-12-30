@@ -569,6 +569,16 @@ pub enum Message {
     Agent(kod_mcp::Call),
     /// It is time to look again at what agents wait for.
     AgentsDue,
+    /// A file for a copy of the room.
+    CopyCame {
+        id: u64,
+        name: String,
+        result: Result<kod_room::Copied, String>,
+    },
+    CopySaved {
+        id: u64,
+        note: String,
+    },
     /// A file that an agent needs.
     AgentOpened {
         path: PathBuf,
@@ -909,6 +919,8 @@ impl App {
                 Message::Room { number, event } => self.on_room(number, event, tx),
                 Message::Agent(call) => self.agent_called(call),
                 Message::AgentsDue => self.agents_due(),
+                Message::CopyCame { id, name, result } => self.copy_came(id, name, result),
+                Message::CopySaved { id, note } => self.copy_saved(id, note),
                 Message::AgentOpened {
                     path,
                     project,
@@ -1433,7 +1445,7 @@ impl App {
         }
     }
 
-    fn dialog(&self, title: &str) -> FileDialogOptions {
+    pub fn dialog(&self, title: &str) -> FileDialogOptions {
         FileDialogOptions {
             title: title.into(),
             directory: self.local_root().cloned(),

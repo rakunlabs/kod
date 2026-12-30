@@ -103,6 +103,8 @@ pub enum Question {
     },
     /// A file that is not text, such as an image.
     Bytes(String),
+    /// A file for a copy of the folder, with what is not saved yet.
+    Copy(String),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -112,6 +114,12 @@ pub enum StartAt {
     Staged,
     /// By its id.
     Commit(String),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Copied {
+    pub bytes: Vec<u8>,
+    pub executable: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -125,6 +133,7 @@ pub enum Answer {
         texts: [String; 2],
     },
     Bytes(Vec<u8>),
+    Copied(Result<Copied, String>),
 }
 
 /// Paths are relative to the folder, separated by `/`.
@@ -220,6 +229,8 @@ pub enum ToHost {
     },
     /// Where the person can be named in commits. Only the owner's window gets to know it.
     Email(String),
+    /// Only from the owner: whether guests may save a copy of the folder.
+    Copies(bool),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -335,4 +346,6 @@ pub enum ToGuest {
         path: String,
         by: CoAuthor,
     },
+    /// Whether [`Question::Copy`] is answered.
+    Copies(bool),
 }

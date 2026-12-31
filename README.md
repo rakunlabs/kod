@@ -457,12 +457,34 @@ kod asks for the password when you open a room, or opens your browser to sign in
 
 Passwords and accounts are in `online/servers.json` next to the settings file, which only you can read.
 
-Put a web server that has a certificate in front of it. With [Caddy](https://caddyserver.com), this is enough:
+Put a web server that has a certificate in front of it. With [Turna](https://github.com/rakunlabs/turna) 0.13.8 or newer, this `turna.yaml` is enough:
 
-```
-code.example.com {
-    reverse_proxy 127.0.0.1:4455
-}
+```yaml
+server:
+  entrypoints:
+    web:
+      address: ":80"
+    websecure:
+      address: ":443"
+  http:
+    tls:
+      min_version: "1.2"
+      acme:
+        enabled: true
+        email: me@example.com
+        domains: [code.example.com]
+    middlewares:
+      relay:
+        service:
+          loadbalancer:
+            servers:
+              - url: http://127.0.0.1:4455
+    routers:
+      relay:
+        entrypoints: [websecure]
+        path: /*
+        tls: {}
+        middlewares: [relay]
 ```
 
 Then set `online_server = "https://code.example.com"`. Guests don't have to: the link has the address in it.

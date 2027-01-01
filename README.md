@@ -434,7 +434,7 @@ Everybody in a room needs a kod that understands the others. A newer one works w
 
 #### The server
 
-Messages go through a server, `https://kod.cafe` by default. That one isn't running yet, so for now you need your own. The server can't read the messages: they are encrypted between the people in the room, and the key is in the part of the link after `#`. It sees the addresses of the people, and when and how much they send.
+Messages go through a server, `https://kod.cafe` by default, where you need an account to open a room. You can also run your own. The server can't read the messages: they are encrypted between the people in the room, and the key is in the part of the link after `#`. It sees the addresses of the people, and when and how much they send.
 
 Anyone can run a server. Each release has packages of `kod-server`, and `make build-server` builds it:
 

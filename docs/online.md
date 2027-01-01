@@ -62,7 +62,7 @@ Carets of others have their names above them. The names are faint until the poin
 
 ## Server
 
-`crates/kod-server` is a program of its own that anyone can run. The default is `kod.cafe`. The settings have a page `Online` with the address, a name and a color. Signing in comes later, in the browser. A server can also work without accounts, only with invitation links.
+`crates/kod-server` is a program of its own that anyone can run. The default is `kod.cafe`. The settings have a page `Online` with the address, a name and a color. Signing in happens in the browser. A server can also work without accounts, only with invitation links.
 
 Messages are encrypted between the participants. The key is in the part of the link after `#`, which browsers don't send. The server sees who is in which room, when, and how much they send.
 

@@ -1919,8 +1919,8 @@ pub fn carets(app: &App, doc: &Doc, lines: &[usize], k: &Kit) -> Vec<El> {
     carets.collect()
 }
 
-fn dot(color: Color, size: f32) -> El {
-    el().size(size, size).radius(size / 2.0).fill(color)
+fn mark(color: Color, size: f32) -> El {
+    el().size(size, size).fill(color)
 }
 
 /// Shows in the title bar whether there is a connection. A click opens the panel.
@@ -1958,7 +1958,7 @@ pub fn button(app: &App, k: &Kit) -> Option<El> {
             })
             .hover(k.c.hover)
             .on_press(|app: &mut App, tx: &mut Tx| app.run(Command::ToggleRoom, tx))
-            .child(dot(color, 8.0))
+            .child(mark(color, 8.0))
             .child(text(label).font(k.ty.small).color(k.c.text_muted)),
     )
 }
@@ -2021,7 +2021,7 @@ fn person_row(room: &Room, who: Who, k: &Kit) -> Option<El> {
         .py(5.0)
         .gap(8.0)
         .center_y()
-        .child(dot(color, 8.0))
+        .child(mark(color, 8.0))
         .child(words)
         .children(remove);
     Some(match goes {

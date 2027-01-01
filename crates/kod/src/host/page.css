@@ -22,7 +22,7 @@ header { align-items: baseline; display: flex; flex-wrap: wrap; gap: .25rem 1rem
 section { border-top: 1px solid var(--line); display: grid; gap: .6rem; margin-top: 1.5rem; padding-top: 1.25rem; }
 .note, #state { color: var(--faint); font-size: .9rem; }
 #problem { color: var(--danger); margin-bottom: 1rem; }
-#dot { background: var(--wait); border-radius: 50%; display: inline-block; height: .6rem; margin-right: .5rem; width: .6rem; }
+#dot { background: var(--wait); display: inline-block; height: .6rem; margin-right: .5rem; width: .6rem; }
 #dot.online { background: var(--good); }
 .link { display: flex; flex-wrap: wrap; gap: .5rem; }
 .link input { background: var(--field); border: 1px solid var(--line); color: inherit; flex: 1 1 14rem; font: inherit; min-width: 0; padding: .35rem .6rem; }

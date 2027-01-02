@@ -29,6 +29,8 @@ jobs:
   build:
     needs: test
     strategy:
+      # So that one run shows the mistakes of all systems.
+      fail-fast: false
       matrix:
         include:
           # The oldest Ubuntu runners, so the binaries run on older distributions too.
@@ -62,7 +64,9 @@ jobs:
           out="target/$TARGET/release"
           case "$NAME" in
             windows-*)
-              cp "$out/kod.exe" scripts/kod LICENSE README.md assets/fonts/OpenMono-OFL.txt assets/fonts/Inter-OFL.txt dist
+              # kod comes first: if there is a kod.exe, this shell takes it for the same file.
+              cp scripts/kod dist
+              cp "$out/kod.exe" LICENSE README.md assets/fonts/OpenMono-OFL.txt assets/fonts/Inter-OFL.txt dist
               cp -r assets/fonts/nerd dist/font-licenses
               (cd dist && 7z a "kod-$NAME.zip" kod.exe kod LICENSE README.md OpenMono-OFL.txt Inter-OFL.txt font-licenses && rm -r kod.exe kod LICENSE README.md OpenMono-OFL.txt Inter-OFL.txt font-licenses)
               ;;

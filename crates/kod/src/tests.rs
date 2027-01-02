@@ -3878,6 +3878,32 @@ fn folds_and_places_are_apart() {
 }
 
 #[test]
+fn a_moved_tab_keeps_the_focus() {
+    use kod_core::command::Command;
+    // Files are read at the same time, so they can come in any order.
+    for order in [[0, 1, 2], [0, 2, 1], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = open(&[]);
+        for (count, index) in order.into_iter().enumerate() {
+            let path = dir.path().join(format!("{index}.txt"));
+            fs::write(&path, "a").unwrap();
+            rt.update(|app, _| app.open_file(path, None));
+            wait(&mut rt, "the file", |app| app.docs.len() > count);
+        }
+        rt.update(|app, tx| {
+            let id = app.docs.iter().find(|doc| doc.name() == "1.txt");
+            app.select(id.unwrap().id, tx);
+        });
+        rt.settle_all();
+        run(&mut rt, Command::MoveTab);
+        assert_eq!(rt.state.panes.active, 1, "{order:?}");
+        type_text(&mut rt, "x");
+        let doc = rt.state.active_doc().unwrap();
+        assert_eq!((doc.name(), &*doc.edit.text), ("1.txt".into(), "xa"));
+    }
+}
+
+#[test]
 fn tabs_have_a_side() {
     use kod_core::command::Command;
     let (_dir, mut rt) = open_files(&["a", "b", "c"]);

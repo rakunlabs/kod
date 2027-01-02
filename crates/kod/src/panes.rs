@@ -324,6 +324,14 @@ impl App {
         if let Some(doc) = self.doc_mut(id) {
             doc.go_on_in(pane);
         }
+        // A tab that was covered still believes that it has the focus, and would take it once it is
+        // shown again.
+        for doc in &mut self.docs {
+            doc.edit.focused &= doc.id == id;
+            for twin in &mut doc.twins {
+                twin.edit.focused = false;
+            }
+        }
         self.panes.active = pane;
         self.panes.shown.insert(pane, id);
         self.active = Some(id);

@@ -1,7 +1,11 @@
 //! What a browser gets, such as when somebody clicks an invitation.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use sha2::{Digest, Sha256};
 use tokio::io::{self, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::sleep;
@@ -10,6 +14,22 @@ use crate::entry::Entry;
 
 const MAX_HEAD: usize = 16 * 1024;
 const PAGE: &str = include_str!("room.html");
+
+/// Only the script of the page runs, and nothing can send the key anywhere.
+fn policy() -> &'static str {
+    static POLICY: LazyLock<String> = LazyLock::new(|| {
+        let script = PAGE.split_once("<script>").and_then(|(_, rest)| {
+            let (script, _) = rest.split_once("</script>")?;
+            Some(STANDARD.encode(Sha256::digest(script)))
+        });
+        format!(
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{}'; base-uri 'none'; \
+             form-action 'none'; frame-ancestors 'none'",
+            script.unwrap_or_default()
+        )
+    });
+    &POLICY
+}
 
 /// The start of a request, which stays in the stream.
 pub async fn head(stream: &TcpStream) -> Option<String> {
@@ -69,10 +89,11 @@ pub async fn answer(
     let body = if method == "HEAD" { "" } else { body };
     let answer = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\n\
-         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n\
+         Content-Security-Policy: {}\r\n\
          Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n\
          Connection: close\r\n\r\n{body}",
-        body.len()
+        body.len(),
+        policy()
     );
     stream.write_all(answer.as_bytes()).await?;
     // Closing with something unread would reset the connection before the answer is there.

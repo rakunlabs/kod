@@ -40,6 +40,7 @@ mod preview;
 mod rebase;
 mod rows;
 mod runs;
+mod scheme;
 mod scm;
 mod scrolls;
 mod sessions;
@@ -71,6 +72,7 @@ Usage: kod [--foreground] [PATH]...
        kod host [OPTIONS] [FOLDER]
        kod login [SERVER]
        kod mcp [FOLDER]
+       kod register
 
 PATH is a folder or a file to open. A file that doesn't exist is created when you save it.
 
@@ -85,6 +87,8 @@ kod login signs in at a server for rooms without a window, or keeps its password
 the settings if you leave it out.
 
 kod mcp is for AI agents. It connects them to the window that has FOLDER open, or the current folder.
+
+kod register lets the web page of an invitation open kod, on Linux and Windows.
 
 Options:
       --foreground  Keep the terminal until the window is closed
@@ -103,6 +107,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("register") => match scheme::register() {
+            Ok(()) => println!("Links to rooms can open kod now"),
+            Err(e) => {
+                eprintln!("kod: {e}");
+                std::process::exit(1);
+            }
+        },
         Some("login") => {
             if let Err(e) = login(env::args().nth(2)) {
                 eprintln!("kod: {e}");
@@ -118,6 +129,7 @@ fn main() {
             let args = args.get(usize::from(foreground)..).unwrap_or_default();
             let (paths, invited) = match args {
                 [join, link] if join == "join" => (&[][..], Some(link.clone())),
+                [link] if let Some(link) = scheme::invitation(link) => (&[][..], Some(link)),
                 paths => (paths, None),
             };
             let paths = paths.iter().map(|arg| absolute(Path::new(arg))).collect();

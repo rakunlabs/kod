@@ -80,6 +80,10 @@ main() {
     chmod 755 "$dir/.kod.new"
     mv "$dir/.kod.new" "$dir/kod"
     echo "Installed $("$dir/kod" --version) to $dir/kod"
+    if [ "$(uname -s)" = Linux ]; then
+        # Adds kod to the menu of the desktop, and lets invitations open it.
+        "$dir/kod" register >/dev/null 2>&1 || true
+    fi
 
     case ":$PATH:" in
         *":$dir:"*) ;;

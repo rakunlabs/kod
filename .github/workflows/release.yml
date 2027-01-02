@@ -3,6 +3,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    # To try the builds before there is a tag.
+    branches: ["release-check"]
 
 permissions:
   contents: read
@@ -12,8 +14,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Check that the tag matches Cargo.toml
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Check that the tag matches Cargo.toml and CHANGELOG.md
+        if: github.ref_type == 'tag'
+        run: |
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+          scripts/changes "$GITHUB_REF_NAME"
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: mlugg/setup-zig@v2
         with:
@@ -75,16 +80,19 @@ jobs:
 
   release:
     needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+      - run: scripts/changes "$GITHUB_REF_NAME" > notes.md
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
       - run: cd dist && sha256sum kod-* > SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file notes.md dist/*
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

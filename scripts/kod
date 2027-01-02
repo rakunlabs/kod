@@ -27,11 +27,11 @@ if [ "${1:-}" = host ]; then
 fi
 
 # Git Bash and the like translate paths by themselves.
-if [ "${1:-}" != join ] && command -v wslpath >/dev/null 2>&1; then
+if [ "${1:-}" != join ] && [ "${1:-}" != register ] && command -v wslpath >/dev/null 2>&1; then
     for arg do
         shift
         case "$arg" in
-            -*) ;;
+            -* | kod:*) ;;
             # Windows can't follow links inside WSL, so this does.
             *) arg="$(wslpath -w "$(realpath -m -- "$arg")")" ;;
         esac
@@ -39,7 +39,7 @@ if [ "${1:-}" != join ] && command -v wslpath >/dev/null 2>&1; then
     done
 fi
 case "${1:-}" in
-    --foreground | -h | --help | -V | --version) exec "$exe" "$@" ;;
+    --foreground | -h | --help | -V | --version | register) exec "$exe" "$@" ;;
 esac
 [ -f "$exe" ] || {
     echo "kod: $exe is missing" >&2

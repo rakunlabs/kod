@@ -30,6 +30,12 @@ On Windows, download `kod-windows-x86_64.zip` from the [latest release](https://
 
 The Linux binaries need glibc 2.35 or newer.
 
+The programs are not signed. Windows shows a warning at the first start: choose `More info` and `Run anyway`. On macOS, use the command above, as the system refuses programs that a browser has downloaded.
+
+To let the page of an invitation open kod, run `kod register` once. On Linux, `install.sh` does that, and it also puts kod into the menu of your desktop. On macOS this is not possible yet.
+
+[`CHANGELOG.md`](CHANGELOG.md) says what is new in each version.
+
 ## Use
 
 ```sh

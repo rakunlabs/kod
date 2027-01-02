@@ -1,20 +1,51 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width">
-<title>kod</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Join a room in kod</title>
 <style>
-  body { background: #16161a; color: #d8d8de; font: 16px/1.6 system-ui, sans-serif; margin: 15vh auto; max-width: 34rem; padding: 0 1.5rem; }
-  h1 { font-size: 1.3rem; }
-  code { background: #26262c; padding: .15rem .4rem; }
-  a { color: #8ab4ff; }
+  :root { color-scheme: light dark; --base: #fff; --line: #0003; --text: #161616; --muted: #5c5c5c; --link: #3250df; --layer: #f7f7f7; --bad: #b82d35; }
+  @media (prefers-color-scheme: dark) { :root { --base: #212121; --line: #fff3; --text: #ededed; --muted: #b0b0b0; --link: #a2bcff; --layer: #2b2b2b; --bad: #f58f8c; } }
+  * { box-sizing: border-box; }
+  body { background: var(--base); color: var(--text); font: 15px/1.6 Inter, system-ui, sans-serif; margin: 12vh auto 4rem; max-width: 30rem; padding: 0 1.25rem; }
+  h1 { font-size: 1.6rem; letter-spacing: -.02em; line-height: 1.2; margin: 1.5rem 0 .5rem; }
+  h2 { font-size: 1rem; margin: 2.25rem 0 .25rem; }
+  p { margin: 0 0 1rem; }
+  p, li { color: var(--muted); }
+  a { color: var(--link); }
+  b { color: var(--text); font-weight: 600; }
+  ol { padding-left: 1.2rem; }
+  code { background: var(--layer); border-radius: 4px; color: var(--text); padding: .1rem .35rem; }
+  .row { display: flex; flex-wrap: wrap; gap: .6rem; margin: 1.5rem 0 .75rem; }
+  .row > * { border: 1px solid var(--line); border-radius: 6px; background: none; color: var(--text); cursor: pointer; font: inherit; font-weight: 500; padding: .45rem 1rem; text-decoration: none; }
+  .row > .main { background: #3b5cf6; border-color: transparent; color: #fff; }
+  :focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+  #bad { color: var(--bad); }
+  .small { font-size: .85rem; }
 </style>
-<h1>You are invited to a room in kod</h1>
-<p>kod is a code editor in which several people can work on the same files.</p>
+<svg width="30" height="30" viewBox="0 -2 104 104" aria-hidden="true"><path fill="currentColor" d="M80 10H96L56 50L96 90H80L40 50Z"/><path fill="#8a8a8a" d="M64 10H80L40 50L80 90H64L24 50Z"/><path fill="#8a8a8a" opacity=".5" d="M48 10H64L24 50L64 90H48L8 50Z"/></svg>
+<h1>You are invited to a room</h1>
+<p>In kod, a code editor, you and others write in the same files at the same time.</p>
+<p id="bad" role="alert" hidden>This link is cut off: the part after <code>#</code> is missing, which is the key. Ask for the whole link.</p>
+<div id="ready" hidden>
+  <div class="row"><a id="open" class="main" href="#">Open in kod</a><button id="copy" type="button">Copy link</button></div>
+  <p class="small">If nothing happens, copy the link and choose <b>Join Room</b> in the Room menu of kod.</p>
+</div>
+<noscript><p>Copy the whole address of this page, and choose <b>Join Room</b> in the Room menu of kod.</p></noscript>
+<h2>You don't have kod yet?</h2>
 <ol>
-  <li>Install <a href="https://github.com/rakunlabs/kod">kod</a>.</li>
-  <li>Copy the whole address of this page. The part after <code>#</code> is the key.</li>
-  <li>Choose <b>Join Room</b> in the Room menu of kod and paste it, or run <code>kod join "ADDRESS"</code>.</li>
+  <li><a href="https://kod.cafe/#get">Get kod</a> for Linux, macOS or Windows.</li>
+  <li>Come back to this page, and open the room.</li>
 </ol>
-<p>This server passes messages on but can't read them. Your browser has not sent it the key.</p>
+<h2>What this server knows</h2>
+<p>It passes the messages of the room on, and can't read them. The key is in the address after <code>#</code>, which your browser doesn't send.</p>
+<script>
+const key = location.hash.slice(1), link = location.href, copy = document.getElementById("copy");
+const whole = /^[\w-]{86}$/.test(key) && /^\/r\/[\w-]+$/.test(location.pathname);
+if (location.pathname.startsWith("/r/")) document.getElementById(whole ? "ready" : "bad").hidden = false;
+document.getElementById("open").href = "kod:" + link;
+copy.onclick = () => navigator.clipboard.writeText(link).then(() => { copy.textContent = "Copied"; }, () => { copy.textContent = "Copy the address of this page"; });
+addEventListener("hashchange", () => location.reload());
+</script>
 </html>

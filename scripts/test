@@ -5,10 +5,13 @@ set -eu
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
 code=0
-cargo test --workspace --locked --no-fail-fast > "$log" 2>&1 || code=$?
+"$(dirname "$0")/retry" cargo test --workspace --locked --no-run > "$log" 2>&1 || code=$?
+if [ "$code" -eq 0 ]; then
+    cargo test --workspace --locked --no-fail-fast > "$log" 2>&1 || code=$?
+fi
 cat "$log"
 if [ "$code" -ne 0 ]; then
-    grep -E -A3 '^test .* FAILED$|panicked at|^error' "$log" | head -n 40 | while IFS= read -r line; do
+    grep -E -A3 '^test .* FAILED$|panicked at|error:|^error' "$log" | head -n 40 | while IFS= read -r line; do
         echo "::error::$line"
     done
 fi

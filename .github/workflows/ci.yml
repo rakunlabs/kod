@@ -23,11 +23,13 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+          # A cache that was damaged once would break every build after it.
+          use-cache: false
       - uses: Swatinem/rust-cache@v2
       - run: shellcheck install.sh scripts/*
       - run: scripts/get-ghostty
       - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: scripts/retry cargo clippy --workspace --all-targets --locked -- -D warnings
       # Checks the code for the other systems without waiting for their runners.
       - run: cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings
       - run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
@@ -49,6 +51,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+          # A cache that was damaged once would break every build after it.
+          use-cache: false
       - uses: Swatinem/rust-cache@v2
       - if: runner.os == 'Windows'
         run: scripts/get-ghostty

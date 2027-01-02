@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs a command again if it fails, at most three times. Building Ghostty's library downloads files,
+# and now and then that goes wrong on GitHub.
+set -u
+
+for try in 1 2 3; do
+    "$@" && exit 0
+    code=$?
+    echo "try $try of 3 ended with $code: $*" >&2
+    sleep $((try * 5))
+done
+exit "$code"

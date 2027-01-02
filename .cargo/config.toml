@@ -10,3 +10,6 @@ rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/ignore:4099"]
 GHOSTTY_DIR = { value = "target/ghostty-windows", relative = true }
 # Terminals are too slow otherwise, also in development builds.
 LIBGHOSTTY_VT_SYS_OPTIMIZE = "ReleaseFast"
+# The build of Ghostty's library asks git for the tag of the commit, and stops if it is not one of
+# Ghostty. Its source is in target, so git must not go on to this repository, with the tags of kod.
+GIT_CEILING_DIRECTORIES = { value = "target", relative = true }

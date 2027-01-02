@@ -23,8 +23,6 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-          # A cache that was damaged once would break every build after it.
-          use-cache: false
       - run: scripts/test
 
   # The window needs each system's own SDK, so every binary is built on its own system.
@@ -57,11 +55,9 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-          # A cache that was damaged once would break every build after it.
-          use-cache: false
       - if: runner.os == 'Windows'
         run: scripts/get-ghostty
-      - run: scripts/retry cargo build --release --locked --package kod --package kod-server --target "$TARGET"
+      - run: cargo build --release --locked --package kod --package kod-server --target "$TARGET"
       - name: Package
         run: |
           mkdir dist

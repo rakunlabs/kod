@@ -1,6 +1,8 @@
 //! What the owner's side and those in the room tell each other. A change here needs another version
 //! in [`crate::crypt`].
 
+use std::collections::BTreeMap;
+
 use kod_core::file::{Format, Stamp};
 use kod_core::git::{At, CoAuthor, Commit, Status};
 use kod_core::lint::Problem;
@@ -271,6 +273,9 @@ pub enum ToHost {
     Email(String),
     /// Only from the owner: whether guests may save a copy of the folder.
     Copies(bool),
+    /// Only from the owner: the accounts for which another thing holds than [`Rights::write`], by
+    /// their ids, and whether they may write. Takes the place of the ones before.
+    Writers(BTreeMap<String, bool>),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

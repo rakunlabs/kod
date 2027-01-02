@@ -202,10 +202,13 @@ All of it is below `ACCOUNTS/api/kod/v1`, takes and gives JSON, and needs `Autho
 |---|---|
 | `anyone` | Every account that is not blocked. The ticket of the owner has `anyone`, so others come in without an account. Then blocking an account doesn't keep a person out |
 | `accounts` | Every account that is not blocked |
+| `friends` | Friends of the owner, if the accounts have friends |
 | `chosen` | Only those in `people` |
 
 - The first account that makes a room owns it. kod does that before there is a link, so nobody else knows its name. Only the owner can see and change it, and get a ticket for `host`.
 - The accounts only sign tickets for relays that they know. Otherwise somebody could collect tickets with a relay of their own and use them elsewhere.
+- The owner can also change this elsewhere, such as on a web page, so kod asks for it again every few seconds while the room is open. When somebody may not enter any more, the accounts end their connection with the [admin key](#administrators). Without that, it lasts until it breaks.
+- What guests may do in the room is not known here. The kod of the owner decides it, also for single accounts.
 - Neither the name of the project nor the link is sent.
 - Removing somebody from a room for good needs both: blocking the account, and a new secret in the link.
 

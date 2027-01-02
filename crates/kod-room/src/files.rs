@@ -134,6 +134,10 @@ impl Search {
 pub struct Files {
     root: PathBuf,
     rights: Rights,
+    /// See [`ToHost::Writers`].
+    writers: BTreeMap<String, bool>,
+    /// The ids of the accounts, by the numbers of the guests.
+    accounts: HashMap<u32, String>,
     /// Whether guests may save a copy.
     pub copies: bool,
     people: BTreeMap<u32, Person>,
@@ -277,6 +281,8 @@ impl Files {
         let mut files = Self {
             root,
             rights,
+            writers: BTreeMap::new(),
+            accounts: HashMap::new(),
             copies: false,
             people: BTreeMap::new(),
             emails: HashMap::new(),
@@ -325,7 +331,33 @@ impl Files {
     }
 
     pub fn can_write(&self, who: u32) -> bool {
-        who == OWNER || self.rights.write
+        who == OWNER || self.rights_of(who).write
+    }
+
+    /// What somebody may do.
+    fn rights_of(&self, who: u32) -> Rights {
+        if who == OWNER {
+            return Rights {
+                write: true,
+                agents: Access::Write,
+            };
+        }
+        let own = self.accounts.get(&who).and_then(|id| self.writers.get(id));
+        Rights {
+            write: own.copied().unwrap_or(self.rights.write),
+            ..self.rights
+        }
+    }
+
+    /// Says whose account a guest has, before they greet.
+    pub fn set_account(&mut self, who: u32, id: String) {
+        self.accounts.insert(who, id);
+    }
+
+    fn tell_rights(&mut self) {
+        for guest in self.guests().collect::<Vec<_>>() {
+            self.tell(guest, ToGuest::Rights(self.rights_of(guest)));
+        }
     }
 
     /// Changes a file, also one that nobody has open. That one is saved at once.
@@ -442,6 +474,7 @@ impl Files {
     }
 
     pub fn leave(&mut self, who: u32) {
+        self.accounts.remove(&who);
         if self.people.remove(&who).is_none() {
             return;
         }
@@ -484,7 +517,13 @@ impl Files {
             }
             ToHost::Rights(rights) if who == OWNER => {
                 self.rights = rights;
-                ToGuest::Rights(rights)
+                self.tell_rights();
+                return Verdict::Fine;
+            }
+            ToHost::Writers(writers) if who == OWNER => {
+                self.writers = writers;
+                self.tell_rights();
+                return Verdict::Fine;
             }
             message => return self.handle_of_person(who, message),
         };
@@ -499,7 +538,7 @@ impl Files {
             return Verdict::Remove("no greeting");
         }
         let owns = who == OWNER;
-        let writes = owns || self.rights.write;
+        let writes = self.can_write(who);
         match message {
             ToHost::Hello { .. } => {}
             ToHost::Open { path, known } => {
@@ -509,7 +548,7 @@ impl Files {
             ToHost::Create { path } => {
                 let result = match writes {
                     true => self.create(&path),
-                    false => Err("Guests can only read here".into()),
+                    false => Err("You can only read here".into()),
                 };
                 let result = result.and_then(|()| self.open(who, &path, Known::Nothing));
                 self.tell(who, ToGuest::Opened { path, result });
@@ -561,7 +600,7 @@ impl Files {
             ToHost::Save { file, .. } => {
                 let not_saved = ToGuest::NotSaved {
                     file,
-                    reason: "Guests can only read here".into(),
+                    reason: "You can only read here".into(),
                     changed: false,
                 };
                 self.tell(who, not_saved);
@@ -645,13 +684,7 @@ impl Files {
         self.changed = true;
         let project = self.root.file_name().unwrap_or(self.root.as_os_str());
         let project = project.to_string_lossy().into_owned();
-        let rights = match who {
-            OWNER => Rights {
-                write: true,
-                agents: Access::Write,
-            },
-            _ => self.rights,
-        };
+        let rights = self.rights_of(who);
         self.tell(
             who,
             ToGuest::Welcome {
@@ -1380,6 +1413,56 @@ mod tests {
         let name = String::new();
         files.handle(3, ToHost::Hello { name, color: 0 });
         assert!(told(&files, 3));
+    }
+
+    #[test]
+    fn one_account_can_have_another_right() {
+        let (_dir, mut files) = room(WRITE);
+        for (who, id) in [(3, "bob"), (4, "eve")] {
+            files.set_account(who, id.into());
+            let name = id.into();
+            files.handle(who, ToHost::Hello { name, color: 0 });
+        }
+        let can = |files: &Files| [1, 3, 4].map(|who| files.can_write(who));
+        let only = |id: &str, on| ToHost::Writers(BTreeMap::from([(id.to_owned(), on)]));
+        files.handle(3, only("eve", false));
+        assert_eq!(can(&files), [true; 3], "only the owner decides");
+        files.out.clear();
+        files.handle(OWNER, only("bob", false));
+        assert_eq!(can(&files), [true, false, true]);
+        let told = |files: &Files, who: u32| {
+            let mut out = files.out.iter().rev();
+            out.find_map(|(to, message)| match message {
+                ToGuest::Rights(own) | ToGuest::Welcome { rights: own, .. } if *to == who => {
+                    Some(own.write)
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(
+            (told(&files, 1), told(&files, 3)),
+            (Some(true), Some(false))
+        );
+
+        // It also holds from the first moment after coming back, with another number.
+        files.leave(3);
+        files.set_account(5, "bob".into());
+        let name = "Bob".into();
+        files.handle(5, ToHost::Hello { name, color: 0 });
+        assert_eq!((files.can_write(5), told(&files, 5)), (false, Some(false)));
+        // Somebody else with the old number is not bob.
+        let name = "Dan".into();
+        files.handle(3, ToHost::Hello { name, color: 0 });
+        assert!(files.can_write(3));
+
+        let rights = Rights {
+            write: false,
+            ..WRITE
+        };
+        files.handle(OWNER, ToHost::Rights(rights));
+        files.handle(OWNER, only("eve", true));
+        assert_eq!(can(&files), [false, false, true]);
+        assert_eq!(told(&files, 4), Some(true));
     }
 
     #[test]

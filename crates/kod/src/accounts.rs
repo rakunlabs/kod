@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 const CLIENT: &str = "kod";
 const API: &str = "/api/kod/v1";
 const FILE: &str = "servers.json";
+const WRITERS: &str = "writers.json";
 /// So long the user has to sign in.
 const PATIENCE: Duration = Duration::from_secs(10 * 60);
 /// A token is renewed this long before it ends.
@@ -58,6 +59,8 @@ pub enum Joining {
     Anyone,
     /// Whoever has the link and an account.
     Accounts,
+    /// Friends of the owner with the link.
+    Friends,
     /// Whoever has the link and was chosen.
     Chosen,
 }
@@ -84,6 +87,9 @@ struct Tokens {
     /// In seconds since 1970.
     ends: u64,
 }
+
+/// Which accounts may write or not in the rooms of a folder, whatever the others may.
+pub type Writers = BTreeMap<String, bool>;
 
 /// What is kept on the disk, by the addresses of the servers.
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -207,6 +213,11 @@ impl Accounts {
         let bytes = serde_json::to_vec_pretty(&known).map_err(|e| e.to_string())?;
         let written = write_private(&self.dir, FILE, &bytes, true);
         written.map_err(|e| format!("Could not keep the account: {e}"))
+    }
+
+    fn all_writers(&self) -> BTreeMap<String, BTreeMap<String, Writers>> {
+        let bytes = fs::read(self.dir.join(WRITERS)).unwrap_or_default();
+        serde_json::from_slice(&bytes).unwrap_or_default()
     }
 
     pub fn set_password(&self, server: &str, password: &str) -> Result<(), String> {
@@ -544,6 +555,34 @@ impl Way {
         })
     }
 
+    /// What was chosen for the accounts of this server in the rooms of a folder.
+    pub fn writers(&self, root: &Path) -> Writers {
+        let all = self.accounts.as_ref().map(Accounts::all_writers);
+        let own =
+            all.and_then(|mut all| all.remove(&self.server)?.remove(&*root.to_string_lossy()));
+        own.unwrap_or_default()
+    }
+
+    /// `None` is the same as for everybody. Returns all of them.
+    pub fn set_writer(&self, root: &Path, id: &str, on: Option<bool>) -> Result<Writers, String> {
+        let accounts = self.accounts.as_ref();
+        let accounts = accounts.ok_or("There is no folder to keep this in")?;
+        let _lock = accounts.lock()?;
+        let mut all = accounts.all_writers();
+        let server = all.entry(self.server.clone()).or_default();
+        let writers = server.entry(root.to_string_lossy().into()).or_default();
+        match on {
+            Some(on) => drop(writers.insert(id.into(), on)),
+            None => drop(writers.remove(id)),
+        }
+        let now = writers.clone();
+        server.retain(|_, writers| !writers.is_empty());
+        let bytes = serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?;
+        let written = write_private(&accounts.dir, WRITERS, &bytes, true);
+        written.map_err(|e| format!("Could not keep who may write: {e}"))?;
+        Ok(now)
+    }
+
     /// The path of the room in the API.
     fn path(&self, end: &str) -> String {
         let room = self.room.get().map_or("", String::as_str);
@@ -841,6 +880,13 @@ pub mod tests {
             let key = URL_SAFE_NO_PAD.encode(self.key.verifying_key().as_bytes());
             let own = kod_server::Accounts::new(&self.address, relay, &[key]);
             kod_server::Entry::Tickets(own.unwrap())
+        }
+
+        /// As if somebody had changed it on the web page.
+        pub fn set_access(&self, access: &str) {
+            for room in self.rooms.lock().unwrap().values_mut() {
+                room.1 = access.into();
+            }
         }
 
         pub fn count_rooms(&self) -> usize {

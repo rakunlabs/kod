@@ -22,7 +22,7 @@ mod page;
 use desk::{Desk, LOOK_EVERY, Place};
 use page::{Act, Page, Shown};
 
-use crate::accounts::{Accounts, Way};
+use crate::accounts::{Accounts, Joining, Way};
 use crate::helpers::remember;
 use crate::scm::full_path;
 use crate::settings;
@@ -220,10 +220,12 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
     let trusted = options.trust || is_trusted(&config, &root);
     let copies = settings.room_copies && !options.no_copies;
     room.send(ToHost::Copies(copies));
+    let writers = way.writers(&root);
+    room.send(ToHost::Writers(writers.clone()));
     room.send(ToHost::Git(trusted));
     room.send(ToHost::Programs(trusted && settings.room_servers));
     println!("The room of {} is at:\n\n{invite}\n", root.display());
-    println!("Whoever has the link can come in. Ctrl+C ends it.");
+    println!("Others need it to come in. Ctrl+C ends the room.");
     if !trusted {
         println!(
             "Language servers, linters and git are off, as the folder is not trusted. --trust turns them on."
@@ -231,6 +233,44 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
     }
     let state = config.join("state.json");
     let room = Arc::new(room);
+    {
+        // The owner can change who may enter on the web page. The server only learns some of it with
+        // a new ticket.
+        let (room, way) = (Arc::clone(&room), way.clone());
+        thread::spawn(move || {
+            let mut last = None;
+            loop {
+                thread::sleep(crate::online::LOOK_EVERY);
+                if way.address().is_some()
+                    && let Ok(info) = way.info()
+                {
+                    let is_open = info.access == Joining::Anyone;
+                    if last.replace(is_open).is_some_and(|old| old != is_open) {
+                        room.connect_again();
+                    }
+                }
+            }
+        });
+    }
+    let writing = {
+        let (room, known) = (Arc::clone(&room), Arc::clone(&known));
+        let (way, root) = (way.clone(), root.clone());
+        move |who: u32, on: Option<bool>| {
+            let known = known.lock().unwrap_or_else(PoisonError::into_inner);
+            let account = known.iter().find(|(own, _)| *own == who);
+            let (_, account) = account?;
+            match way.set_writer(&root, &account.id, on) {
+                Ok(writers) => {
+                    room.send(ToHost::Writers(writers.clone()));
+                    Some(writers)
+                }
+                Err(e) => {
+                    eprintln!("kod: {e}");
+                    None
+                }
+            }
+        }
+    };
     let remove = {
         let (room, known) = (Arc::clone(&room), Arc::clone(&known));
         Arc::new(move |who: u32| {
@@ -258,12 +298,18 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
             people: Vec::new(),
             rights,
             copies,
+            accounts: Vec::new(),
+            writers,
         };
         let (own, remove) = (Arc::clone(&room), Arc::clone(&remove));
-        let act = move |act| match act {
-            Act::Remove(who) => remove(who),
-            Act::Rights(rights) => own.send(ToHost::Rights(rights)),
-            Act::Copies(on) => own.send(ToHost::Copies(on)),
+        let act = move |act| {
+            match act {
+                Act::Remove(who) => remove(who),
+                Act::Writes(who, on) => return writing(who, on),
+                Act::Rights(rights) => own.send(ToHost::Rights(rights)),
+                Act::Copies(on) => own.send(ToHost::Copies(on)),
+            }
+            None
         };
         let (own, address) = Page::start(listener, shown, act)?;
         println!("Manage it in a browser on this computer:\n\n{address}\n");
@@ -324,6 +370,7 @@ pub fn run(args: impl Iterator<Item = String>, config: Option<PathBuf>) -> Resul
                     continue;
                 }
                 Event::Message(ToGuest::Accounts(accounts)) => {
+                    show(&|shown| shown.accounts.clone_from(&accounts));
                     *known.lock().unwrap_or_else(PoisonError::into_inner) = accounts;
                     continue;
                 }

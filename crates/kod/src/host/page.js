@@ -34,15 +34,31 @@ async function ask(path, body) {
   return answer;
 }
 
-function personRow(person) {
+function personRow(person, state) {
   const row = document.createElement("li");
   const name = document.createElement("span");
   name.textContent = person.name;
+  // Only accounts can be known again, so the others can do what everybody can.
+  const account = state.accounts.find(([id]) => id === person.id)?.[1];
+  const own = [];
+  if (account) {
+    name.textContent += ` @${account.name}`;
+    const write = state.writers[account.id] ?? state.rights.write;
+    const writes = document.createElement("button");
+    writes.textContent = write ? "Writes" : "Reads";
+    writes.title = write ? "Let them only read" : "Let them write";
+    writes.setAttribute("aria-label", `${person.name}: ${writes.title}`);
+    writes.addEventListener("click", () => {
+      const { id, name } = person;
+      change("writes", { id, name, write: !write }, "This could not be changed.").catch(report);
+    });
+    own.push(writes);
+  }
   const remove = document.createElement("button");
   remove.textContent = "Remove";
   remove.setAttribute("aria-label", `Remove ${person.name}`);
   remove.addEventListener("click", () => askRemove(person));
-  row.append(name, remove);
+  row.append(name, ...own, remove);
   return row;
 }
 
@@ -53,7 +69,7 @@ function show(state) {
   $("state-text").textContent = state.online ? "Connected" : state.why || "Connecting…";
   $("link").value = state.link;
   $("nobody").hidden = state.people.length > 0;
-  $("people").replaceChildren(...state.people.map(personRow));
+  $("people").replaceChildren(...state.people.map((person) => personRow(person, state)));
   $("write").checked = state.rights.write;
   $("copies").checked = state.copies;
   for (const choice of document.getElementsByName("agents")) {

@@ -412,7 +412,7 @@ impl<F: Fn(Event)> Host<F> {
                 let names: Vec<_> = files.iter().map(|(name, _)| name.clone()).collect();
                 let changed = match self.files.can_write(who) {
                     true => self.servers.change(&mut self.files, who, encoding, files),
-                    false => Err("Guests can only read here".into()),
+                    false => Err("You can only read here".into()),
                 };
                 match changed {
                     Ok(()) => {
@@ -455,6 +455,7 @@ impl<F: Fn(Event)> Host<F> {
                 self.guests.insert(who, Guest::New);
                 if let Ok(Account { id, name }) = serde_json::from_slice(frame) {
                     let (id, name) = (files::clean(&id), files::clean(&name));
+                    self.files.set_account(who, id.clone());
                     self.accounts.insert(who, Account { id, name });
                 }
             }

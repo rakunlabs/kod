@@ -28,7 +28,7 @@ use rune_kit::{
     SegmentedControl, TextInput,
 };
 
-use crate::accounts::{Accounts, Joining, Need, RoomInfo, SignIn, Way};
+use crate::accounts::{Accounts, Joining, Need, RoomInfo, SignIn, Way, Writers};
 use crate::app::{App, Doc, DocId, Message, Place, Prompt};
 use crate::copies::Copying;
 use crate::guides::{PAD_X, PAD_Y};
@@ -51,6 +51,8 @@ pub const COLORS: [(&str, &str, (u8, u8, u8)); kod_room::COLORS as usize] = [
 /// Quitting waits no longer until the accounts have forgotten the room.
 const GOODBYE: Duration = Duration::from_secs(3);
 const NAME_HEIGHT: f32 = 16.0;
+/// How often the owner's window looks whether somebody has changed who may enter on the web page.
+pub const LOOK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
 /// How long the others see where an agent has changed something.
 const AGENT_STAYS: Duration = Duration::from_secs(20);
 
@@ -134,6 +136,10 @@ pub struct Room {
     accounts: Vec<(u32, Account)>,
     /// What the accounts know about the room, for its owner.
     info: Option<RoomInfo>,
+    /// Counts what the accounts were asked, as only the last answer is right.
+    infos: u64,
+    /// Who may do something else than the other guests, by the ids of the accounts.
+    writers: Writers,
 }
 
 struct Opening {
@@ -273,6 +279,17 @@ impl Room {
     /// Whether what is done here reaches the files.
     fn is_connected(&self) -> bool {
         self.owns || (self.online && self.me.is_some())
+    }
+
+    fn account(&self, who: u32) -> Option<&Account> {
+        let mut accounts = self.accounts.iter();
+        accounts.find(|(own, _)| *own == who).map(|(_, own)| own)
+    }
+
+    /// Whether a guest may write, as the owner knows it.
+    fn lets_write(&self, who: u32) -> bool {
+        let own = self.account(who).and_then(|own| self.writers.get(&own.id));
+        own.copied().unwrap_or(self.rights.write)
     }
 
     fn name(&self, (who, agent): &Who) -> Option<String> {
@@ -493,7 +510,14 @@ impl App {
         match made {
             Ok((connection, invite)) => {
                 connection.send(self.hello());
+                let writers = self.local_root().map(|root| way.writers(root));
+                let writers = writers.unwrap_or_default();
+                connection.send(ToHost::Writers(writers.clone()));
                 self.enter((connection, way), invite, true, rights);
+                if let Some(room) = &mut self.online.room {
+                    room.writers = writers;
+                }
+                self.watch_info();
                 self.set_copies(self.config.settings.room_copies);
             }
             Err(e) => self.notice = Some(format!("Could not create a room: {e}")),
@@ -562,6 +586,8 @@ impl App {
             way,
             accounts: Vec::new(),
             info: None,
+            infos: 0,
+            writers: Writers::new(),
         });
     }
 
@@ -652,7 +678,7 @@ impl App {
             ToGuest::Pieces => room.pieces = true,
             ToGuest::Refused { file } => {
                 if let Some(id) = doc_of(room, file) {
-                    self.notice = Some("The owner lets guests only read now".into());
+                    self.notice = Some("The owner lets you only read now".into());
                     self.read_again(id);
                 }
             }
@@ -953,7 +979,7 @@ impl App {
             Access::Off => Err("The owner of the room does not let agents of guests in".into()),
             Access::Read if writes => Err("Agents of guests can only read in this room".into()),
             Access::Write if writes && !room.writes => {
-                Err("Guests can only read in this room".into())
+                Err("The owner of the room lets this person only read".into())
             }
             _ => Ok(()),
         }
@@ -1116,6 +1142,28 @@ impl App {
         if let Some(room) = self.online.room.as_mut().filter(|room| room.owns) {
             room.rights = rights;
             room.connection.send(ToHost::Rights(rights));
+        }
+    }
+
+    /// Lets one guest write or not, whatever the others may. Only accounts can be known again.
+    fn set_writes(&mut self, who: u32, on: bool) {
+        let Some(root) = self.local_root().cloned() else {
+            return;
+        };
+        let Some(room) = self.online.room.as_mut().filter(|room| room.owns) else {
+            return;
+        };
+        let Some(id) = room.account(who).map(|account| account.id.clone()) else {
+            return;
+        };
+        let own = (on != room.rights.write).then_some(on);
+        match own {
+            Some(on) => drop(room.writers.insert(id.clone(), on)),
+            None => drop(room.writers.remove(&id)),
+        }
+        room.connection.send(ToHost::Writers(room.writers.clone()));
+        if let Err(e) = room.way.set_writer(&root, &id, own) {
+            self.notice = Some(e);
         }
     }
 
@@ -1640,8 +1688,7 @@ impl App {
             return;
         };
         room.connection.remove(who);
-        let account = room.accounts.iter().find(|(own, _)| *own == who);
-        if let Some((_, account)) = account.filter(|_| room.way.address().is_some()) {
+        if let Some(account) = room.account(who).filter(|_| room.way.address().is_some()) {
             let id = account.id.clone();
             self.ask_accounts(move |way| way.block(&id, true));
         }
@@ -1670,10 +1717,40 @@ impl App {
 
     /// Changes what the accounts know about the room, and shows that.
     fn ask_accounts(&mut self, change: impl FnOnce(&Way) -> Result<(), String> + Send + 'static) {
+        self.ask_info(change, false);
+    }
+
+    /// Looks again and again what the accounts know, as the owner can also change it on the web page.
+    fn watch_info(&mut self) {
         let number = self.online.number;
-        let Some(way) = self.online.room.as_ref().map(|room| room.way.clone()) else {
+        self.spawn_after(LOOK_EVERY, move || {
+            Message::Then(Box::new(move |app, _| {
+                if number != app.online.number {
+                    return;
+                }
+                let Some(room) = &app.online.room else {
+                    return;
+                };
+                if room.online && room.info.is_some() {
+                    app.ask_info(|_| Ok(()), true);
+                }
+                app.watch_info();
+            }))
+        });
+    }
+
+    /// `quiet` is for what the user has not asked for.
+    fn ask_info(
+        &mut self,
+        change: impl FnOnce(&Way) -> Result<(), String> + Send + 'static,
+        quiet: bool,
+    ) {
+        let number = self.online.number;
+        let Some(room) = &mut self.online.room else {
             return;
         };
+        room.infos += 1;
+        let (way, asked) = (room.way.clone(), room.infos);
         let work = move || {
             let changed = change(&way);
             (changed, way.info())
@@ -1687,6 +1764,8 @@ impl App {
             };
             let info = changed.and(info);
             match info {
+                // Another question came after this one.
+                Ok(_) if asked != room.infos => {}
                 Ok(info) => {
                     // The server only learns this with a new ticket.
                     let is_open = |info: &RoomInfo| info.access == Joining::Anyone;
@@ -1699,6 +1778,7 @@ impl App {
                     }
                     room.info = Some(info);
                 }
+                Err(_) if quiet => {}
                 Err(e) => app.notice = Some(e),
             }
         });
@@ -1977,8 +2057,7 @@ fn person_row(room: &Room, who: Who, k: &Kit) -> Option<El> {
         OWNER => "owner",
         _ => "",
     };
-    let account = room.accounts.iter().filter(|_| !is_agent);
-    let account = account.clone().find(|(own, _)| *own == who.0);
+    let account = room.account(who.0).filter(|_| !is_agent);
     let place = room.places.get(&who).map(|place| place.path.clone());
     let color = color_of(person).alpha(if is_agent { 0.5 } else { 1.0 });
     let small = |label: String| text(label).font(k.ty.small).truncate().min_w(0.0);
@@ -1987,7 +2066,7 @@ fn person_row(room: &Room, who: Who, k: &Kit) -> Option<El> {
         .gap(6.0)
         .center_y()
         .child(small(name).color(k.c.text_base))
-        .children(account.map(|(_, account)| {
+        .children(account.map(|account| {
             // Everybody can choose any name, but not this one.
             small(format!("@{}", account.name))
                 .color(k.c.text_muted)
@@ -2013,6 +2092,20 @@ fn person_row(room: &Room, who: Who, k: &Kit) -> Option<El> {
             .build(k)
             .key(format!("room-remove-{id}"))
     });
+    let writes = (room.owns && !is_me && account.is_some()).then(|| {
+        let (id, on) = (who.0, room.lets_write(who.0));
+        let help = match on {
+            true => format!("{} can write. Click to let them only read", person.name),
+            false => format!("{} can only read. Click to let them write", person.name),
+        };
+        Button::new(if on { "Writes" } else { "Reads" })
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help(help)
+            .on_press(move |app: &mut App, _: &mut Tx| app.set_writes(id, !on))
+            .build(k)
+            .key(format!("room-writes-{id}"))
+    });
     let line = row()
         .key(key)
         .w_full()
@@ -2023,6 +2116,7 @@ fn person_row(room: &Room, who: Who, k: &Kit) -> Option<El> {
         .center_y()
         .child(mark(color, 8.0))
         .child(words)
+        .children(writes)
         .children(remove);
     Some(match goes {
         true => line
@@ -2106,22 +2200,49 @@ fn typed(app: &App, label: &'static str, enter: fn(&mut App), k: &Kit) -> El {
 /// Who may join, for the owner of a room on a server with accounts.
 fn joining_part(app: &App, info: &RoomInfo, k: &Kit) -> El {
     let small = |label: String| text(label).font(k.ty.small).color(k.c.text_faint).wrap();
-    let choices = [Joining::Anyone, Joining::Accounts, Joining::Chosen];
-    let at = choices.iter().position(|choice| *choice == info.access);
-    let control = SegmentedControl::new(&["All", "Users", "List"], at);
-    let control = match at {
-        Some(at) => control.segment_active_fill(at, k.c.layer_04),
-        None => control,
-    };
-    let control = control
-        .label("Who can join")
-        .fit()
-        .flat()
-        .on_pick(move |app: &mut App, index, _| {
-            app.set_joining(choices[index]);
-        })
-        .build(k)
-        .key("room-joining");
+    // The same words as on the web page of kod.cafe, as it is the same setting.
+    let choices = [
+        (Joining::Anyone, "Everybody with the link"),
+        (Joining::Accounts, "Everybody with an account"),
+        (Joining::Friends, "Your friends"),
+        (Joining::Chosen, "Only people on the list"),
+    ];
+    let choices = choices
+        .into_iter()
+        .enumerate()
+        .map(|(index, (access, name))| {
+            let is_on = access == info.access;
+            row()
+                .key(format!("joining-{index}"))
+                .role("radio")
+                .label(name)
+                .a11y_selected(is_on)
+                .w_full()
+                .h(24.0)
+                .px(8.0)
+                .center_y()
+                .fill(if is_on { k.c.layer_04 } else { k.c.layer_02 })
+                .hover(k.c.hover)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |app: &mut App, _: &mut Tx| {
+                    if !is_on {
+                        app.set_joining(access);
+                    }
+                })
+                .child(
+                    text(name)
+                        .font(k.ty.small)
+                        .color(if is_on { k.c.text_base } else { k.c.text_muted })
+                        .truncate()
+                        .min_w(0.0),
+                )
+        });
+    let control = col()
+        .key("room-joining")
+        .role("radiogroup")
+        .label("Who may enter")
+        .w_full()
+        .children(choices);
     let row_of = |name: &str,
                   help: &str,
                   key: String,
@@ -2156,16 +2277,8 @@ fn joining_part(app: &App, info: &RoomInfo, k: &Kit) -> El {
         .key("room-accounts")
         .w_full()
         .gap(6.0)
-        .child(small("Who can join".into()))
-        .child(control)
-        .child(small(
-            match info.access {
-                Joining::Anyone => "Everybody with the link",
-                Joining::Accounts => "With the link and an account",
-                Joining::Chosen => "With the link, if you let them in here",
-            }
-            .into(),
-        ));
+        .child(small("Who may enter".into()))
+        .child(control);
     if info.access == Joining::Chosen {
         for user in &info.people {
             let (name, key) = (&user.username, format!("chosen-{}", user.id));

@@ -313,7 +313,7 @@ impl Tools {
         text: Digest,
     ) -> Result<(), &'static str> {
         if !files.can_write(who) {
-            return Err("guests can only read here");
+            return Err("you can only read here");
         }
         if !servers.on {
             return Err("the owner doesn't let programs run for guests");

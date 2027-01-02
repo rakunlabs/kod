@@ -400,6 +400,8 @@ Commits of the owner name the guests who have changed the files in them, with `C
 
 The panel is also where the owner decides, while the room is open, whether guests can write and what their agents may do.
 
+For a guest with an account, `Writes` or `Reads` beside the name changes that for this person only. kod remembers it for the folder, in `online/writers.json` next to the settings file, so it also holds the next time. It counts from the moment they come in, and no server can change it. Guests without an account can do what everybody can, as nobody can tell whether they are the same person again. So if everybody with the link may enter, somebody who may only read could come back without their account.
+
 #### Agents in a room
 
 Everybody can bring their own [agents](#ai-agents), also several. An agent of a guest reads, edits, creates, saves and searches files in the room through the kod of that guest, so it needs no copy of the project. It can ask the language servers of the room too. Others see it as `Ada / OpenCode` where it has just changed something. If no window has the folder of the agent open, `kod mcp` uses the window that is in a room.
@@ -424,9 +426,9 @@ kod host ~/projects/shop
 
 It prints the link, which stays the same the next time. Changes are saved a second after somebody has typed, and what other programs change on the disk, such as `git pull`, is merged with what people are writing. When it stops, guests can go on in the files that they have open, and their changes are merged when it is back. `--read-only`, `--agents`, `--no-copies`, `--server`, `--trust` and `--new-link` are its options. Language servers and git only run if you have trusted the folder in a window, or with `--trust`.
 
-Anybody who has the link can come in as long as it runs. There is no list of people who may join yet.
+Anybody who has the link can come in as long as it runs. On a server with accounts, choose who may enter on its web page, such as under `Rooms` at `kod.cafe`.
 
-`kod host` also prints the address of a page for the browser, such as `http://127.0.0.1:41873/#...`. It shows who is in the room and the link, removes people, and changes what guests may do until `kod host` ends. Only the same computer can open it, and only with the whole address. To open it from another one, choose a port and go through SSH: run `kod host --port 4480` there and `ssh -L 4480:127.0.0.1:4480 SERVER` here, and open the address that it has printed. `--no-page` goes without the page.
+`kod host` also prints the address of a page for the browser, such as `http://127.0.0.1:41873/#...`. It shows who is in the room and the link, removes people, and changes what guests may do until `kod host` ends. What you choose for a single account stays. Only the same computer can open it, and only with the whole address. To open it from another one, choose a port and go through SSH: run `kod host --port 4480` there and `ssh -L 4480:127.0.0.1:4480 SERVER` here, and open the address that it has printed. `--no-page` goes without the page.
 
 In a terminal, `kod host --people ~/projects/shop` shows who is in the room that is open, and `kod host --remove Bob ~/projects/shop` removes somebody. That changes the link, also for the next start, so that they can't come back. The others who are in the room stay, but whoever is not there at that moment needs the new link. `--new-link` makes a new room instead, and keeps everybody out who only has the old link. On Windows, run it in WSL, as kod for Windows doesn't write to the terminal.
 
@@ -453,7 +455,7 @@ With `--admin-key-file FILE`, whoever has the key in that file can see which roo
 curl -H "Authorization: Bearer $(cat admin.key)" http://127.0.0.1:4455/admin/v1/rooms
 ```
 
-kod asks for the password when you open a room, or opens your browser to sign in. With accounts, the owner chooses in the panel who can join: everybody with the link, everybody with an account, or a list of users. The panel shows the account of each guest behind an `@`, and removing somebody also keeps their account out. For `kod host`, run `kod login` first.
+kod asks for the password when you open a room, or opens your browser to sign in. With accounts, the owner chooses in the panel who may enter: everybody with the link, everybody with an account, friends, or a list of users. On `kod.cafe`, the same setting is under `Rooms`, where you also find your friends. Whoever may not enter any more has to leave. The panel shows the account of each guest behind an `@`, and removing somebody also keeps their account out. For `kod host`, run `kod login` first.
 
 Passwords and accounts are in `online/servers.json` next to the settings file, which only you can read.
 

@@ -13,9 +13,11 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use kod_room::{Person, Rights};
+use kod_room::{Account, Person, Rights};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::accounts::Writers;
 
 #[derive(Clone, Serialize)]
 pub struct Shown {
@@ -27,12 +29,18 @@ pub struct Shown {
     pub people: Vec<Person>,
     pub rights: Rights,
     pub copies: bool,
+    /// Who has an account, by the numbers of the people.
+    pub accounts: Vec<(u32, Account)>,
+    /// Who may do something else than the others, by the ids of the accounts.
+    pub writers: Writers,
 }
 
 /// What somebody has done on the page.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
     Remove(u32),
+    /// `None` is the same as for everybody.
+    Writes(u32, Option<bool>),
     Rights(Rights),
     Copies(bool),
 }
@@ -41,7 +49,8 @@ struct Inner {
     shown: Mutex<Shown>,
     /// The hash of the token. Comparing hashes tells nobody how much of a guess was right.
     token: [u8; 32],
-    act: Box<dyn Fn(Act) + Send + Sync>,
+    /// Returns who may do something else now, if that was changed.
+    act: Box<dyn Fn(Act) -> Option<Writers> + Send + Sync>,
 }
 
 #[derive(Clone)]
@@ -65,7 +74,7 @@ impl Page {
     pub fn start(
         listener: TcpListener,
         shown: Shown,
-        act: impl Fn(Act) + Send + Sync + 'static,
+        act: impl Fn(Act) -> Option<Writers> + Send + Sync + 'static,
     ) -> Result<(Self, String), String> {
         let mut token = [0_u8; 32];
         getrandom::fill(&mut token).map_err(|e| e.to_string())?;
@@ -105,6 +114,7 @@ fn routes(page: &Page) -> Router {
     let api = Router::new()
         .route("/state", get(state))
         .route("/remove", post(remove))
+        .route("/writes", post(writes))
         .route("/rights", post(rights))
         .route("/copies", post(copies))
         .route_layer(middleware::from_fn_with_state(page.clone(), check));
@@ -162,13 +172,35 @@ struct Who {
     name: String,
 }
 
-async fn remove(State(page): State<Page>, Json(who): Json<Who>) -> StatusCode {
-    let is_here = {
-        let shown = page.0.shown();
+impl Page {
+    fn is_here(&self, who: &Who) -> bool {
+        let shown = self.0.shown();
         let mut people = shown.people.iter();
         people.any(|own| own.id == who.id && own.name == who.name)
+    }
+}
+
+#[derive(Deserialize)]
+struct Writes {
+    #[serde(flatten)]
+    who: Who,
+    write: bool,
+}
+
+async fn writes(State(page): State<Page>, Json(wanted): Json<Writes>) -> StatusCode {
+    if !page.is_here(&wanted.who) {
+        return StatusCode::NOT_FOUND;
+    }
+    let own = (wanted.write != page.0.shown().rights.write).then_some(wanted.write);
+    let Some(writers) = (page.0.act)(Act::Writes(wanted.who.id, own)) else {
+        return StatusCode::CONFLICT;
     };
-    if !is_here {
+    page.change(|shown| shown.writers = writers);
+    StatusCode::NO_CONTENT
+}
+
+async fn remove(State(page): State<Page>, Json(who): Json<Who>) -> StatusCode {
+    if !page.is_here(&who) {
         return StatusCode::NOT_FOUND;
     }
     (page.0.act)(Act::Remove(who.id));
@@ -214,9 +246,18 @@ mod tests {
                 agents: Access::Write,
             },
             copies: true,
+            accounts: Vec::new(),
+            writers: Writers::new(),
         };
         let (sender, acts) = channel();
-        let act = move |act| sender.send(act).unwrap();
+        let act = move |act| {
+            let writers = match &act {
+                Act::Writes(_, own) => Some(own.map(|on| ("eve".into(), on)).into_iter().collect()),
+                _ => None,
+            };
+            sender.send(act).unwrap();
+            writers
+        };
         let (_page, address) = Page::start(listen(0).unwrap(), shown, act).unwrap();
         let (at, token) = address
             .strip_prefix("http://")
@@ -251,6 +292,15 @@ mod tests {
         let other = r#"{"id":2,"name":"Bob"}"#;
         assert_eq!(ask("POST /api/remove", token, other).0, "404");
         assert_eq!(ask("POST /api/remove", token, eve).0, "204");
+        for (name, status) in [("Bob", "404"), ("Eve", "204")] {
+            let body = format!(r#"{{"id":2,"name":"{name}","write":false}}"#);
+            assert_eq!(ask("POST /api/writes", token, &body).0, status);
+        }
+        assert!(
+            ask("GET /api/state", token, "")
+                .1
+                .contains(r#""writers":{"eve":false}"#)
+        );
         assert_eq!(ask("POST /api/copies", token, "false").0, "204");
         let rights = r#"{"write":false,"agents":"off"}"#;
         assert_eq!(ask("POST /api/rights", token, rights).0, "204");
@@ -262,7 +312,12 @@ mod tests {
         let acts: Vec<_> = acts.try_iter().collect();
         assert_eq!(
             acts,
-            [Act::Remove(2), Act::Copies(false), Act::Rights(wanted)]
+            [
+                Act::Remove(2),
+                Act::Writes(2, Some(false)),
+                Act::Copies(false),
+                Act::Rights(wanted)
+            ]
         );
         assert!(
             ask("GET /api/state", token, "")

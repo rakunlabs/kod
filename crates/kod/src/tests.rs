@@ -5889,6 +5889,30 @@ fn a_server_can_have_accounts() {
         a.online.account_names() == ["bob"]
     });
 
+    // One account can be limited to reading, which is kept for the folder.
+    let writes = |app: &App| app.online.room.as_ref().unwrap().writes;
+    assert!(writes(&guest.state));
+    settle(&mut owner);
+    click(&mut owner, "room-writes-1");
+    wait_both(&mut owner, &mut guest, "only reading", |_, b| !writes(b));
+    let kept = || fs::read_to_string(ada.path().join("online/writers.json")).unwrap();
+    assert!(kept().contains(r#""id-bob": false"#));
+    settle(&mut owner);
+    click(&mut owner, "room-writes-1");
+    wait_both(&mut owner, &mut guest, "writing", |_, b| writes(b));
+    assert!(!kept().contains("bob"), "the same as for everybody");
+
+    // The owner can also choose on the web page who may enter.
+    fake.set_access("friends");
+    wait(&mut owner, "the change there", |app| {
+        joining(app) == Some(Joining::Friends)
+    });
+    settle(&mut owner);
+    click(&mut owner, "joining-1");
+    wait(&mut owner, "the change back", |app| {
+        joining(app) == Some(Joining::Accounts)
+    });
+
     // Another person without an account only gets in if the owner says so.
     let (_eve, mut other) = window_for(open(&[]), &server, "Eve");
     other.update(|app, _| app.ask_join(&link));

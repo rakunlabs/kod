@@ -18,6 +18,7 @@ mod servers;
 mod tools;
 
 pub use check::{read_place, read_update};
+pub use crypt::{Keys, open_letter, seal_letter};
 pub use files::{Left, is_visible, merge};
 pub use invite::{Invite, server as server_address};
 pub use message::{

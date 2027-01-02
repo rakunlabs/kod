@@ -21,6 +21,7 @@ mod guides;
 mod helpers;
 mod history;
 mod host;
+mod invitations;
 mod keys;
 mod lines;
 mod lint;

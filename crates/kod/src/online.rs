@@ -2,7 +2,7 @@
 //! the files. A guest has none of them on the disk, so their paths are in a folder that can't be.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -28,10 +28,11 @@ use rune_kit::{
     SegmentedControl, TextInput,
 };
 
-use crate::accounts::{Accounts, Joining, Need, RoomInfo, SignIn, Way, Writers};
+use crate::accounts::{Accounts, Joining, Need, RoomInfo, SignIn, User, Way, Writers};
 use crate::app::{App, Doc, DocId, Message, Place, Prompt};
 use crate::copies::Copying;
 use crate::guides::{PAD_X, PAD_Y};
+use crate::invitations::{self, Invitation, Inviting};
 use crate::picker::{PickerKind, Source};
 use crate::shared::Shared;
 use crate::view::TAB_BAR_HEIGHT;
@@ -78,9 +79,20 @@ pub struct Online {
     typed: TextEdit,
     password: TextEdit,
     /// The addresses with an account, and the names there.
-    signed_in: Vec<(String, String)>,
+    pub signed_in: Vec<(String, String)>,
     /// The browser is open to sign in.
     signing_in: bool,
+    /// Somebody looks for invitations.
+    pub watching: bool,
+    pub invitations: Vec<Invitation>,
+    /// By the addresses of the accounts.
+    pub friends: BTreeMap<String, Vec<User>>,
+    /// The codes of this computer, by the addresses of the accounts.
+    pub codes: BTreeMap<String, String>,
+    /// What [`Prompt::InviteFriend`] is about.
+    pub inviting: Option<Inviting>,
+    /// Where [`Self::asked`] comes from, if it is no link.
+    pub invited_by: Option<Invitation>,
 }
 
 pub struct Room {
@@ -140,6 +152,8 @@ pub struct Room {
     infos: u64,
     /// Who may do something else than the other guests, by the ids of the accounts.
     writers: Writers,
+    /// The friends who were invited to this room, by the ids of the accounts.
+    pub invited: BTreeMap<String, User>,
 }
 
 struct Opening {
@@ -240,6 +254,12 @@ impl Default for Online {
             password: TextEdit::new("").secure(),
             signed_in: Vec::new(),
             signing_in: false,
+            watching: false,
+            invitations: Vec::new(),
+            friends: BTreeMap::new(),
+            codes: BTreeMap::new(),
+            inviting: None,
+            invited_by: None,
         }
     }
 }
@@ -279,6 +299,18 @@ impl Room {
     /// Whether what is done here reaches the files.
     fn is_connected(&self) -> bool {
         self.owns || (self.online && self.me.is_some())
+    }
+
+    pub fn invite(&self) -> &Invite {
+        &self.invite
+    }
+
+    pub fn accounts_address(&self) -> Option<String> {
+        self.way.address()
+    }
+
+    pub fn has_account(&self, id: &str) -> bool {
+        self.accounts.iter().any(|(_, own)| own.id == id)
     }
 
     fn account(&self, who: u32) -> Option<&Account> {
@@ -450,7 +482,13 @@ impl App {
     }
 
     /// Asks whether to go into a room.
+    pub fn forget_asked_room(&mut self) {
+        self.online.asked = None;
+        self.online.invited_by = None;
+    }
+
     pub fn ask_join(&mut self, link: &str) {
+        self.online.invited_by = None;
         match Invite::parse(link) {
             _ if self.online.room.is_some() => {
                 self.notice = Some("This window is in a room already".into());
@@ -479,6 +517,7 @@ impl App {
     fn turn_on(&mut self) {
         if !self.config.settings.online {
             self.change_setting("online", true);
+            self.watch_invitations();
         }
     }
 
@@ -528,6 +567,7 @@ impl App {
         let Some(invite) = self.online.asked.take() else {
             return;
         };
+        self.took_invitation();
         self.turn_on();
         let way = Way::new(self.accounts(), &invite.server);
         let (hello, on_event) = (self.hello(), self.on_event());
@@ -588,6 +628,7 @@ impl App {
             info: None,
             infos: 0,
             writers: Writers::new(),
+            invited: BTreeMap::new(),
         });
     }
 
@@ -634,7 +675,10 @@ impl App {
                     self.forget_remote(|_| true);
                 }
             }
-            Event::Invite(invite) => room.invite = invite,
+            Event::Invite(invite) => {
+                room.invite = invite;
+                self.invite_again();
+            }
             Event::Message(message) => self.room_says(message, tx),
             // This is for rooms without a window.
             Event::People(_) => {}
@@ -1684,9 +1728,12 @@ impl App {
     }
 
     fn remove_person(&mut self, who: u32) {
-        let Some(room) = &self.online.room else {
+        let Some(room) = &mut self.online.room else {
             return;
         };
+        // The link changes, and they must not get the new one.
+        let id = room.account(who).map(|account| account.id.clone());
+        id.and_then(|id| room.invited.remove(&id));
         room.connection.remove(who);
         if let Some(account) = room.account(who).filter(|_| room.way.address().is_some()) {
             let id = account.id.clone();
@@ -1694,17 +1741,22 @@ impl App {
         }
     }
 
-    fn accounts(&self) -> Option<Accounts> {
+    pub fn accounts(&self) -> Option<Accounts> {
         self.config.dir().map(Accounts::new)
     }
 
     pub fn load_accounts(&mut self) {
         let accounts = self.accounts();
         self.online.signed_in = accounts.map(|own| own.signed_in()).unwrap_or_default();
+        let online = &mut self.online;
+        let is_in = |address: &str| online.signed_in.iter().any(|(own, _)| own == address);
+        online.invitations.retain(|one| is_in(one.address()));
+        online.friends.retain(|address, _| is_in(address));
+        online.codes.retain(|address, _| is_in(address));
     }
 
     /// Does something elsewhere, and then goes on here.
-    fn work<T: Send + 'static>(
+    pub fn work<T: Send + 'static>(
         &mut self,
         work: impl FnOnce() -> T + Send + 'static,
         go_on: impl FnOnce(&mut App, T, &mut Tx) + Send + 'static,
@@ -1849,6 +1901,7 @@ impl App {
         self.load_accounts();
         match done {
             Ok(()) => {
+                self.watch_invitations();
                 if let Some(room) = self.online.room.as_ref().filter(|room| !room.online) {
                     room.connection.connect_again();
                 }
@@ -2009,6 +2062,14 @@ pub fn button(app: &App, k: &Kit) -> Option<El> {
         return None;
     }
     let (color, label, help) = match &app.online.room {
+        None if !app.online.invitations.is_empty() => {
+            let count = app.online.invitations.len();
+            let label = match count {
+                1 => "1 invitation".to_owned(),
+                _ => format!("{count} invitations"),
+            };
+            (k.c.info.icon, label, String::new())
+        }
         None => (k.c.text_faint, "Not in a room".to_owned(), String::new()),
         Some(room) if room.is_ready() => {
             let count = room.people.len().max(1);
@@ -2356,6 +2417,7 @@ pub fn panel(app: &App, k: &Kit) -> El {
             .w_full()
             .padding(12.0)
             .gap(8.0)
+            .children(invitations::received(app, k))
             .child(small(about.into()))
             .child(button(Command::CreateRoom, "Create Room"))
             .child(button(Command::JoinRoom, "Join Room"))
@@ -2367,6 +2429,11 @@ pub fn panel(app: &App, k: &Kit) -> El {
                     .pt(8.0)
                     .gap(6.0)
                     .child(small(format!("You are {name} at {address}")))
+                    .children(app.online.codes.get(address).map(|code| {
+                        small(format!("This computer has the code\n{code}")).help(
+                            "Friends who invite you can compare this code, to be sure that only you get the invitation",
+                        )
+                    }))
                     .child(
                         Button::new("Sign Out")
                             .variant(ButtonVariant::Neutral)
@@ -2404,6 +2471,7 @@ pub fn panel(app: &App, k: &Kit) -> El {
                 .filter_map(|own| person_row(room, own, k)),
         );
     }
+    people = people.children(invitations::friends(app, k));
     let people = col()
         .key("people-list")
         .w_full()

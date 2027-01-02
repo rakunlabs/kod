@@ -195,6 +195,14 @@ All of it is below `ACCOUNTS/api/kod/v1`, takes and gives JSON, and needs `Autho
 | `PUT /rooms/ROOM/blocked/ID` | Keeps an account out, whatever `access` says |
 | `DELETE /rooms/ROOM/blocked/ID` | Takes that back |
 | `POST /tickets` | `{"room", "role", "relay"}` gives `{"ticket"}` |
+| `GET /friends` | `{"friends": [USER]}`, and more that kod doesn't use |
+| `GET /friends/ID/keys` | The public keys of the computers of a friend |
+| `GET /invitations?key=KEY` | Those that this computer can read: `[{"from": USER, "room", "box"}]`. Also says that the account uses kod on it |
+| `DELETE /invitations/ROOM` | Refuses one |
+| `PUT /rooms/ROOM/invitations/ID` | Invites a friend: `{"boxes": {KEY: BOX}}`. Lets them in, also if `access` is `chosen` |
+| `DELETE /devices/KEY` | Forgets a computer of one's own |
+
+Accounts without friends and invitations answer with 404, and kod doesn't show them then.
 
 `access` says who gets a ticket for a guest:
 
@@ -211,5 +219,14 @@ All of it is below `ACCOUNTS/api/kod/v1`, takes and gives JSON, and needs `Autho
 - What guests may do in the room is not known here. The kod of the owner decides it, also for single accounts.
 - Neither the name of the project nor the link is sent.
 - Removing somebody from a room for good needs both: blocking the account, and a new secret in the link.
+
+### Invitations
+
+The link has the key of the room in it, so the accounts must not see it. kod encrypts it for each computer of the friend:
+
+- Each computer has a Curve25519 key for each address of accounts. The private one never leaves it. `KEY` is the public one in base64url without `=`.
+- `BOX` is one message of `Noise_X_25519_ChaChaPoly_BLAKE2s` in the same form. Its prologue is `kod invitation`, the address of the accounts and the name of the room, each in a line of its own. So it can't be used for anything else, and the friend learns the key that it comes from.
+- In it is `{"link", "project"}` as JSON. kod refuses it if the link is for another room.
+- The accounts say which keys a friend has, and could lie. So kod asks the user before it encrypts for a key that is new, and says so for an invitation from one. Both show a code: the first 10 bytes of the SHA-256 of the key, in base32.
 
 A request that fails has a fitting status and `{"error": "a_short_name", "message": "What to show to the user"}`. 401 means that the user has to sign in again, 403 that they may not do it, and 404 that there is no such room or user.

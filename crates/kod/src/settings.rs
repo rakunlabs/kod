@@ -312,6 +312,7 @@ impl App {
         self.reload_settings();
         self.reload_shortcuts();
         self.load_accounts();
+        self.watch_invitations();
     }
 
     /// Reads the settings again. Settings with a mistake leave the ones in use alone.
@@ -355,6 +356,9 @@ impl App {
             Keys::Vim => Style::Vim,
             Keys::Helix => Style::Helix,
         });
+        if !old.online {
+            self.watch_invitations();
+        }
         if old.lint != self.config.settings.lint {
             self.restart_linters();
             for doc in &mut self.docs {

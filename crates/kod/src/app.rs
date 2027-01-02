@@ -427,6 +427,8 @@ pub enum Prompt {
     CreateRoom,
     /// Whether to go into [`Online::asked`].
     JoinRoom,
+    /// Whether the computers of [`Online::inviting`] may read the invitation.
+    InviteFriend,
 }
 
 /// Something to do in the window.
@@ -2332,7 +2334,8 @@ impl App {
             Some(Prompt::Rebase) => self.scm.onto = None,
             Some(Prompt::DeleteStash) => self.scm.asked_stash = None,
             Some(Prompt::Trust) => self.answer_trust(false, tx),
-            Some(Prompt::JoinRoom) => self.online.asked = None,
+            Some(Prompt::JoinRoom) => self.forget_asked_room(),
+            Some(Prompt::InviteFriend) => self.online.inviting = None,
             _ => {}
         }
     }
@@ -2365,6 +2368,7 @@ impl App {
             Some(Prompt::Trust) => self.answer_trust(true, tx),
             Some(Prompt::CreateRoom) => self.create_room(true),
             Some(Prompt::JoinRoom) => self.join_asked(),
+            Some(Prompt::InviteFriend) => self.invite_asked(true),
             None => {}
         }
     }
@@ -2396,7 +2400,8 @@ impl App {
             Some(Prompt::Overwrite(id)) => self.reload(id),
             Some(Prompt::Trust) => self.answer_trust(false, tx),
             Some(Prompt::CreateRoom) => self.create_room(false),
-            Some(Prompt::JoinRoom) => self.online.asked = None,
+            Some(Prompt::JoinRoom) => self.forget_asked_room(),
+            Some(Prompt::InviteFriend) => self.invite_asked(false),
             None => {}
         }
     }

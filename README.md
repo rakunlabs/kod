@@ -398,6 +398,10 @@ The files stay on the computer of the owner, and so do git, language servers and
 
 Commits of the owner name the guests who have changed the files in them, with `Co-authored-by`. This needs their email address, which each guest puts under `Email for commits` in the settings (`commit_email`). Use the one of your GitHub account so that the commit shows up there too. Anybody who can see the commit can see the address, so GitHub also has a `noreply` one for this. The git panel shows who will be named, and you can turn it off for a commit. What agents of a guest write counts for that guest.
 
+Friends don't need a link. If you have an account at `kod.cafe`, add friends on its page `Friends`. Then the panel of your room lists them with `Invite`, and the invitation shows up in their kod, where the button in the title bar says so. They have to be signed in there, which happens when somebody creates or joins a room for the first time.
+
+The invitation is encrypted for the computers of your friend, so the server can't read it. kod asks you before it sends one to a computer that is new, and shows its code. To be sure that it belongs to your friend and not to somebody who controls the server, let them read out the code from their panel. Removing somebody changes the link, and the other friends you have invited get the new one by themselves while the room is open.
+
 The panel is also where the owner decides, while the room is open, whether guests can write and what their agents may do.
 
 For a guest with an account, `Writes` or `Reads` beside the name changes that for this person only. kod remembers it for the folder, in `online/writers.json` next to the settings file, so it also holds the next time. It counts from the moment they come in, and no server can change it. Guests without an account can do what everybody can, as nobody can tell whether they are the same person again. So if everybody with the link may enter, somebody who may only read could come back without their account.

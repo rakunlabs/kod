@@ -32,6 +32,7 @@ use crate::find;
 use crate::folds;
 use crate::git;
 use crate::guides;
+use crate::invitations::Inviting;
 use crate::keys;
 use crate::long;
 use crate::lsp::{Origin, Show, What};
@@ -390,7 +391,7 @@ fn sidebar(app: &App, k: &Kit) -> El {
         )
 }
 
-fn folder_name(path: &Path) -> String {
+pub fn folder_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
@@ -1792,6 +1793,8 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
             )
         }
         Prompt::JoinRoom => {
+            let about = app.online.invited_by.as_ref();
+            let about = about.map(|one| one.about() + "\n\n").unwrap_or_default();
             let server = app
                 .online
                 .asked
@@ -1799,19 +1802,33 @@ fn prompt_dialog(app: &App, prompt: Prompt, k: &Kit, layer: &mut Vec<El>) {
                 .map(|invite| invite.server.as_str());
             (
                 "Join the room?".into(),
-                format!(
-                    "You connect through {}. The others see your name, and where you are in the \
+                about
+                    + &format!(
+                        "You connect through {}. The others see your name, and where you are in the \
                      files. What you write goes into the files of the owner. The room takes the \
                      place of the folder in this window.",
-                    server.unwrap_or_default()
-                ),
+                        server.unwrap_or_default()
+                    ),
                 "",
                 "Join",
             )
         }
+        Prompt::InviteFriend => {
+            let inviting = app.online.inviting.as_ref();
+            let name = inviting.map_or("", |own| &own.friend.username);
+            (
+                format!("Invite {name}?"),
+                inviting.map(Inviting::about).unwrap_or_default(),
+                match inviting.is_some_and(Inviting::has_known) {
+                    true => "Only Known Computers",
+                    false => "",
+                },
+                "Invite",
+            )
+        }
     };
     let trust = prompt == Prompt::Trust;
-    let plain = trust || prompt == Prompt::CreateRoom;
+    let plain = trust || matches!(prompt, Prompt::CreateRoom | Prompt::InviteFriend);
     // These can come while the user types, or can't be undone.
     let careful = matches!(
         prompt,

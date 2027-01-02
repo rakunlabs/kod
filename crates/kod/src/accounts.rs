@@ -100,7 +100,7 @@ struct Known {
 }
 
 #[derive(Debug)]
-enum Failed {
+pub enum Failed {
     /// The user has to sign in again.
     SignedOut,
     Status(u16, String),
@@ -108,7 +108,7 @@ enum Failed {
 }
 
 impl Failed {
-    fn text(self) -> String {
+    pub fn text(self) -> String {
         match self {
             Self::SignedOut => "You have to sign in first".into(),
             Self::Status(_, text) | Self::Other(text) => text,
@@ -178,7 +178,7 @@ fn is_safe(address: &str) -> bool {
 /// Where accounts are signed in, and which servers have which password.
 #[derive(Clone)]
 pub struct Accounts {
-    dir: PathBuf,
+    pub dir: PathBuf,
 }
 
 impl Accounts {
@@ -194,7 +194,7 @@ impl Accounts {
 
     /// Several windows use the same file. One that renews a token must not have an old one, as the
     /// accounts would take that for a stolen one.
-    fn lock(&self) -> Result<File, String> {
+    pub fn lock(&self) -> Result<File, String> {
         let failed = |e: io::Error| format!("Could not keep the account: {e}");
         create_private(&self.dir).map_err(failed)?;
         let lock = File::create(self.dir.join("servers.lock")).map_err(failed)?;
@@ -236,6 +236,7 @@ impl Accounts {
 
     /// Forgets an account, also there.
     pub fn sign_out(&self, address: &str) -> Result<(), String> {
+        self.forget_computer(address);
         let tokens = self.known().accounts.remove(address);
         self.change(|known| drop(known.accounts.remove(address)))?;
         if let Some(tokens) = tokens
@@ -280,7 +281,7 @@ impl Accounts {
         Ok(access)
     }
 
-    fn ask(
+    pub fn ask(
         &self,
         address: &str,
         method: &str,
@@ -830,6 +831,10 @@ pub mod tests {
         rooms: Mutex<BTreeMap<String, FakeRoom>>,
         /// The names, by the tokens that hold.
         tokens: Mutex<BTreeMap<String, String>>,
+        /// The keys by names. Everybody is a friend of all who have one.
+        computers: Mutex<BTreeMap<String, Vec<String>>>,
+        /// Who has invited whom to which room, and what only they can read.
+        invitations: Mutex<Vec<(String, String, String, Value)>>,
         pub renewed: AtomicUsize,
         _runtime: tokio::runtime::Runtime,
     }
@@ -937,6 +942,10 @@ pub mod tests {
                     "/api/kod/v1/rooms/{room}/people/{who}",
                     put(choose).delete(choose),
                 )
+                .route("/api/kod/v1/friends", get(friends))
+                .route("/api/kod/v1/friends/{id}/keys", get(keys))
+                .route("/api/kod/v1/invitations", get(invitations))
+                .route("/api/kod/v1/rooms/{room}/invitations/{id}", put(invite))
                 .with_state(Arc::clone(&held));
             runtime.spawn(async move { axum::serve(listener, routes).await });
             let fake = Arc::new(Self {
@@ -944,6 +953,8 @@ pub mod tests {
                 key: SigningKey::from_bytes(&[5; 32]),
                 rooms: Mutex::default(),
                 tokens: Mutex::default(),
+                computers: Mutex::default(),
+                invitations: Mutex::default(),
                 renewed: AtomicUsize::new(0),
                 _runtime: runtime,
             });
@@ -987,6 +998,57 @@ pub mod tests {
         Ok(Json(
             json!({ "id": format!("id-{name}"), "username": name }),
         ))
+    }
+
+    async fn friends(State(held): State<Held>, headers: HeaderMap) -> Result<Json<Value>, Answer> {
+        let fake = fake(&held);
+        let name = fake.user(&headers)?;
+        let computers = fake.computers.lock().unwrap();
+        let friends = computers.keys().filter(|own| **own != name);
+        let friends = friends.map(|own| json!({ "id": format!("id-{own}"), "username": own }));
+        Ok(Json(json!({ "friends": friends.collect::<Vec<_>>() })))
+    }
+
+    async fn keys(State(held): State<Held>, Part(id): Part<String>) -> Json<Value> {
+        let name = id.strip_prefix("id-").unwrap();
+        Json(json!(fake(&held).computers.lock().unwrap()[name]))
+    }
+
+    async fn invitations(
+        State(held): State<Held>,
+        headers: HeaderMap,
+        uri: axum::http::Uri,
+    ) -> Result<Json<Value>, Answer> {
+        let fake = fake(&held);
+        let name = fake.user(&headers)?;
+        let key = uri.query().and_then(|own| own.strip_prefix("key="));
+        let key = &key.unwrap().to_owned();
+        let mut computers = fake.computers.lock().unwrap();
+        let own = computers.entry(name.clone()).or_default();
+        if !own.contains(key) {
+            own.push(key.clone());
+        }
+        let all = fake.invitations.lock().unwrap();
+        let sent = all.iter().filter(|(_, to, _, _)| *to == name);
+        let sent = sent.map(|(from, _, room, boxes)| {
+            let from = json!({ "id": format!("id-{from}"), "username": from });
+            json!({ "from": from, "room": room, "box": boxes[key] })
+        });
+        Ok(Json(json!(sent.collect::<Vec<_>>())))
+    }
+
+    async fn invite(
+        State(held): State<Held>,
+        headers: HeaderMap,
+        Part((room, id)): Part<(String, String)>,
+        Json(sent): Json<Value>,
+    ) -> Result<StatusCode, Answer> {
+        let fake = fake(&held);
+        let (from, to) = (fake.user(&headers)?, id.strip_prefix("id-").unwrap());
+        let mut all = fake.invitations.lock().unwrap();
+        all.retain(|(_, own, at, _)| (&**own, at) != (to, &room));
+        all.push((from, to.into(), room, sent["boxes"].clone()));
+        Ok(StatusCode::NO_CONTENT)
     }
 
     async fn tickets(

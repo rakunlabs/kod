@@ -41,6 +41,45 @@ impl Keys {
     }
 }
 
+/// A single message, for which the other one doesn't have to be there. Whoever reads it learns the
+/// key of who has written it.
+const LETTER: &str = "Noise_X_25519_ChaChaPoly_BLAKE2s";
+/// The keys and the tags in it.
+const LETTER_HEAD: usize = 32 + 32 + 2 * TAG;
+
+fn letter<'a>(keys: &'a Keys, about: &'a [u8]) -> Result<Builder<'a>, String> {
+    let pattern = LETTER.parse().map_err(|e| format!("{e}"))?;
+    let builder = Builder::new(pattern).local_private_key(&keys.private);
+    let builder = builder.and_then(|b| b.prologue(about));
+    builder.map_err(|e| e.to_string())
+}
+
+/// Encrypts a text that only `to` can read, and only if it knows what it is about.
+pub fn seal_letter(
+    keys: &Keys,
+    to: &[u8; 32],
+    about: &[u8],
+    text: &[u8],
+) -> Result<Vec<u8>, String> {
+    let state = letter(keys, about)?.remote_public_key(to);
+    let state = state.and_then(Builder::build_initiator);
+    let mut state = state.map_err(|e| e.to_string())?;
+    let mut out = vec![0; text.len() + LETTER_HEAD];
+    let len = state.write_message(text, &mut out);
+    out.truncate(len.map_err(|e| e.to_string())?);
+    Ok(out)
+}
+
+/// Returns the key of who has written it, and the text.
+pub fn open_letter(keys: &Keys, about: &[u8], sealed: &[u8]) -> Option<([u8; 32], Vec<u8>)> {
+    let mut state = letter(keys, about).ok()?.build_responder().ok()?;
+    let mut text = vec![0; sealed.len()];
+    let len = state.read_message(sealed, &mut text).ok()?;
+    text.truncate(len);
+    let from = state.get_remote_static()?.try_into().ok()?;
+    Some((from, text))
+}
+
 /// What both sides say about their versions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fit {
@@ -191,6 +230,22 @@ mod tests {
             room: "room".into(),
             secret: [1; 32],
             owner: keys.public,
+        }
+    }
+
+    #[test]
+    fn only_one_computer_can_read_a_letter() {
+        let [ada, bob, eve] = [(); 3].map(|()| Keys::new().unwrap());
+        let sealed = seal_letter(&ada, &bob.public, b"room", b"the link").unwrap();
+        let (from, text) = open_letter(&bob, b"room", &sealed).unwrap();
+        assert_eq!((from, &*text), (ada.public, &b"the link"[..]));
+        assert!(open_letter(&eve, b"room", &sealed).is_none());
+        assert!(open_letter(&bob, b"another room", &sealed).is_none());
+        assert!(!sealed.windows(8).any(|part| part == b"the link"));
+        for at in 0..sealed.len() {
+            let mut changed = sealed.clone();
+            changed[at] ^= 1;
+            assert!(open_letter(&bob, b"room", &changed).is_none());
         }
     }
 

@@ -91,7 +91,8 @@ Messages are encrypted between the participants. The key is in the part of the l
 10. Passwords and accounts, see [Servers and accounts](protocol.md). *Done*, see `accounts.rs`. The accounts are in the repository [kod-cafe](https://github.com/rakunlabs/kod-cafe).
 11. An API for administrators of `kod-server`, see `admin.rs`. *Done.* `kod.cafe` has a page for it.
 12. A test of how much one `kod-server` can take, see below. *Done.*
-13. Several of them behind one address, once one is not enough.
+13. Friends, and invitations that only their computers can read, see `invitations.rs`. *Done.* `kod host` can't send them yet.
+14. Several of them behind one address, once one is not enough.
 
 ## How much one server can take
 

@@ -5913,6 +5913,59 @@ fn a_server_can_have_accounts() {
         joining(app) == Some(Joining::Accounts)
     });
 
+    // Friends get an invitation that only their computers can read.
+    let (eve, mut friend) = window_for(open(&[]), &server, "Eve");
+    signs_in(&mut friend, &eve, "eve");
+    wait_both(&mut owner, &mut friend, "the friend", |a, _| {
+        let mut friends = a.online.friends.values().flatten();
+        friends.any(|own| own.username == "eve")
+    });
+    settle(&mut owner);
+    assert!(owner.find("invite-id-bob").is_none(), "bob is here already");
+    click(&mut owner, "invite-id-eve");
+    wait(&mut owner, "the question", |app| {
+        app.prompt == Some(Prompt::InviteFriend)
+    });
+    let about = owner.state.online.inviting.as_ref().unwrap().about();
+    let codes: Vec<_> = friend.state.online.codes.values().cloned().collect();
+    assert!(codes.len() == 1 && about.contains(&codes[0]), "{about}");
+    settle(&mut owner);
+    click(&mut owner, "prompt-accept");
+    wait_both(&mut owner, &mut friend, "the invitation", |_, b| {
+        b.online.invitations.len() == 1
+    });
+    assert_eq!(friend.state.online.invitations[0].from.username, "ada");
+    friend.update(|app, _| app.online.pane.set_open(true));
+    settle(&mut friend);
+    let room = friend.state.online.invitations[0].invite.room.clone();
+    click(&mut friend, &format!("take-{room}"));
+    assert!(friend.state.online.invited_by.is_some());
+    settle(&mut friend);
+    click(&mut friend, "prompt-accept");
+    wait_both(&mut owner, &mut friend, "the friend in the room", |a, b| {
+        in_room(a) == Some(3) && in_room(b) == Some(3)
+    });
+    // They know each other now, so nobody is asked again.
+    let kept = |dir: &tempfile::TempDir, id: &str| {
+        let kept = fs::read_to_string(dir.path().join("online/computers.json")).unwrap();
+        kept.contains(id)
+    };
+    wait(&mut friend, "the key", |_| kept(&eve, "id-ada"));
+    assert!(kept(&ada, "id-eve"));
+    owner.update(|app, _| app.notice = None);
+    let again = owner.state.online.room.as_ref().unwrap().invited["id-eve"].clone();
+    owner.update(|app, _| app.invite_friend(again));
+    wait(&mut owner, "the second one", |app| {
+        assert!(app.prompt.is_none());
+        app.notice
+            .as_ref()
+            .is_some_and(|own| own.contains("eve has"))
+    });
+    drop(friend);
+    wait_both(&mut owner, &mut guest, "two again", |a, _| {
+        in_room(a) == Some(2)
+    });
+
     // Another person without an account only gets in if the owner says so.
     let (_eve, mut other) = window_for(open(&[]), &server, "Eve");
     other.update(|app, _| app.ask_join(&link));

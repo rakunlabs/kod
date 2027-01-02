@@ -32,7 +32,7 @@ use crate::accounts::{Accounts, Joining, Need, RoomInfo, SignIn, User, Way, Writ
 use crate::app::{App, Doc, DocId, Message, Place, Prompt};
 use crate::copies::Copying;
 use crate::guides::{PAD_X, PAD_Y};
-use crate::invitations::{self, Invitation, Inviting};
+use crate::invitations::{self, Friends, Invitation, Inviting};
 use crate::picker::{PickerKind, Source};
 use crate::shared::Shared;
 use crate::view::TAB_BAR_HEIGHT;
@@ -76,7 +76,7 @@ pub struct Online {
     /// The person whose name the pointer is on, and the view.
     hovered: Option<(DocId, Who)>,
     /// Whom to let in, as it is typed.
-    typed: TextEdit,
+    pub typed: TextEdit,
     password: TextEdit,
     /// The addresses with an account, and the names there.
     pub signed_in: Vec<(String, String)>,
@@ -86,7 +86,7 @@ pub struct Online {
     pub watching: bool,
     pub invitations: Vec<Invitation>,
     /// By the addresses of the accounts.
-    pub friends: BTreeMap<String, Vec<User>>,
+    pub friends: BTreeMap<String, Friends>,
     /// The codes of this computer, by the addresses of the accounts.
     pub codes: BTreeMap<String, String>,
     /// What [`Prompt::InviteFriend`] is about.
@@ -2070,6 +2070,13 @@ pub fn button(app: &App, k: &Kit) -> Option<El> {
             };
             (k.c.info.icon, label, String::new())
         }
+        None if app.friend_requests() > 0 => {
+            let label = match app.friend_requests() {
+                1 => "1 friend request".to_owned(),
+                count => format!("{count} friend requests"),
+            };
+            (k.c.info.icon, label, String::new())
+        }
         None => (k.c.text_faint, "Not in a room".to_owned(), String::new()),
         Some(room) if room.is_ready() => {
             let count = room.people.len().max(1);
@@ -2247,7 +2254,8 @@ fn need_part(app: &App, need: Need, k: &Kit) -> El {
     }
 }
 
-fn typed(app: &App, label: &'static str, enter: fn(&mut App), k: &Kit) -> El {
+/// A field for a username.
+pub fn typed(app: &App, label: &'static str, enter: fn(&mut App), k: &Kit) -> El {
     TextInput::new(&app.online.typed)
         .label(label)
         .placeholder(label)
@@ -2429,6 +2437,7 @@ pub fn panel(app: &App, k: &Kit) -> El {
                     .pt(8.0)
                     .gap(6.0)
                     .child(small(format!("You are {name} at {address}")))
+                    .children(invitations::account_friends(app, address, k))
                     .children(app.online.codes.get(address).map(|code| {
                         small(format!("This computer has the code\n{code}")).help(
                             "Friends who invite you can compare this code, to be sure that only you get the invitation",

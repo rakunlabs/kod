@@ -5849,6 +5849,52 @@ fn a_server_can_want_a_password() {
 }
 
 #[test]
+fn friends_can_be_found_without_the_web_page() {
+    use crate::accounts::{Accounts, tests::Fake};
+    let fake = Fake::start();
+    let server = RoomServer::start_with("127.0.0.1:0".parse().unwrap(), |at| fake.entry(at));
+    let (ada, mut one) = window_for(open(&[]), &server, "Ada");
+    let (bob, mut two) = window_for(open(&[]), &server, "Bob");
+    for (rt, dir, name) in [(&mut one, &ada, "ada"), (&mut two, &bob, "bob")] {
+        fake.sign_in(&Accounts::new(dir.path()), name);
+        rt.update(|app, _| {
+            app.has_signed_in(Ok(()));
+            app.online.pane.set_open(true);
+        });
+    }
+    let first = |app: &App| app.online.friends.values().next().cloned();
+    wait_both(&mut one, &mut two, "both", |a, b| {
+        let has = |app: &App| first(app).is_some_and(|own| own.friends.len() == 1);
+        has(a) && has(b)
+    });
+    // As if they didn't know each other.
+    for (name, known) in [("nobody", false), ("bob", true)] {
+        settle(&mut one);
+        click(&mut one, "room-typed");
+        type_text(&mut one, name);
+        press(&mut one, Key::Enter, Mods::NONE);
+        match known {
+            false => wait(&mut one, "the mistake", |app| {
+                app.notice
+                    .as_ref()
+                    .is_some_and(|own| own.contains("no such user"))
+            }),
+            true => wait_both(&mut one, &mut two, "the question", |a, b| {
+                first(a).is_some_and(|own| own.waiting.len() == 1) && b.friend_requests() == 1
+            }),
+        }
+    }
+    let notice = two.state.notice.clone().unwrap();
+    assert_eq!(notice, "ada wants to be your friend");
+    settle(&mut two);
+    click(&mut two, "PUT-id-ada");
+    wait_both(&mut one, &mut two, "friends", |a, b| {
+        let are = |app: &App| first(app).is_some_and(|own| own.friends.len() == 1);
+        are(a) && are(b) && b.friend_requests() == 0
+    });
+}
+
+#[test]
 fn a_server_can_have_accounts() {
     use crate::accounts::{Accounts, Joining, Need, tests::Fake};
     let fake = Fake::start();
@@ -5917,7 +5963,7 @@ fn a_server_can_have_accounts() {
     let (eve, mut friend) = window_for(open(&[]), &server, "Eve");
     signs_in(&mut friend, &eve, "eve");
     wait_both(&mut owner, &mut friend, "the friend", |a, _| {
-        let mut friends = a.online.friends.values().flatten();
+        let mut friends = a.online.friends.values().flat_map(|own| &own.friends);
         friends.any(|own| own.username == "eve")
     });
     settle(&mut owner);

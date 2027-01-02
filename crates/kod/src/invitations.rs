@@ -10,7 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use kod_core::session::write_private;
 use kod_room::{Invite, Keys, open_letter, seal_letter};
-use rune::{El, Tx, col, row, text};
+use rune::{El, TextEdit, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -97,10 +97,21 @@ impl Inviting {
     }
 }
 
+/// The friends of an account, and who wants to be one.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Friends {
+    pub friends: Vec<User>,
+    /// Who waits for an answer of the user.
+    pub asked: Vec<User>,
+    /// Whom the user has asked.
+    pub waiting: Vec<User>,
+}
+
 /// What the accounts at one address say.
 struct Found {
     invitations: Vec<Invitation>,
-    friends: Vec<User>,
+    friends: Friends,
     code: String,
 }
 
@@ -195,7 +206,7 @@ impl Accounts {
             invitations: sent
                 .filter_map(|one| self.read(address, &keys, one))
                 .collect(),
-            friends: serde_json::from_value(friends["friends"].clone()).unwrap_or_default(),
+            friends: serde_json::from_value(friends).unwrap_or_default(),
             code: code(&own),
         })
     }
@@ -326,10 +337,56 @@ impl App {
                 one.from.username, one.project
             ));
         }
+        let old = self.online.friends.get(&address);
+        let is_new = |one: &&User| !old.is_some_and(|old| old.asked.contains(one));
+        if let Some(one) = found.friends.asked.iter().find(is_new) {
+            self.notice = Some(format!("{} wants to be your friend", one.username));
+        }
         self.online.invitations.retain(|one| one.address != address);
         self.online.invitations.extend(found.invitations);
         self.online.codes.insert(address.clone(), found.code);
         self.online.friends.insert(address, found.friends);
+    }
+
+    /// How many want to be a friend of the user.
+    pub fn friend_requests(&self) -> usize {
+        let friends = self.online.friends.values();
+        friends.map(|own| own.asked.len()).sum()
+    }
+
+    /// Changes who is a friend, and shows that at once.
+    fn change_friends(&mut self, address: String, method: &'static str, path: String, body: Value) {
+        let Some(accounts) = self.accounts() else {
+            return;
+        };
+        let at = address.clone();
+        let work = move || {
+            let body = (!body.is_null()).then_some(&body);
+            let changed = accounts.ask(&at, method, &path, body);
+            changed.map_err(Failed::text)?;
+            accounts.look(&at)
+        };
+        self.work(work, move |app, found, _| match found {
+            Ok(found) => app.found(address, found),
+            Err(e) => app.notice = Some(e),
+        });
+    }
+
+    /// Where a new friend is asked: at the first accounts that have friends.
+    fn friends_address(&self) -> Option<&String> {
+        let mut signed_in = self.online.signed_in.iter().map(|(address, _)| address);
+        signed_in.find(|address| self.online.friends.contains_key(*address))
+    }
+
+    /// Asks the user whose name was typed.
+    fn ask_typed_friend(&mut self) {
+        let name = self.online.typed.text.trim().to_owned();
+        let address = self.friends_address().cloned();
+        if let Some(address) = address.filter(|_| !name.is_empty()) {
+            self.online.typed = TextEdit::new("");
+            let body = json!({ "username": name });
+            self.change_friends(address, "POST", "/friends".into(), body);
+        }
     }
 
     /// The accounts of the server of the own room.
@@ -517,11 +574,88 @@ pub fn received(app: &App, k: &Kit) -> Option<El> {
     })
 }
 
+/// Who wants to be a friend, and whom the user has asked, at one address.
+fn requests(address: &str, friends: &Friends, k: &Kit) -> Vec<El> {
+    let small = |label: &str| {
+        text(label.to_owned())
+            .font(k.ty.small)
+            .truncate()
+            .min_w(0.0)
+    };
+    let button = |label: &str, variant, method, friend: &User| {
+        let (address, path) = (address.to_owned(), format!("/friends/{}", friend.id));
+        Button::new(label)
+            .variant(variant)
+            .control_size(ControlSize::Small)
+            .on_press(move |app: &mut App, _: &mut Tx| {
+                app.change_friends(address.clone(), method, path.clone(), Value::Null);
+            })
+            .build(k)
+            .key(format!("{method}-{}", friend.id))
+    };
+    let line = |friend: &User, about: &str| {
+        let words = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .child(small(&friend.username).color(k.c.text_base))
+            .child(small(about).color(k.c.text_faint));
+        row()
+            .key(format!("request-{}", friend.id))
+            .w_full()
+            .gap(4.0)
+            .center_y()
+            .child(words)
+    };
+    let asked = friends.asked.iter().map(|friend| {
+        line(friend, "Wants to be your friend")
+            .child(button("Accept", ButtonVariant::Contrast, "PUT", friend))
+            .child(button(
+                "Refuse",
+                ButtonVariant::GhostMuted,
+                "DELETE",
+                friend,
+            ))
+    });
+    let waiting = friends.waiting.iter().map(|friend| {
+        line(friend, "Has not answered yet").child(button(
+            "Take Back",
+            ButtonVariant::GhostMuted,
+            "DELETE",
+            friend,
+        ))
+    });
+    asked.chain(waiting).collect()
+}
+
+/// The friends of an account, for a window that is in no room.
+pub fn account_friends(app: &App, address: &str, k: &Kit) -> Option<El> {
+    let friends = app.online.friends.get(address)?;
+    let small = |label: String| text(label).font(k.ty.small).color(k.c.text_faint).wrap();
+    let names: Vec<_> = friends.friends.iter().map(|own| &*own.username).collect();
+    let names = match names.is_empty() {
+        true => "You have no friends here yet".to_owned(),
+        false => format!("Friends: {}", names.join(", ")),
+    };
+    let adds = app.friends_address().is_some_and(|own| own == address);
+    Some(
+        col()
+            .key("account-friends")
+            .w_full()
+            .gap(6.0)
+            .child(small(names))
+            .children(requests(address, friends, k))
+            .children(adds.then(|| {
+                crate::online::typed(app, "Username of a friend", App::ask_typed_friend, k)
+            })),
+    )
+}
+
 /// The friends who are not in the own room yet.
 pub fn friends(app: &App, k: &Kit) -> Option<El> {
     let room = app.online.room.as_ref()?;
     let friends = app.online.friends.get(&app.room_address()?)?;
     let rows = friends
+        .friends
         .iter()
         .filter(|friend| !room.has_account(&friend.id));
     let rows = rows.map(|friend| {

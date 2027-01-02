@@ -195,14 +195,17 @@ All of it is below `ACCOUNTS/api/kod/v1`, takes and gives JSON, and needs `Autho
 | `PUT /rooms/ROOM/blocked/ID` | Keeps an account out, whatever `access` says |
 | `DELETE /rooms/ROOM/blocked/ID` | Takes that back |
 | `POST /tickets` | `{"room", "role", "relay"}` gives `{"ticket"}` |
-| `GET /friends` | `{"friends": [USER]}`, and more that kod doesn't use |
+| `GET /friends` | `{"friends": [USER], "asked": [USER], "waiting": [USER]}`: also who has asked, and who was asked |
+| `POST /friends` | Asks somebody: `{"username"}` |
+| `PUT /friends/ID` | Accepts what somebody has asked |
+| `DELETE /friends/ID` | Refuses, takes a question back, or ends a friendship |
 | `GET /friends/ID/keys` | The public keys of the computers of a friend |
 | `GET /invitations?key=KEY` | Those that this computer can read: `[{"from": USER, "room", "box"}]`. Also says that the account uses kod on it |
 | `DELETE /invitations/ROOM` | Refuses one |
 | `PUT /rooms/ROOM/invitations/ID` | Invites a friend: `{"boxes": {KEY: BOX}}`. Lets them in, also if `access` is `chosen` |
 | `DELETE /devices/KEY` | Forgets a computer of one's own |
 
-Accounts without friends and invitations answer with 404, and kod doesn't show them then.
+kod and the accounts are not always of the same age. So within `v1`, requests and fields are only added, both sides ignore fields that they don't know, and nothing changes its meaning. Accounts without friends and invitations answer with 404, and kod doesn't show them then. Anything else would be `v2` beside it.
 
 `access` says who gets a ticket for a guest:
 

@@ -833,6 +833,8 @@ pub mod tests {
         tokens: Mutex<BTreeMap<String, String>>,
         /// The keys by names. Everybody is a friend of all who have one.
         computers: Mutex<BTreeMap<String, Vec<String>>>,
+        /// Who has asked whom, and has no answer yet. Those are no friends.
+        pub asked: Mutex<Vec<(String, String)>>,
         /// Who has invited whom to which room, and what only they can read.
         invitations: Mutex<Vec<(String, String, String, Value)>>,
         pub renewed: AtomicUsize,
@@ -942,7 +944,11 @@ pub mod tests {
                     "/api/kod/v1/rooms/{room}/people/{who}",
                     put(choose).delete(choose),
                 )
-                .route("/api/kod/v1/friends", get(friends))
+                .route("/api/kod/v1/friends", get(friends).post(ask_friend))
+                .route(
+                    "/api/kod/v1/friends/{id}",
+                    put(answer_friend).delete(answer_friend),
+                )
                 .route("/api/kod/v1/friends/{id}/keys", get(keys))
                 .route("/api/kod/v1/invitations", get(invitations))
                 .route("/api/kod/v1/rooms/{room}/invitations/{id}", put(invite))
@@ -954,6 +960,7 @@ pub mod tests {
                 rooms: Mutex::default(),
                 tokens: Mutex::default(),
                 computers: Mutex::default(),
+                asked: Mutex::default(),
                 invitations: Mutex::default(),
                 renewed: AtomicUsize::new(0),
                 _runtime: runtime,
@@ -1004,9 +1011,45 @@ pub mod tests {
         let fake = fake(&held);
         let name = fake.user(&headers)?;
         let computers = fake.computers.lock().unwrap();
-        let friends = computers.keys().filter(|own| **own != name);
-        let friends = friends.map(|own| json!({ "id": format!("id-{own}"), "username": own }));
-        Ok(Json(json!({ "friends": friends.collect::<Vec<_>>() })))
+        let open = fake.asked.lock().unwrap();
+        let asked = |from: &str, to: &str| open.iter().any(|(a, b)| (&**a, &**b) == (from, to));
+        let those = |fits: &dyn Fn(&str) -> bool| {
+            let found = computers.keys().filter(|own| **own != name && fits(own));
+            let found = found.map(|own| json!({ "id": format!("id-{own}"), "username": own }));
+            found.collect::<Vec<_>>()
+        };
+        Ok(Json(json!({
+            "friends": those(&|own| !asked(own, &name) && !asked(&name, own)),
+            "asked": those(&|own| asked(own, &name)),
+            "waiting": those(&|own| asked(&name, own)),
+        })))
+    }
+
+    async fn ask_friend(
+        State(held): State<Held>,
+        headers: HeaderMap,
+        Json(wanted): Json<Value>,
+    ) -> Result<StatusCode, Answer> {
+        let fake = fake(&held);
+        let (from, to) = (fake.user(&headers)?, wanted["username"].as_str().unwrap());
+        if !fake.computers.lock().unwrap().contains_key(to) {
+            let no = json!({ "message": "there is no such user" });
+            return Err((StatusCode::NOT_FOUND, Json(no)));
+        }
+        fake.asked.lock().unwrap().push((from, to.into()));
+        Ok(StatusCode::NO_CONTENT)
+    }
+
+    async fn answer_friend(
+        State(held): State<Held>,
+        headers: HeaderMap,
+        Part(id): Part<String>,
+    ) -> Result<StatusCode, Answer> {
+        let fake = fake(&held);
+        let (to, from) = (fake.user(&headers)?, id.strip_prefix("id-").unwrap());
+        let mut asked = fake.asked.lock().unwrap();
+        asked.retain(|(a, b)| (&**a, b) != (from, &to));
+        Ok(StatusCode::NO_CONTENT)
     }
 
     async fn keys(State(held): State<Held>, Part(id): Part<String>) -> Json<Value> {

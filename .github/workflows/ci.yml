@@ -31,7 +31,7 @@ jobs:
       # Checks the code for the other systems without waiting for their runners.
       - run: cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings
       - run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: scripts/test
 
   # The terminal has parts of its own on Windows and macOS.
   terminal:

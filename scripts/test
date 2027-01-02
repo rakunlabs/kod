@@ -1,0 +1,15 @@
+#!/bin/sh
+# Runs the tests on GitHub, and says on the page of the run which ones have failed.
+set -eu
+
+log="$(mktemp)"
+trap 'rm -f "$log"' EXIT
+code=0
+cargo test --workspace --locked --no-fail-fast > "$log" 2>&1 || code=$?
+cat "$log"
+if [ "$code" -ne 0 ]; then
+    grep -E -A3 '^test .* FAILED$|panicked at|^error' "$log" | head -n 40 | while IFS= read -r line; do
+        echo "::error::$line"
+    done
+fi
+exit "$code"

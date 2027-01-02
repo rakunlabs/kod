@@ -23,7 +23,7 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - run: cargo test --workspace --locked
+      - run: scripts/test
 
   # The window needs each system's own SDK, so every binary is built on its own system.
   build:
